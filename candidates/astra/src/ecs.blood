@@ -1,0 +1,133 @@
+namespace world
+
+// A world snapshot is the canonical concatenation of dense columns. Entity IDs
+// are stable slot numbers. At most four independent games can run at once.
+priv const SIZE: u64 = 616
+priv const PLAYERS: u64 = 8
+priv const TABLES: u64 = 4
+priv const ENTITY: u64 = 132
+priv const SCORES: u64 = 388
+priv const NONCES: u64 = 420
+priv const READY: u64 = 452
+priv const POSITION: u64 = 460
+priv const MATCH: u64 = 468
+priv const DEADLINE: u64 = 596
+priv const RESULTS: u64 = 612
+priv const SHARED: u8 = 1
+priv const COMMITTED: u8 = 2
+priv const CHANNEL: u8 = 3
+priv const SCHEDULE: str = "wc/1:advance,expire,dispatch,commit|authorize,place,resolve,advance"
+
+@derive(Copy)
+priv struct Column {
+    offset: u64
+    rows: u64
+    width: u64
+    placement: u8
+    writers: u8
+}
+
+// Bit by system: 0 expire, 1 join, 2 ready, 3 move lobby, 4 settle,
+// 5 play, 6 advance height. The channel column lives outside the snapshot.
+priv fn schema() -> [Column; 13] {
+    [
+        Column { offset: 0, rows: 3, width: 32, placement: SHARED, writers: 0 },
+        Column { offset: 96, rows: 1, width: 4, placement: SHARED, writers: 64 },
+        Column { offset: 100, rows: 1, width: 32, placement: COMMITTED, writers: 0 },
+        Column { offset: ENTITY, rows: PLAYERS, width: 32, placement: SHARED, writers: 2 },
+        Column { offset: SCORES, rows: PLAYERS, width: 4, placement: SHARED, writers: 16 },
+        Column { offset: NONCES, rows: PLAYERS, width: 4, placement: SHARED, writers: 14 },
+        Column { offset: READY, rows: PLAYERS, width: 1, placement: SHARED, writers: 4 },
+        Column { offset: POSITION, rows: PLAYERS, width: 1, placement: SHARED, writers: 8 },
+        Column { offset: MATCH, rows: TABLES, width: 32, placement: SHARED, writers: 5 + 16 },
+        Column { offset: DEADLINE, rows: TABLES, width: 4, placement: SHARED, writers: 5 + 16 },
+        Column { offset: RESULTS, rows: TABLES, width: 1, placement: SHARED, writers: 5 + 16 },
+        Column { offset: 0, rows: 9, width: 1, placement: CHANNEL, writers: 32 },
+        Column { offset: 9, rows: 3, width: 1, placement: CHANNEL, writers: 32 },
+    ]
+}
+
+priv fn placement_hash() -> [u8; 32] {
+    let meta = std.bytes.Bytes.new()
+    meta.push_str("wc/schema/1")
+    for col in schema() {
+        meta.push_u32_le(col.offset.to_u32())
+        meta.push_byte(col.rows.to_u8())
+        meta.push_byte(col.width.to_u8())
+        meta.push_byte(col.placement)
+        meta.push_byte(col.writers)
+    }
+    std.crypto.sha256(meta)
+}
+
+priv fn writable(before: [u8], after: [u8], system: u8, scope: u8) -> bool {
+    if before.len() != after.len() || system > 6 { return false }
+    let wanted = if scope == SHARED { SIZE } else { 12 }
+    if before.len() != wanted { return false }
+    for col in schema() {
+        if (col.placement == CHANNEL) != (scope == CHANNEL) { continue }
+        let last = col.offset + col.rows * col.width
+        if !std.slice.eq(before[col.offset..last], after[col.offset..last]) {
+            if col.placement != scope || (col.writers & (1 << system)) == 0 { return false }
+        }
+    }
+    true
+}
+
+priv fn digest(tag: str, data: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(tag)
+    h.update(data)
+    h.finish()
+}
+
+priv fn root(s: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update("wc/world/1")
+    h.update(placement_hash())
+    h.update(digest("systems", SCHEDULE))
+    h.update(digest("entities", s[ENTITY..SCORES]))
+    h.update(digest("components", s[SCORES..MATCH]))
+    h.update(digest("resources", s[..100]))
+    h.update(digest("sprite", s[100..ENTITY]))
+    h.update(digest("matches", s[MATCH..]))
+    h.finish()
+}
+
+priv fn put(mut dst: [u8], offset: u64, data: [u8]) {
+    for i in 0..data.len() { dst[offset + i] = data[i] }
+}
+
+priv fn number(s: [u8], offset: u64) -> u32 {
+    std.bytes.load_u32_le(s, offset)
+}
+
+priv fn set_num(mut s: [u8], offset: u64, n: u32) {
+    std.bytes.store_u32_le_slice(mut s, offset, n)
+}
+
+priv fn key(data: [u8]) -> [u8; 32] {
+    let k: [u8; 32] = [0; 32]
+    put(mut k, 0, data[..32])
+    k
+}
+
+priv fn valid(pubkey: [u8], data: [u8], sig: [u8]) -> bool {
+    if pubkey.len() != 32 || sig.len() != 64 { return false }
+    std.crypto.ed25519_verify_bytes(key(pubkey), data, sig) is .Valid
+}
+
+priv fn genesis(manifest: [u8]) -> [u8; 616] {
+    let s: [u8; 616] = [0; 616]
+    let h = std.crypto.Sha256.new()
+    h.update("wc/genesis/1")
+    h.update(manifest)
+    h.update(placement_hash())
+    h.update(std.crypto.sha256(SCHEDULE))
+    let chain = h.finish()
+    put(mut s, 0, chain)
+    put(mut s, 32, manifest[..32])
+    put(mut s, 64, chain)
+    put(mut s, 100, manifest[64..96])
+    s
+}

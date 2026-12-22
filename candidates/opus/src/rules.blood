@@ -1,0 +1,158 @@
+/// Gem Rush: two pawns, an 8x8 map, the most gems after `TICKS` ticks wins.
+/// A match is an ECS world in the `Match` realm. Browsers, hubs and validators all run this code.
+namespace world.rules
+
+pub const TICKS: u32 = 64
+pub const MAP_LEN: u64 = 68
+const SIDE: u32 = 8
+
+const FLOOR: u8 = 0
+const WALL: u8 = 1
+const SPAWN_0: u8 = 2
+const SPAWN_1: u8 = 3
+const GEM_TILE: u8 = 4
+
+pub const STAY: u8 = 0
+pub const UP: u8 = 1
+pub const DOWN: u8 = 2
+pub const LEFT: u8 = 3
+pub const RIGHT: u8 = 4
+
+@derive(Copy, Eq)
+struct Cell { x: u32, y: u32 }
+
+/// `GEM1`, then 64 tiles: one spawn per seat and one to eight gems.
+pub fn check_map(map: [u8]) fails { world.codec.Reject } {
+    if map.len() != MAP_LEN || !std.slice.eq(map[..4], b"GEM1") { fail world.codec.Reject { why: .BadMap } }
+    let seen: [u64; 5] = [0; 5]
+    for t in map[4..] {
+        if t > GEM_TILE { fail world.codec.Reject { why: .BadMap } }
+        seen[t.to_u64()] += 1
+    }
+    if seen[SPAWN_0.to_u64()] != 1 || seen[SPAWN_1.to_u64()] != 1 { fail world.codec.Reject { why: .BadMap } }
+    let gems = seen[GEM_TILE.to_u64()]
+    if gems == 0 || gems > 8 { fail world.codec.Reject { why: .BadMap } }
+}
+
+/// Runs the `setup` system. Seat `s` is always entity `s + 1`.
+pub fn begin(seed: world.codec.Digest, map: [u8]) -> world.ecs.World fails { world.codec.Reject } {
+    check_map(map)?
+    let w = world.ecs.World.new(.Match, world.schema.game())
+    w.enter(world.schema.S_SETUP)
+    w.put_words(world.schema.TICK, 0, [0])?
+    w.put_digest(world.schema.SEED, 0, seed)?
+    w.put(world.schema.TILES, 0, std.slice.to_vec(map[4..]))?
+    for seat in 0..2u32 {
+        let e = w.spawn()?
+        let at = find_tile(map[4..], if seat == 0 { SPAWN_0 } else { SPAWN_1 })
+        w.put_words(world.schema.PAWN, e, [at % SIDE, at / SIDE, seat])?
+        w.put_words(world.schema.PURSE, e, [0])?
+    }
+    let gems: u32 = 0
+    for i in 0..64u32 {
+        if map[4 + i.to_u64()] == GEM_TILE {
+            let e = w.spawn()?
+            w.put_words(world.schema.GEM, e, [i % SIDE, i / SIDE])?
+            gems += 1
+        }
+    }
+    w.put_words(world.schema.QUOTA, 0, [gems])?
+    w
+}
+
+fn find_tile(tiles: [u8], tile: u8) -> u32 {
+    for i in 0..64u32 {
+        if tiles[i.to_u64()] == tile { return i }
+    }
+    0
+}
+
+/// One tick: every match system, in schedule order.
+pub fn step(mut w: world.ecs.World, a: u8, b: u8) fails { world.codec.Reject } {
+    if a > RIGHT || b > RIGHT { fail world.codec.Reject { why: .BadInput } }
+    if finished(w)? { fail world.codec.Reject { why: .BadTick } }
+    w.events.clear()
+    w.enter(world.schema.S_STEER)
+    steer(mut w, a, b)?
+    w.enter(world.schema.S_COLLECT)
+    collect(mut w)?
+    w.enter(world.schema.S_RESPAWN)
+    respawn(mut w)?
+    w.enter(world.schema.S_TICK)
+    let t = tick(w)?
+    w.put_words(world.schema.TICK, 0, [t + 1])?
+}
+
+pub fn tick(w: world.ecs.World) -> u32 fails { world.codec.Reject } { w.word(world.schema.TICK, 0, 0)? }
+pub fn finished(w: world.ecs.World) -> bool fails { world.codec.Reject } { tick(w)? >= TICKS }
+pub fn gems(w: world.ecs.World, seat: u32) -> u32 fails { world.codec.Reject } { w.word(world.schema.PURSE, seat + 1, 0)? }
+
+fn cell(w: world.ecs.World, id: u16, e: u32) -> Cell fails { world.codec.Reject } {
+    Cell { x: w.word(id, e, 0)?, y: w.word(id, e, 1)? }
+}
+
+/// Where the pawn wants to be. Walls and edges leave it in place.
+fn aim(w: world.ecs.World, from: Cell, action: u8) -> Cell fails { world.codec.Reject } {
+    let to = from
+    if action == UP && from.y > 0 { to.y -= 1 }
+    if action == DOWN && from.y + 1 < SIDE { to.y += 1 }
+    if action == LEFT && from.x > 0 { to.x -= 1 }
+    if action == RIGHT && from.x + 1 < SIDE { to.x += 1 }
+    let tiles = w.row(world.schema.TILES, 0)?
+    if tiles[(to.y * SIDE + to.x).to_u64()] == WALL { from } else { to }
+}
+
+/// Both pawns move at once, so neither seat has an order advantage. If they would share a cell
+/// or swap cells, both stay.
+fn steer(mut w: world.ecs.World, a: u8, b: u8) fails { world.codec.Reject } {
+    let p = cell(w, world.schema.PAWN, 1)?
+    let q = cell(w, world.schema.PAWN, 2)?
+    let to_p = aim(w, p, a)?
+    let to_q = aim(w, q, b)?
+    if to_p == to_q || to_p == q && to_q == p { return }
+    if to_p != p { w.put_words(world.schema.PAWN, 1, [to_p.x, to_p.y, 0])? }
+    if to_q != q { w.put_words(world.schema.PAWN, 2, [to_q.x, to_q.y, 1])? }
+}
+
+fn collect(mut w: world.ecs.World) fails { world.codec.Reject } {
+    for pawn in w.each(world.schema.PAWN) {
+        let at = cell(w, world.schema.PAWN, pawn)?
+        for gem in w.each(world.schema.GEM) {
+            if cell(w, world.schema.GEM, gem)? != at { continue }
+            w.despawn(gem)?
+            let held = w.word(world.schema.PURSE, pawn, 0)?
+            w.put_words(world.schema.PURSE, pawn, [held + 1])?
+        }
+    }
+}
+
+/// Refills the board. The channel id seeds placement, so both seats can predict it.
+fn respawn(mut w: world.ecs.World) fails { world.codec.Reject } {
+    let missing = w.word(world.schema.QUOTA, 0, 0)? - w.each(world.schema.GEM).len().to_u32()
+    for k in 0..missing {
+        let pre = std.bytes.Writer.new()
+        pre.push_bytes(w.row(world.schema.SEED, 0)?)
+        pre.push_u32_le(tick(w)?)
+        pre.push_u32_le(k)
+        let start = world.codec.hash("wc/respawn", pre.view_of()).b[0].to_u32() % 64
+        for i in 0..64u32 {
+            let at = (start + i) % 64
+            let c = Cell { x: at % SIDE, y: at / SIDE }
+            if !open_floor(w, c)? { continue }
+            let e = w.spawn()?
+            w.put_words(world.schema.GEM, e, [c.x, c.y])?
+            break
+        }
+    }
+}
+
+fn open_floor(w: world.ecs.World, c: Cell) -> bool fails { world.codec.Reject } {
+    if w.row(world.schema.TILES, 0)?[(c.y * SIDE + c.x).to_u64()] == WALL { return false }
+    for e in w.each(world.schema.PAWN) {
+        if cell(w, world.schema.PAWN, e)? == c { return false }
+    }
+    for e in w.each(world.schema.GEM) {
+        if cell(w, world.schema.GEM, e)? == c { return false }
+    }
+    true
+}

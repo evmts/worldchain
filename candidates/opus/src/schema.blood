@@ -1,0 +1,138 @@
+/// Every type and system in Worldchain, with its placement. `registry` hashes this file's
+/// tables into genesis, so moving a type between placements is a different chain.
+namespace world.schema
+
+// Chain resources.
+pub const CLOCK: u16 = 1 // height
+pub const SUPPLY: u16 = 2 // credits
+// Chain components.
+pub const IDENTITY: u16 = 10 // key 32, name 16
+pub const NONCE: u16 = 11 // next nonce
+pub const POSITION: u16 = 12 // x, y in the lobby
+pub const SCORE: u16 = 13 // points, wins, games opened
+pub const WALLET: u16 = 14 // credits
+pub const SEAT: u16 = 15 // lease entity; the row exists only while the player is locked
+pub const BOND: u16 = 16 // credits
+pub const RECORD: u16 = 17 // settled, expired, faults
+// Content: length, publisher, digest.
+pub const MAP: u16 = 20
+pub const AVATAR: u16 = 21
+// Leases: channel id 32, hub, seat 0, seat 1, map, deadline, status.
+pub const LEASE: u16 = 30
+// Match resources and components.
+pub const TICK: u16 = 40
+pub const QUOTA: u16 = 41 // gems kept on the board
+pub const SEED: u16 = 42
+pub const TILES: u16 = 43
+pub const PAWN: u16 = 44 // x, y, seat
+pub const PURSE: u16 = 45 // gems held
+pub const GEM: u16 = 46 // x, y
+// Local. Named here so that a consensus write to one is a schema error, not an unknown id.
+pub const CAMERA: u16 = 60
+pub const OVERLAY: u16 = 61
+pub const SPRITE: u16 = 62
+
+// Chain systems, in frame order. The transaction systems run in block order.
+pub const S_FOUND: u16 = 1
+pub const S_CLOCK: u16 = 2
+pub const S_EXPIRE: u16 = 3
+pub const S_AUTH: u16 = 4
+pub const S_JOIN: u16 = 5
+pub const S_WALK: u16 = 6
+pub const S_PUBLISH: u16 = 7
+pub const S_BOND: u16 = 8
+pub const S_OPEN: u16 = 9
+pub const S_SETTLE: u16 = 10
+pub const S_FAULT: u16 = 11
+// Match systems, in tick order.
+pub const S_SETUP: u16 = 101
+pub const S_STEER: u16 = 102
+pub const S_COLLECT: u16 = 103
+pub const S_RESPAWN: u16 = 104
+pub const S_TICK: u16 = 105
+
+priv fn ty(id: u16, name: str, kind: world.ecs.Kind, placement: world.ecs.Placement, size: u32) -> world.ecs.TypeDecl {
+    world.ecs.TypeDecl { id, name: name.clone(), kind, placement, size }
+}
+
+priv fn sys(id: u16, name: str, spawns: bool, writes: [u16]) -> world.ecs.SystemDecl {
+    world.ecs.SystemDecl { id, name: name.clone(), spawns, writes: std.slice.to_vec(writes) }
+}
+
+pub fn types() -> Vec<world.ecs.TypeDecl> {
+    [
+        ty(CLOCK, "clock", .Resource, .Shared, 4)
+        ty(SUPPLY, "supply", .Resource, .Shared, 4)
+        ty(IDENTITY, "identity", .Component, .Shared, 48)
+        ty(NONCE, "nonce", .Component, .Shared, 4)
+        ty(POSITION, "position", .Component, .Shared, 8)
+        ty(SCORE, "score", .Component, .Shared, 12)
+        ty(WALLET, "wallet", .Component, .Shared, 4)
+        ty(SEAT, "seat", .Component, .Shared, 4)
+        ty(BOND, "bond", .Component, .Shared, 4)
+        ty(RECORD, "record", .Component, .Shared, 12)
+        ty(MAP, "map", .Content, .Committed, 40)
+        ty(AVATAR, "avatar", .Content, .Committed, 40)
+        ty(LEASE, "lease", .Lease, .Shared, 56)
+        ty(TICK, "tick", .Resource, .Channel, 4)
+        ty(QUOTA, "quota", .Resource, .Channel, 4)
+        ty(SEED, "seed", .Resource, .Channel, 32)
+        ty(TILES, "tiles", .Resource, .Channel, 64)
+        ty(PAWN, "pawn", .Component, .Channel, 12)
+        ty(PURSE, "purse", .Component, .Channel, 4)
+        ty(GEM, "gem", .Component, .Channel, 8)
+        ty(CAMERA, "camera", .Component, .Local, 0)
+        ty(OVERLAY, "overlay", .Component, .Local, 0)
+        ty(SPRITE, "sprite", .Component, .Local, 0)
+    ]
+}
+
+pub fn chain() -> world.ecs.Schema {
+    world.ecs.Schema {
+        types: types()
+        systems: [
+            sys(S_FOUND, "found", true, [SUPPLY, IDENTITY, NONCE, POSITION, SCORE, WALLET])
+            sys(S_CLOCK, "clock", false, [CLOCK])
+            sys(S_EXPIRE, "expire", true, [LEASE, SEAT, RECORD])
+            sys(S_AUTH, "auth", false, [NONCE])
+            sys(S_JOIN, "join", true, [IDENTITY, NONCE, POSITION, SCORE, WALLET])
+            sys(S_WALK, "walk", false, [POSITION])
+            sys(S_PUBLISH, "publish", true, [MAP, AVATAR])
+            sys(S_BOND, "bond", false, [WALLET, BOND, RECORD])
+            sys(S_OPEN, "open", true, [LEASE, SEAT, SCORE])
+            sys(S_SETTLE, "settle", false, [LEASE, SEAT, SCORE, RECORD])
+            sys(S_FAULT, "fault", false, [LEASE, SEAT, BOND, WALLET, RECORD])
+        ]
+    }
+}
+
+pub fn game() -> world.ecs.Schema {
+    world.ecs.Schema {
+        types: types()
+        systems: [
+            sys(S_SETUP, "setup", true, [TICK, QUOTA, SEED, TILES, PAWN, PURSE, GEM])
+            sys(S_STEER, "steer", false, [PAWN])
+            sys(S_COLLECT, "collect", true, [PURSE, GEM])
+            sys(S_RESPAWN, "respawn", true, [GEM])
+            sys(S_TICK, "tick", false, [TICK])
+        ]
+    }
+}
+
+/// Types, then chain systems, then match systems. The browser and tests decode this too.
+pub fn encode() -> Vec<u8> {
+    let out = std.bytes.Writer.new()
+    let c = chain()
+    c.put_types(mut out)
+    c.put_systems(mut out)
+    game().put_systems(mut out)
+    out.into_vec()
+}
+
+pub fn registry() -> world.codec.Digest { world.codec.hash("wc/registry", encode()) }
+
+test "both schedules pass the static placement check" {
+    chain().check(.Chain)?
+    game().check(.Match)?
+    assert registry() != world.codec.Digest.zero()
+}

@@ -1,0 +1,155 @@
+:root {
+  --bg: #0b1020;
+  --panel: #131b31;
+  --border: #253358;
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --cyan: #38bdf8;
+  --amber: #fb923c;
+  --gold: #facc15;
+  --red: #f87171;
+  --green: #4ade80;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+}
+.topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--border);
+  background: #0f162a;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.brand h1 { margin: 0; font-size: 18px; letter-spacing: 0.04em; }
+.brand .sub { font-size: 12px; color: var(--muted); font-family: ui-monospace, monospace; margin-top: 2px; }
+.badge {
+  font-size: 11px;
+  background: #1d4ed8;
+  color: #fff;
+  padding: 2px 7px;
+  border-radius: 4px;
+  vertical-align: middle;
+}
+.stats { display: flex; gap: 18px; }
+.stats > div { display: flex; flex-direction: column; align-items: flex-end; }
+.stats span { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+.stats strong { font-size: 16px; color: var(--cyan); font-family: ui-monospace, monospace; }
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(410px, 1fr));
+  gap: 16px;
+  padding: 16px 20px;
+  max-width: 1320px;
+  margin: 0 auto;
+}
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.card.wide { grid-column: 1 / -1; }
+.card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.card-head h2 { margin: 0; font-size: 15px; }
+h3 { margin: 8px 0 4px; font-size: 13px; color: var(--muted); }
+.tier {
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  text-transform: uppercase;
+  font-weight: 700;
+  margin-left: 4px;
+}
+.tier.shared { background: #1e3a8a; color: #93c5fd; }
+.tier.committed { background: #4c1d95; color: #d8b4fe; }
+.tier.channel { background: #065f46; color: #6ee7b7; }
+.tier.local { background: #78350f; color: #fcd34d; }
+canvas {
+  display: block;
+  margin: 0 auto;
+  background: #070b16;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  image-rendering: pixelated;
+}
+.controls-inline, .dpad-row, .actions-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+input, select, button {
+  background: #0f172a;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 13px;
+}
+button { cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--cyan); }
+button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; font-weight: 600; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+.pill {
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #1e293b;
+  color: var(--cyan);
+  font-family: ui-monospace, monospace;
+}
+.banner {
+  background: #7f1d1d;
+  border: 1px solid #ef4444;
+  color: #fecaca;
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-weight: 600;
+}
+.hidden { display: none; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid #1e293b; font-family: ui-monospace, monospace; }
+th { color: var(--muted); font-family: inherit; }
+.meta-box, .mono-box, .log-box {
+  background: #090e1c;
+  border: 1px solid #1e293b;
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.roots-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 6px;
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+}
+.root-item {
+  background: #090e1c;
+  border: 1px solid #1e293b;
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+.root-item span { display: block; color: var(--muted); font-size: 10px; text-transform: uppercase; }
+.two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+.log-box { max-height: 150px; overflow-y: auto; white-space: pre-wrap; }

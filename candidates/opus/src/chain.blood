@@ -1,0 +1,506 @@
+/// The chain world: genesis, transactions and blocks. A block is one frame of the engine.
+///
+/// Validity depends only on the parent state and the bytes inside the block. Nothing here can
+/// ask for a clock, a network or content bytes.
+namespace world.chain
+
+pub const LOBBY: u32 = 32
+pub const STAKE: u32 = 100 // bond held against each lease
+pub const LEASE_BLOCKS: u32 = 120
+pub const OPEN_WINDOW: u32 = 60
+pub const MAX_PLAYERS: u64 = 256
+pub const MAX_MAPS: u64 = 64
+pub const MAX_CONTENT: u32 = 65536
+pub const MAX_TXS: u64 = 64
+pub const MAX_TX: u64 = 2048
+
+// Lease status.
+pub const LIVE: u32 = 0
+pub const SETTLED: u32 = 1
+pub const FAULTED: u32 = 2
+
+// Transaction kinds. The first four are signed by an account. The rest carry their own proof,
+// so anyone may post them.
+pub const JOIN: u8 = 1
+pub const WALK: u8 = 2
+pub const PUBLISH: u8 = 3
+pub const POST_BOND: u8 = 4
+pub const OPEN: u8 = 5
+pub const SETTLE: u8 = 6
+pub const FAULT: u8 = 7
+
+pub struct Grant { pub key: world.codec.Digest, pub name: Vec<u8>, pub credits: u32 }
+
+/// Everything that identifies a network. Its hash is the chain id, so a different artifact,
+/// registry or validator set is a different chain.
+pub struct Genesis {
+    pub name: Vec<u8>
+    /// SHA-256 of `world.wasm`. Hosts check it before running the module, because code cannot
+    /// check its own digest.
+    pub artifact: world.codec.Digest
+    pub registry: world.codec.Digest
+    pub epoch_ms: u32
+    pub validators: Vec<world.codec.Digest>
+    pub grants: Vec<Grant>
+}
+
+pub fn Genesis.decode(d: [u8]) -> Genesis fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(d)
+    let name = world.codec.blob(mut r, 32)?
+    let artifact = world.codec.digest(mut r)?
+    let registry = world.codec.digest(mut r)?
+    let epoch_ms = world.codec.u32(mut r)?
+    let validators: Vec<world.codec.Digest> = []
+    for _ in 0..world.codec.count(mut r, 32)? {
+        let k = world.codec.digest(mut r)?
+        if validators.contains(k) { fail world.codec.Reject { why: .BadGenesis } }
+        validators.push(k)
+    }
+    let grants: Vec<Grant> = []
+    for _ in 0..world.codec.count(mut r, 32)? {
+        let key = world.codec.digest(mut r)?
+        let who = name16(mut r)?
+        grants.push(Grant { key, name: move who, credits: world.codec.u32(mut r)? })
+    }
+    world.codec.done(r)?
+    if validators.is_empty() || epoch_ms == 0 { fail world.codec.Reject { why: .BadGenesis } }
+    if registry != world.schema.registry() { fail world.codec.Reject { why: .BadGenesis } }
+    Genesis { name: move name, artifact, registry, epoch_ms, validators: move validators, grants: move grants }
+}
+
+pub fn chain_id(genesis: [u8]) -> world.codec.Digest { world.codec.hash("wc/genesis", genesis) }
+
+pub fn Genesis.world(g: Genesis) -> world.ecs.World fails { world.codec.Reject } {
+    world.schema.chain().check(.Chain)?
+    world.schema.game().check(.Match)?
+    let w = world.ecs.World.new(.Chain, world.schema.chain())
+    w.enter(world.schema.S_CLOCK)
+    w.put_words(world.schema.CLOCK, 0, [0])?
+    w.enter(world.schema.S_FOUND)
+    let supply: u32 = 0
+    for x in g.grants {
+        found(mut w, x.key, x.name, x.credits)?
+        supply = supply.checked_add(x.credits) ?? fail world.codec.Reject { why: .BadGenesis }
+    }
+    w.put_words(world.schema.SUPPLY, 0, [supply])?
+    w.events.clear()
+    w
+}
+
+/// 16 bytes: printable ASCII without spaces, then zero padding. At least one character.
+fn name16(mut r: std.bytes.Reader) -> Vec<u8> fails { world.codec.Reject } {
+    let out: Vec<u8> = []
+    let ended = false
+    for i in 0..16u64 {
+        let c = world.codec.u8(mut r)?
+        if c == 0 { ended = true }
+        if c != 0 && (ended || c < 33 || c > 126) || i == 0 && ended { fail world.codec.Reject { why: .BadTag } }
+        out.push(c)
+    }
+    out
+}
+
+/// Creates a player in the lobby. The active system must be `found` or `join`.
+fn found(mut w: world.ecs.World, key: world.codec.Digest, name: Vec<u8>, credits: u32) fails { world.codec.Reject } {
+    if find(w, key) is .Some(_) { fail world.codec.Reject { why: .Taken } }
+    if w.each(world.schema.IDENTITY).len() >= MAX_PLAYERS { fail world.codec.Reject { why: .Full } }
+    let e = w.spawn()?
+    let id: Vec<u8> = std.slice.to_vec(key.b[..])
+    id.push_bytes(name)
+    w.put(world.schema.IDENTITY, e, move id)?
+    w.put_words(world.schema.NONCE, e, [1])?
+    w.put_words(world.schema.POSITION, e, [e * 7 % LOBBY, e * 3 % LOBBY])?
+    w.put_words(world.schema.SCORE, e, [0, 0, 0])?
+    w.put_words(world.schema.WALLET, e, [credits])?
+}
+
+pub fn find(w: world.ecs.World, key: world.codec.Digest) -> Option<u32> {
+    for e in w.each(world.schema.IDENTITY) {
+        if (key_of(w, e) ?? continue) == key { return .Some(e) }
+    }
+    .None
+}
+
+pub fn key_of(w: world.ecs.World, e: u32) -> world.codec.Digest fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(w.row(world.schema.IDENTITY, e)?)
+    world.codec.digest(mut r)?
+}
+
+/// The digest in a content row.
+pub fn content_of(w: world.ecs.World, id: u16, e: u32) -> world.codec.Digest fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(w.row(id, e)?[8..])
+    world.codec.digest(mut r)?
+}
+
+/// Checks delivered bytes against the length and hash in a content row.
+pub fn check_content(row: [u8], bytes: [u8]) fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(row)
+    let len = world.codec.u32(mut r)?
+    let _ = world.codec.u32(mut r)?
+    let want = world.codec.digest(mut r)?
+    world.codec.done(r)?
+    if bytes.len() != len.to_u64() || world.codec.hash("wc/bytes", bytes) != want { fail world.codec.Reject { why: .BadContent } }
+}
+
+@derive(Copy)
+pub struct Lease {
+    pub id: world.codec.Digest
+    pub hub: u32
+    pub seats: [u32; 2]
+    pub map: u32
+    pub deadline: u32
+    pub status: u32
+}
+
+pub fn lease_of(w: world.ecs.World, e: u32) -> Lease fails { world.codec.Reject } {
+    if !w.has(world.schema.LEASE, e) { fail world.codec.Reject { why: .NoChannel } }
+    let r = std.bytes.Reader.new(w.row(world.schema.LEASE, e)?)
+    let id = world.codec.digest(mut r)?
+    let hub = world.codec.u32(mut r)?
+    let a = world.codec.u32(mut r)?
+    let b = world.codec.u32(mut r)?
+    let map = world.codec.u32(mut r)?
+    let deadline = world.codec.u32(mut r)?
+    let status = world.codec.u32(mut r)?
+    Lease { id, hub, seats: [a, b], map, deadline, status }
+}
+
+fn put_lease(mut w: world.ecs.World, e: u32, l: Lease) fails { world.codec.Reject } {
+    let d: Vec<u8> = std.slice.to_vec(l.id.b[..])
+    for x in [l.hub, l.seats[0], l.seats[1], l.map, l.deadline, l.status] { d.push_u32_le(x) }
+    w.put(world.schema.LEASE, e, move d)?
+}
+
+fn unlock(mut w: world.ecs.World, l: Lease) fails { world.codec.Reject } {
+    for s in l.seats { w.del(world.schema.SEAT, s)? }
+}
+
+/// Adds one to word `i` of a hub's settled, expired, faults record.
+fn mark(mut w: world.ecs.World, hub: u32, i: u64) fails { world.codec.Reject } {
+    let r = [w.word(world.schema.RECORD, hub, 0)?, w.word(world.schema.RECORD, hub, 1)?, w.word(world.schema.RECORD, hub, 2)?]
+    r[i] += 1
+    w.put_words(world.schema.RECORD, hub, r)?
+}
+
+/// Runs a frame: clock, expiry, then each transaction's system in block order. A refused
+/// transaction fails the frame, so a block holds only transactions that apply.
+pub fn frame(mut w: world.ecs.World, chain: world.codec.Digest, height: u32, txs: Vec<Vec<u8>>) fails { world.codec.Reject } {
+    if txs.len() > MAX_TXS { fail world.codec.Reject { why: .TooLong } }
+    begin_frame(mut w, height)?
+    for t in txs { apply(mut w, chain, t)? }
+}
+
+pub fn begin_frame(mut w: world.ecs.World, height: u32) fails { world.codec.Reject } {
+    w.events.clear()
+    w.enter(world.schema.S_CLOCK)
+    w.put_words(world.schema.CLOCK, 0, [height])?
+    w.enter(world.schema.S_EXPIRE)
+    for e in w.each(world.schema.LEASE) {
+        let l = lease_of(w, e)?
+        if height < l.deadline { continue }
+        if l.status == LIVE {
+            unlock(mut w, l)?
+            mark(mut w, l.hub, 1)?
+        }
+        w.despawn(e)?
+    }
+}
+
+pub fn height(w: world.ecs.World) -> u32 fails { world.codec.Reject } { w.word(world.schema.CLOCK, 0, 0)? }
+
+pub fn tx_digest(chain: world.codec.Digest, kind: u8, key: world.codec.Digest, nonce: u32, body: [u8]) -> world.codec.Digest {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(chain.b)
+    w.push_u8(kind)
+    w.push_bytes(key.b)
+    w.push_u32_le(nonce)
+    w.push_bytes(body)
+    world.codec.hash("wc/tx", w.view_of())
+}
+
+pub fn put_tx(kind: u8, key: world.codec.Digest, nonce: u32, body: [u8], sig: world.codec.Sig) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u8(kind)
+    w.push_bytes(key.b)
+    w.push_u32_le(nonce)
+    world.codec.put_blob(mut w, body)
+    w.push_bytes(sig.b)
+    w.into_vec()
+}
+
+pub fn sign_tx(seed: world.codec.Digest, chain: world.codec.Digest, kind: u8, nonce: u32, body: [u8]) -> Vec<u8> {
+    let key = world.codec.public(seed)
+    put_tx(kind, key, nonce, body, world.codec.sign(seed, tx_digest(chain, kind, key, nonce, body)))
+}
+
+/// A transaction that proves itself: opening, settlement or fault.
+pub fn witness_tx(kind: u8, body: [u8]) -> Vec<u8> {
+    put_tx(kind, world.codec.Digest.zero(), 0, body, world.codec.Sig.zero())
+}
+
+/// Dispatches one transaction to its system. On failure the caller must discard `w`.
+pub fn apply(mut w: world.ecs.World, chain: world.codec.Digest, tx: [u8]) fails { world.codec.Reject } {
+    if tx.len() > MAX_TX { fail world.codec.Reject { why: .TooLong } }
+    let r = std.bytes.Reader.new(tx)
+    let kind = world.codec.u8(mut r)?
+    let key = world.codec.digest(mut r)?
+    let nonce = world.codec.u32(mut r)?
+    let body = world.codec.blob(mut r, MAX_TX)?
+    let sig = world.codec.sig(mut r)?
+    world.codec.done(r)?
+    if kind >= OPEN {
+        if key != world.codec.Digest.zero() || nonce != 0 || sig != world.codec.Sig.zero() { fail world.codec.Reject { why: .BadTag } }
+        if kind == OPEN { return open(mut w, chain, body)? }
+        if kind == SETTLE { return settle(mut w, body)? }
+        if kind == FAULT { return fault(mut w, body)? }
+        fail world.codec.Reject { why: .BadTag }
+    }
+    if !world.codec.verify(key, tx_digest(chain, kind, key, nonce, body), sig) { fail world.codec.Reject { why: .BadSignature } }
+    let b = std.bytes.Reader.new(body)
+    if kind == JOIN {
+        if nonce != 0 { fail world.codec.Reject { why: .WrongNonce } }
+        w.enter(world.schema.S_JOIN)
+        let name = name16(mut b)?
+        world.codec.done(b)?
+        return found(mut w, key, name, 0)?
+    }
+    let .Some(e) = find(w, key) else { fail world.codec.Reject { why: .NoPlayer } }
+    if w.word(world.schema.NONCE, e, 0)? != nonce { fail world.codec.Reject { why: .WrongNonce } }
+    w.enter(world.schema.S_AUTH)
+    w.put_words(world.schema.NONCE, e, [nonce + 1])?
+    if kind == WALK {
+        walk(mut w, e, mut b)?
+    } else if kind == PUBLISH {
+        publish(mut w, e, mut b)?
+    } else if kind == POST_BOND {
+        post_bond(mut w, e, mut b)?
+    } else {
+        fail world.codec.Reject { why: .BadTag }
+    }
+    world.codec.done(b)?
+}
+
+/// One step in the lobby. Body: direction, as in a match.
+fn walk(mut w: world.ecs.World, e: u32, mut b: std.bytes.Reader) fails { world.codec.Reject } {
+    w.enter(world.schema.S_WALK)
+    let x = w.word(world.schema.POSITION, e, 0)?
+    let y = w.word(world.schema.POSITION, e, 1)?
+    let dir = world.codec.u8(mut b)?
+    if dir == world.rules.UP && y > 0 {
+        y -= 1
+    } else if dir == world.rules.DOWN && y + 1 < LOBBY {
+        y += 1
+    } else if dir == world.rules.LEFT && x > 0 {
+        x -= 1
+    } else if dir == world.rules.RIGHT && x + 1 < LOBBY {
+        x += 1
+    } else {
+        fail world.codec.Reject { why: .OutOfBounds }
+    }
+    w.put_words(world.schema.POSITION, e, [x, y])?
+}
+
+/// Commits content by hash. Body: kind (0 map, 1 avatar), length, digest. The chain never sees
+/// the bytes. A map row is never rewritten, so a lease can rely on it.
+fn publish(mut w: world.ecs.World, e: u32, mut b: std.bytes.Reader) fails { world.codec.Reject } {
+    w.enter(world.schema.S_PUBLISH)
+    let kind = world.codec.u8(mut b)?
+    let len = world.codec.u32(mut b)?
+    let d = world.codec.digest(mut b)?
+    if kind > 1 { fail world.codec.Reject { why: .BadTag } }
+    if len == 0 || len > MAX_CONTENT { fail world.codec.Reject { why: .BadContent } }
+    let row: Vec<u8> = []
+    row.push_u32_le(len)
+    row.push_u32_le(e)
+    row.push_bytes(d.b)
+    if kind == 1 {
+        w.put(world.schema.AVATAR, e, move row)?
+    } else {
+        if len.to_u64() != world.rules.MAP_LEN { fail world.codec.Reject { why: .BadMap } }
+        if w.each(world.schema.MAP).len() >= MAX_MAPS { fail world.codec.Reject { why: .Full } }
+        let m = w.spawn()?
+        w.put(world.schema.MAP, m, move row)?
+    }
+}
+
+/// Moves credits from wallet to bond. Holding a bond and a record is what makes a player a hub.
+fn post_bond(mut w: world.ecs.World, e: u32, mut b: std.bytes.Reader) fails { world.codec.Reject } {
+    w.enter(world.schema.S_BOND)
+    let amount = world.codec.u32(mut b)?
+    let purse = w.word(world.schema.WALLET, e, 0)?
+    if amount == 0 || amount > purse { fail world.codec.Reject { why: .NoFunds } }
+    let held: u32 = if w.has(world.schema.BOND, e) { w.word(world.schema.BOND, e, 0)? } else { 0 }
+    w.put_words(world.schema.WALLET, e, [purse - amount])?
+    w.put_words(world.schema.BOND, e, [held + amount])?
+    if !w.has(world.schema.RECORD, e) { w.put_words(world.schema.RECORD, e, [0, 0, 0])? }
+}
+
+/// Checks an opening against chain state, without signatures. Seats call this before signing.
+pub fn check_open(w: world.ecs.World, chain: world.codec.Digest, o: world.channel.Open) fails { world.codec.Reject } {
+    if o.chain != chain { fail world.codec.Reject { why: .WrongChain } }
+    let now = height(w)?
+    if now > o.valid_until || o.valid_until > now + OPEN_WINDOW { fail world.codec.Reject { why: .StaleOpen } }
+    if o.seats[0] == o.seats[1] || o.seats[0] == o.hub || o.seats[1] == o.hub { fail world.codec.Reject { why: .BadTag } }
+    for i in 0..2u64 {
+        if !w.has(world.schema.IDENTITY, o.seats[i]) { fail world.codec.Reject { why: .NoPlayer } }
+        if w.has(world.schema.SEAT, o.seats[i]) { fail world.codec.Reject { why: .Seated } }
+        if w.word(world.schema.SCORE, o.seats[i], 2)? != o.games[i] { fail world.codec.Reject { why: .StaleOpen } }
+    }
+    if !w.has(world.schema.MAP, o.map) || content_of(w, world.schema.MAP, o.map)? != o.map_digest { fail world.codec.Reject { why: .BadMap } }
+    if !w.has(world.schema.BOND, o.hub) { fail world.codec.Reject { why: .BondTooSmall } }
+    let leases: u32 = 1
+    for e in w.each(world.schema.LEASE) {
+        let l = lease_of(w, e)?
+        if l.hub == o.hub && l.status != FAULTED { leases += 1 }
+    }
+    if w.word(world.schema.BOND, o.hub, 0)? / STAKE < leases { fail world.codec.Reject { why: .BondTooSmall } }
+}
+
+/// Locks both seats at once. Body: the opening, then signatures by seat 0, seat 1 and the hub.
+fn open(mut w: world.ecs.World, chain: world.codec.Digest, body: [u8]) fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(body)
+    let o = world.channel.Open.read(mut r)?
+    let id = o.id()
+    check_open(w, chain, o)?
+    for e in [o.seats[0], o.seats[1], o.hub] {
+        if !world.codec.verify(key_of(w, e)?, id, world.codec.sig(mut r)?) { fail world.codec.Reject { why: .BadSignature } }
+    }
+    world.codec.done(r)?
+    w.enter(world.schema.S_OPEN)
+    let e = w.spawn()?
+    put_lease(mut w, e, Lease { id, hub: o.hub, seats: o.seats, map: o.map, deadline: height(w)? + LEASE_BLOCKS, status: LIVE })?
+    for i in 0..2u64 {
+        let s = o.seats[i]
+        w.put_words(world.schema.SEAT, s, [e])?
+        w.put_words(world.schema.SCORE, s, [w.word(world.schema.SCORE, s, 0)?, w.word(world.schema.SCORE, s, 1)?, o.games[i] + 1])?
+    }
+}
+
+/// Replays a finished match inside the block, scores it and unlocks both seats. The lease row
+/// stays until its deadline so that a hub can still be punished for signing two histories.
+fn settle(mut w: world.ecs.World, body: [u8]) fails { world.codec.Reject } {
+    let s = world.channel.Settlement.decode(body)?
+    let l = lease_of(w, s.lease)?
+    if l.status != LIVE { fail world.codec.Reject { why: .NoChannel } }
+    check_content(w.row(world.schema.MAP, l.map)?, s.map)?
+    let run = world.channel.judge(l.id, key_of(w, l.hub)?, [key_of(w, l.seats[0])?, key_of(w, l.seats[1])?], s)?
+    let got = [world.rules.gems(run.world, 0)?, world.rules.gems(run.world, 1)?]
+    w.enter(world.schema.S_SETTLE)
+    for i in 0..2u64 {
+        let e = l.seats[i]
+        let won: u32 = if got[i] > got[1 - i] { 1 } else { 0 }
+        w.put_words(world.schema.SCORE, e, [w.word(world.schema.SCORE, e, 0)? + got[i], w.word(world.schema.SCORE, e, 1)? + won, w.word(world.schema.SCORE, e, 2)?])?
+    }
+    unlock(mut w, l)?
+    mark(mut w, l.hub, 0)?
+    put_lease(mut w, s.lease, Lease { status: SETTLED, ..l })?
+}
+
+/// Checks evidence, moves one stake from the hub's bond to the two seats, and closes the lease.
+fn fault(mut w: world.ecs.World, body: [u8]) fails { world.codec.Reject } {
+    let f = world.channel.Fault.decode(body)?
+    let l = lease_of(w, f.lease())?
+    if l.status == FAULTED { fail world.codec.Reject { why: .NoChannel } }
+    check_content(w.row(world.schema.MAP, l.map)?, f.map())?
+    f.check(l.id, key_of(w, l.hub)?)?
+    w.enter(world.schema.S_FAULT)
+    if l.status == LIVE { unlock(mut w, l)? }
+    w.put_words(world.schema.BOND, l.hub, [w.word(world.schema.BOND, l.hub, 0)? - STAKE])?
+    for s in l.seats { w.put_words(world.schema.WALLET, s, [w.word(world.schema.WALLET, s, 0)? + STAKE / 2])? }
+    mark(mut w, l.hub, 2)?
+    put_lease(mut w, f.lease(), Lease { status: FAULTED, ..l })?
+}
+
+pub struct Block {
+    pub chain: world.codec.Digest
+    pub height: u32
+    pub epoch: u32
+    pub parent: world.codec.Digest
+    pub proposer: u8
+    pub state: world.codec.Digest
+    pub events: world.codec.Digest
+    pub txs: Vec<Vec<u8>>
+}
+
+/// Hashes the header; the transactions enter through their own digest.
+pub fn Block.hash(b: Block) -> world.codec.Digest {
+    let w = std.bytes.Writer.new()
+    b.put_header(mut w)
+    let t = std.bytes.Writer.new()
+    b.put_txs(mut t)
+    w.push_bytes(world.codec.hash("wc/txs", t.view_of()).b)
+    world.codec.hash("wc/block", w.view_of())
+}
+
+fn Block.put_header(b: Block, mut w: std.bytes.Writer) {
+    w.push_bytes(b.chain.b)
+    w.push_u32_le(b.height)
+    w.push_u32_le(b.epoch)
+    w.push_bytes(b.parent.b)
+    w.push_u8(b.proposer)
+    w.push_bytes(b.state.b)
+    w.push_bytes(b.events.b)
+}
+
+fn Block.put_txs(b: Block, mut w: std.bytes.Writer) {
+    w.push_u32_le(b.txs.len().to_u32())
+    for t in b.txs { world.codec.put_blob(mut w, t) }
+}
+
+pub fn Block.put(b: Block, mut w: std.bytes.Writer) {
+    b.put_header(mut w)
+    b.put_txs(mut w)
+}
+
+pub fn Block.read(mut r: std.bytes.Reader) -> Block fails { world.codec.Reject } {
+    let chain = world.codec.digest(mut r)?
+    let height = world.codec.u32(mut r)?
+    let epoch = world.codec.u32(mut r)?
+    let parent = world.codec.digest(mut r)?
+    let proposer = world.codec.u8(mut r)?
+    let state = world.codec.digest(mut r)?
+    let events = world.codec.digest(mut r)?
+    let txs: Vec<Vec<u8>> = []
+    for _ in 0..world.codec.count(mut r, MAX_TXS)? { txs.push(world.codec.blob(mut r, MAX_TX)?) }
+    Block { chain, height, epoch, parent, proposer, state, events, txs: move txs }
+}
+
+pub fn events_root(w: world.ecs.World) -> world.codec.Digest {
+    let out = std.bytes.Writer.new()
+    w.put_events(mut out)
+    world.codec.hash("wc/events", out.view_of())
+}
+
+/// Re-executes a block on its parent's state and checks both roots.
+pub fn execute(parent: world.ecs.World, b: Block) -> world.ecs.World fails { world.codec.Reject } {
+    let w = parent.clone()
+    frame(mut w, b.chain, b.height, b.txs)?
+    if w.root() != b.state || events_root(w) != b.events { fail world.codec.Reject { why: .BadBlock } }
+    w
+}
+
+/// Builds a block from the candidates that apply, in order, and returns its post-state.
+pub fn build(parent: world.ecs.World, chain: world.codec.Digest, parent_hash: world.codec.Digest, epoch: u32, proposer: u8, candidates: Vec<Vec<u8>>) -> (Block, world.ecs.World) fails { world.codec.Reject } {
+    let h = height(parent)? + 1
+    let w = parent.clone()
+    begin_frame(mut w, h)?
+    let txs = overlay(mut w, chain, candidates)
+    let b = Block { chain, height: h, epoch, parent: parent_hash, proposer, state: w.root(), events: events_root(w), txs: move txs }
+    (move b, move w)
+}
+
+/// Applies every candidate that fits and returns those. Block building and the client's
+/// optimistic view share this, so a prediction uses the code that will judge it.
+pub fn overlay(mut w: world.ecs.World, chain: world.codec.Digest, candidates: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let kept: Vec<Vec<u8>> = []
+    for t in candidates {
+        if kept.len() >= MAX_TXS { break }
+        let trial = w.clone()
+        let ok = try { apply(mut trial, chain, t)?; true } catch { world.codec.Reject { .. } => false }
+        if ok {
+            w = move trial
+            kept.push(t.clone())
+        }
+    }
+    kept
+}

@@ -1,0 +1,107 @@
+namespace world.ecs
+
+priv fn toy() -> Schema {
+    Schema {
+        types: [
+            TypeDecl { id: 1, name: "clock", kind: .Resource, placement: .Shared, size: 1 }
+            TypeDecl { id: 2, name: "hp", kind: .Component, placement: .Shared, size: 1 }
+            TypeDecl { id: 3, name: "skin", kind: .Content, placement: .Committed, size: 1 }
+            TypeDecl { id: 4, name: "pawn", kind: .Component, placement: .Channel, size: 1 }
+            TypeDecl { id: 5, name: "camera", kind: .Component, placement: .Local, size: 0 }
+        ]
+        systems: [
+            SystemDecl { id: 1, name: "all", spawns: true, writes: [1, 2, 3] }
+            SystemDecl { id: 2, name: "narrow", spawns: false, writes: [2] }
+            SystemDecl { id: 3, name: "rogue", spawns: true, writes: [4, 5] }
+        ]
+    }
+}
+
+priv fn why_put(mut w: World, id: u16, e: u32, move d: Vec<u8>) -> Option<world.codec.Why> {
+    try { w.put(id, e, move d)?; .None } catch { world.codec.Reject { why } => .Some(why) }
+}
+
+test "a system writes only what the schema declares" {
+    let w = World.new(.Chain, toy())
+    w.enter(1)
+    let e = w.spawn()?
+    assert why_put(mut w, 2, e, [9]) is .None
+    w.enter(2)
+    assert why_put(mut w, 2, e, [8]) is .None
+    assert why_put(mut w, 1, 0, [8]) is .Some(.UndeclaredWrite)
+    w.enter(99)
+    assert why_put(mut w, 2, e, [8]) is .Some(.UndeclaredWrite)
+}
+
+test "the chain realm refuses channel and local types even from a system that declares them" {
+    let w = World.new(.Chain, toy())
+    w.enter(3)
+    let e = w.spawn()?
+    assert why_put(mut w, 4, e, [1]) is .Some(.Misplaced)
+    assert why_put(mut w, 5, e, []) is .Some(.Misplaced)
+    let m = World.new(.Match, toy())
+    m.enter(3)
+    let p = m.spawn()?
+    assert why_put(mut m, 4, p, [1]) is .None
+    assert why_put(mut m, 5, p, []) is .Some(.Misplaced)
+}
+
+test "the static schema check finds the same misplaced writer" {
+    let why = try { toy().check(.Chain)?; Option<world.codec.Why>.None } catch { world.codec.Reject { why } => .Some(why) }
+    assert why is .Some(.Misplaced)
+}
+
+test "rows have a fixed size, a live owner, and resources belong to entity zero" {
+    let w = World.new(.Chain, toy())
+    w.enter(1)
+    let e = w.spawn()?
+    assert why_put(mut w, 2, e, [1, 2]) is .Some(.WrongSize)
+    assert why_put(mut w, 2, e + 1, [1]) is .Some(.NoEntity)
+    assert why_put(mut w, 1, e, [1]) is .Some(.NoEntity)
+    assert why_put(mut w, 1, 0, [1]) is .None
+}
+
+test "each write moves only its own root" {
+    let w = World.new(.Chain, toy())
+    w.enter(1)
+    let e = w.spawn()?
+    let a = w.roots()
+    w.put(2, e, [1])?
+    let b = w.roots()
+    assert a.components != b.components
+    assert a.entities == b.entities && a.resources == b.resources && a.content == b.content
+    assert a.systems == b.systems && a.placement == b.placement
+    w.put(3, e, [1])?
+    let c = w.roots()
+    assert b.components == c.components && b.content != c.content
+}
+
+test "encode then decode is identity, and write order does not change the root" {
+    let a = World.new(.Chain, toy())
+    a.enter(1)
+    let _ = a.spawn()?
+    let _ = a.spawn()?
+    let b = a.clone()
+    a.put(2, 1, [7])?
+    a.put(2, 2, [8])?
+    b.put(2, 2, [8])?
+    b.put(2, 1, [7])?
+    assert a.root() == b.root()
+    let out = std.bytes.Writer.new()
+    a.encode(mut out)
+    let r = std.bytes.Reader.new(out.view_of())
+    let c = World.decode(.Chain, toy(), mut r)?
+    world.codec.done(r)?
+    assert c.root() == a.root()
+}
+
+test "despawn clears every row and never reuses the id" {
+    let w = World.new(.Chain, toy())
+    w.enter(1)
+    let e = w.spawn()?
+    w.put(2, e, [1])?
+    w.put(3, e, [1])?
+    w.despawn(e)?
+    assert !w.alive(e) && !w.has(2, e) && !w.has(3, e)
+    assert w.spawn()? == e + 1
+}

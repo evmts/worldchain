@@ -1,0 +1,77 @@
+namespace world.rules
+
+/// Spawns in opposite corners, one wall beside seat 0, gems on the diagonal.
+pub fn sample_map() -> Vec<u8> {
+    let m: Vec<u8> = b"GEM1"
+    for i in 0..64u64 {
+        m.push(match i { 0 => 2, 63 => 3, 8 => 1, 2 | 27 | 36 => 4, _ => 0 })
+    }
+    m
+}
+
+priv fn start() -> world.ecs.World fails { world.codec.Reject } {
+    begin(world.codec.hash("test", b"seed"), sample_map())?
+}
+
+priv fn at(w: world.ecs.World, seat: u32) -> (u32, u32) fails { world.codec.Reject } {
+    (w.word(world.schema.PAWN, seat + 1, 0)?, w.word(world.schema.PAWN, seat + 1, 1)?)
+}
+
+test "walls and edges hold a pawn in place" {
+    let w = start()?
+    step(mut w, UP, DOWN)?
+    assert at(w, 0)? == (0, 0) && at(w, 1)? == (7, 7)
+    step(mut w, DOWN, RIGHT)?
+    assert at(w, 0)? == (0, 0) && at(w, 1)? == (7, 7)
+    step(mut w, RIGHT, LEFT)?
+    assert at(w, 0)? == (1, 0) && at(w, 1)? == (6, 7)
+}
+
+test "a gem moves to the purse and the board refills" {
+    let w = start()?
+    step(mut w, RIGHT, STAY)?
+    assert gems(w, 0)? == 0
+    step(mut w, RIGHT, STAY)?
+    assert gems(w, 0)? == 1 && gems(w, 1)? == 0
+    assert w.each(world.schema.GEM).len() == 3
+    assert w.each(world.schema.GEM)[2] == 6
+}
+
+test "pawns never share or swap a cell" {
+    let w = start()?
+    w.enter(world.schema.S_STEER)
+    w.put_words(world.schema.PAWN, 1, [4, 6, 0])?
+    w.put_words(world.schema.PAWN, 2, [5, 6, 1])?
+    step(mut w, RIGHT, LEFT)?
+    assert at(w, 0)? == (4, 6) && at(w, 1)? == (5, 6)
+    step(mut w, RIGHT, STAY)?
+    assert at(w, 0)? == (4, 6)
+    step(mut w, RIGHT, RIGHT)?
+    assert at(w, 0)? == (5, 6) && at(w, 1)? == (6, 6)
+}
+
+test "a match ends after its last tick" {
+    let w = start()?
+    for _ in 0..TICKS { step(mut w, STAY, STAY)? }
+    assert finished(w)?
+    let refused = try { step(mut w, STAY, STAY)?; false } catch { world.codec.Reject { why } => why == .BadTick }
+    assert refused
+}
+
+test "bad maps are refused" {
+    let bad = sample_map()
+    bad[4] = 0
+    let refused = try { check_map(bad)?; false } catch { world.codec.Reject { why } => why == .BadMap }
+    assert refused
+}
+
+test "random play keeps every invariant" (seed: u64) {
+    let w = start()?
+    let x = seed * 7919 + 1
+    for _ in 0..TICKS {
+        x = (x * 48271) % 2147483647
+        step(mut w, (x % 5).to_u8(), (x / 5 % 5).to_u8())?
+        assert at(w, 0)? != at(w, 1)?
+        assert w.each(world.schema.GEM).len() == 3
+    }
+}

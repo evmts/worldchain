@@ -1,0 +1,9 @@
+Package {
+    name: "world"
+    entry: "world.entry"
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: ["wc_*"]
+    }
+}

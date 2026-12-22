@@ -1,0 +1,212 @@
+namespace world.chain
+
+pub fn seed(name: str) -> world.codec.Digest { world.codec.hash("test", std.bytes.of_str(name)) }
+pub fn id() -> world.codec.Digest { seed("chain") }
+
+pub fn pad(name: str) -> Vec<u8> {
+    let v: Vec<u8> = std.bytes.of_str(name)
+    while v.len() < 16 { v.push(0) }
+    v
+}
+
+pub fn genesis(validators: Vec<world.codec.Digest>) -> Genesis {
+    Genesis {
+        name: b"test"
+        artifact: world.codec.Digest.zero()
+        registry: world.schema.registry()
+        epoch_ms: 500
+        validators: validators.clone()
+        grants: [Grant { key: world.codec.public(seed("hub")), name: pad("hub"), credits: 1000 }]
+    }
+}
+
+pub fn words(xs: [u32]) -> Vec<u8> {
+    let d: Vec<u8> = []
+    for x in xs { d.push_u32_le(x) }
+    d
+}
+
+pub fn publish_body(kind: u8, bytes: [u8]) -> Vec<u8> {
+    let d: Vec<u8> = [kind]
+    d.push_u32_le(bytes.len().to_u32())
+    d.push_bytes(world.codec.hash("wc/bytes", bytes).b)
+    d
+}
+
+/// Hub 1 bonded with 500, players 2 and 3 joined, map 4 published.
+pub fn ready() -> world.ecs.World fails { world.codec.Reject } {
+    let w = genesis([seed("v")]).world()?
+    frame(mut w, id(), 1, [
+        sign_tx(seed("hub"), id(), POST_BOND, 1, words([500]))
+        sign_tx(seed("a"), id(), JOIN, 0, pad("ann"))
+        sign_tx(seed("b"), id(), JOIN, 0, pad("bob"))
+        sign_tx(seed("hub"), id(), PUBLISH, 2, publish_body(0, world.rules.sample_map()))
+    ])?
+    w
+}
+
+pub fn opening(w: world.ecs.World) -> world.channel.Open fails { world.codec.Reject } {
+    world.channel.Open {
+        chain: id()
+        hub: 1
+        seats: [2, 3]
+        games: [w.word(world.schema.SCORE, 2, 2)?, w.word(world.schema.SCORE, 3, 2)?]
+        map: 4
+        map_digest: content_of(w, world.schema.MAP, 4)?
+        valid_until: height(w)? + 5
+    }
+}
+
+pub fn open_tx(o: world.channel.Open) -> Vec<u8> {
+    let d = o.encode()
+    for who in ["a", "b", "hub"] { d.push_bytes(world.codec.sign(seed(who), o.id()).b) }
+    witness_tx(OPEN, d)
+}
+
+/// A finished session on lease 5.
+pub fn finished(o: world.channel.Open) -> world.channel.Session fails { world.codec.Reject } {
+    let keys = [world.codec.public(seed("a")), world.codec.public(seed("b")), world.codec.public(seed("hub"))]
+    let s = world.channel.Session.new(o.clone(), 5, keys, world.rules.sample_map())?
+    for i in 0..world.rules.TICKS {
+        let x = if i < 2 { world.rules.RIGHT } else { world.rules.STAY }
+        if x != 0 { s.offer(0, i, x, s.act(seed("a"), 0, x)?)? }
+        let _ = s.tick(seed("hub"))?
+    }
+    s
+}
+
+priv fn why_frame(w: world.ecs.World, move txs: Vec<Vec<u8>>) -> Option<world.codec.Why> {
+    let t = w.clone()
+    try { frame(mut t, id(), height(w)? + 1, txs)?; .None } catch { world.codec.Reject { why } => .Some(why) }
+}
+
+/// Wallets plus bonds. Always equals the `SUPPLY` resource.
+priv fn credits(w: world.ecs.World) -> u32 fails { world.codec.Reject } {
+    let sum: u32 = 0
+    for e in w.each(world.schema.WALLET) { sum += w.word(world.schema.WALLET, e, 0)? }
+    for e in w.each(world.schema.BOND) { sum += w.word(world.schema.BOND, e, 0)? }
+    sum
+}
+
+test "joining, walking and publishing" {
+    let w = ready()?
+    assert find(w, world.codec.public(seed("a"))) is .Some(2)
+    assert w.word(world.schema.BOND, 1, 0)? == 500 && w.word(world.schema.WALLET, 1, 0)? == 500
+    let x = w.word(world.schema.POSITION, 2, 0)?
+    frame(mut w, id(), 2, [sign_tx(seed("a"), id(), WALK, 1, [world.rules.RIGHT])])?
+    assert w.word(world.schema.POSITION, 2, 0)? == x + 1
+    assert credits(w)? == w.word(world.schema.SUPPLY, 0, 0)?
+}
+
+test "accounts cannot replay, forge or cross chains" {
+    let w = ready()?
+    assert why_frame(w, [sign_tx(seed("a"), id(), WALK, 0, [4])]) is .Some(.WrongNonce)
+    assert why_frame(w, [sign_tx(seed("a"), seed("other chain"), WALK, 1, [4])]) is .Some(.BadSignature)
+    assert why_frame(w, [sign_tx(seed("nobody"), id(), WALK, 1, [4])]) is .Some(.NoPlayer)
+    assert why_frame(w, [sign_tx(seed("a"), id(), JOIN, 0, pad("ann2"))]) is .Some(.Taken)
+    let twice = sign_tx(seed("a"), id(), WALK, 1, [4])
+    assert why_frame(w, [twice.clone(), twice]) is .Some(.WrongNonce)
+    let padded = sign_tx(seed("a"), id(), WALK, 1, [4])
+    padded.push(0)
+    assert why_frame(w, [padded]) is .Some(.Trailing)
+}
+
+test "opening locks both seats once" {
+    let w = ready()?
+    let tx = open_tx(opening(w)?)
+    frame(mut w, id(), 2, [tx.clone()])?
+    assert w.word(world.schema.SEAT, 2, 0)? == 5 && w.word(world.schema.SEAT, 3, 0)? == 5
+    assert why_frame(w, [tx.clone()]) is .Some(.Seated)
+    frame(mut w, id(), 2 + LEASE_BLOCKS, [])?
+    assert why_frame(w, [move tx]) is .Some(.StaleOpen)
+}
+
+test "an opening needs all three signatures and a bond for every lease" {
+    let w = ready()?
+    let o = opening(w)?
+    let d = o.encode()
+    for who in ["a", "a", "hub"] { d.push_bytes(world.codec.sign(seed(who), o.id()).b) }
+    assert why_frame(w, [witness_tx(OPEN, d)]) is .Some(.BadSignature)
+    let poor = Genesis { grants: [Grant { key: world.codec.public(seed("hub")), name: pad("hub"), credits: 99 }], ..genesis([seed("v")]) }.world()?
+    frame(mut poor, id(), 1, [
+        sign_tx(seed("hub"), id(), POST_BOND, 1, words([99]))
+        sign_tx(seed("a"), id(), JOIN, 0, pad("ann"))
+        sign_tx(seed("b"), id(), JOIN, 0, pad("bob"))
+        sign_tx(seed("hub"), id(), PUBLISH, 2, publish_body(0, world.rules.sample_map()))
+    ])?
+    assert why_frame(poor, [open_tx(opening(poor)?)]) is .Some(.BondTooSmall)
+}
+
+test "settlement replays the match, scores it and unlocks" {
+    let w = ready()?
+    let o = opening(w)?
+    frame(mut w, id(), 2, [open_tx(o)])?
+    let tx = witness_tx(SETTLE, finished(o)?.settle()?.encode())
+    assert tx.len() < 600
+    frame(mut w, id(), 3, [tx.clone()])?
+    assert !w.has(world.schema.SEAT, 2) && !w.has(world.schema.SEAT, 3)
+    assert w.word(world.schema.SCORE, 2, 0)? == 1 && w.word(world.schema.SCORE, 2, 1)? == 1
+    assert w.word(world.schema.SCORE, 3, 0)? == 0
+    assert w.word(world.schema.RECORD, 1, 0)? == 1
+    assert why_frame(w, [move tx]) is .Some(.NoChannel)
+}
+
+test "settlement refuses a map that does not match the committed hash" {
+    let w = ready()?
+    let o = opening(w)?
+    frame(mut w, id(), 2, [open_tx(o)])?
+    let s = finished(o)?.settle()?
+    s.map[5] = 1
+    assert why_frame(w, [witness_tx(SETTLE, s.encode())]) is .Some(.BadContent)
+}
+
+test "a hub that signs two histories pays both seats, even after settling" {
+    let w = ready()?
+    let o = opening(w)?
+    frame(mut w, id(), 2, [open_tx(o)])?
+    let s = finished(o)?
+    frame(mut w, id(), 3, [witness_tx(SETTLE, s.settle()?.encode())])?
+    let keys = [world.codec.public(seed("a")), world.codec.public(seed("b")), world.codec.public(seed("hub"))]
+    let other = world.channel.Session.new(o, 5, keys, world.rules.sample_map())?
+    let _ = other.tick(seed("hub"))?
+    let tx = witness_tx(FAULT, other.compare(s.settle()?)?.encode())
+    frame(mut w, id(), 4, [tx.clone()])?
+    assert w.word(world.schema.BOND, 1, 0)? == 400
+    assert w.word(world.schema.WALLET, 2, 0)? == 50 && w.word(world.schema.WALLET, 3, 0)? == 50
+    assert w.word(world.schema.RECORD, 1, 2)? == 1
+    assert credits(w)? == w.word(world.schema.SUPPLY, 0, 0)?
+    assert why_frame(w, [move tx]) is .Some(.NoChannel)
+}
+
+test "an unfinished match expires, unlocks and counts against the hub" {
+    let w = ready()?
+    frame(mut w, id(), 2, [open_tx(opening(w)?)])?
+    frame(mut w, id(), 1 + LEASE_BLOCKS, [])?
+    assert w.has(world.schema.SEAT, 2)
+    frame(mut w, id(), 2 + LEASE_BLOCKS, [])?
+    assert !w.has(world.schema.SEAT, 2) && !w.has(world.schema.LEASE, 5)
+    assert w.word(world.schema.RECORD, 1, 1)? == 1 && w.word(world.schema.SCORE, 2, 0)? == 0
+}
+
+test "build and execute agree, and a wrong root is refused" {
+    let w = genesis([seed("v")]).world()?
+    let good = sign_tx(seed("a"), id(), JOIN, 0, pad("ann"))
+    let (b, after) = build(w, id(), seed("parent"), 1, 0, [good, [1, 2, 3]])?
+    assert b.txs.len() == 1
+    assert execute(w, b)?.root() == after.root()
+    let bad = Block { state: seed("x"), ..b.clone() }
+    let refused = try { let _ = execute(w, bad)?; false } catch { world.codec.Reject { why } => why == .BadBlock }
+    assert refused
+    let out = std.bytes.Writer.new()
+    b.put(mut out)
+    let r = std.bytes.Reader.new(out.view_of())
+    assert Block.read(mut r)?.hash() == b.hash()
+}
+
+test "content is checked by length and hash" {
+    let w = ready()?
+    let row = std.slice.to_vec(w.row(world.schema.MAP, 4)?)
+    check_content(row, world.rules.sample_map())?
+    let refused = try { check_content(row, b"wrong")?; false } catch { world.codec.Reject { why } => why == .BadContent }
+    assert refused
+}

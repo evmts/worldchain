@@ -1,0 +1,406 @@
+/// The engine: entities, tables of canonical rows, a write-checked schedule, separate roots.
+/// It knows nothing about any game. A `Schema` declares every type's placement and every
+/// system's writes, and `World.put` refuses whatever the schema does not declare.
+namespace world.ecs
+
+/// Where a type's bytes live. This is a consensus rule, not a client convention.
+@derive(Copy, Eq)
+pub enum Placement {
+    /// Full bytes in chain state.
+    Shared
+    /// Length and hash in chain state; bytes travel off chain and are verified on arrival.
+    Committed
+    /// Bytes exist only inside a match; the chain sees them while replaying a settlement.
+    Channel
+    /// Presentation. No consensus code path can write it.
+    Local
+}
+
+/// Which root commits a type.
+@derive(Copy, Eq)
+pub enum Kind { Component, Resource, Content, Lease }
+
+/// The chain world and a match world run on the same engine and admit different placements.
+@derive(Copy, Eq)
+pub enum Realm { Chain, Match }
+
+pub struct TypeDecl {
+    pub id: u16
+    pub name: str
+    pub kind: Kind
+    pub placement: Placement
+    /// Exact byte size of one row. Zero only for `Local`, which has no codec.
+    pub size: u32
+}
+
+pub struct SystemDecl {
+    pub id: u16
+    pub name: str
+    pub spawns: bool
+    pub writes: Vec<u16>
+}
+
+pub struct Schema {
+    pub types: Vec<TypeDecl>
+    /// In execution order.
+    pub systems: Vec<SystemDecl>
+}
+
+pub struct Row { pub entity: u32, pub data: Vec<u8> }
+pub struct Table { pub id: u16, pub rows: Vec<Row> }
+
+/// One write. A client that applies a block's events to a copy of the tables reaches the block's
+/// state root without running any system. `type_id` 0 is the entity set itself.
+pub struct Event {
+    pub system: u16
+    pub type_id: u16
+    pub entity: u32
+    pub data: Option<Vec<u8>>
+}
+
+pub struct World {
+    pub realm: Realm
+    pub schema: Schema
+    /// Entity ids are never reused. Entity 0 owns resources.
+    pub next: u32
+    pub live: Vec<u32>
+    pub tables: Vec<Table>
+    pub system: u16
+    pub events: Vec<Event>
+}
+
+pub struct Roots {
+    pub entities: world.codec.Digest
+    pub components: world.codec.Digest
+    pub resources: world.codec.Digest
+    pub content: world.codec.Digest
+    pub leases: world.codec.Digest
+    pub systems: world.codec.Digest
+    pub placement: world.codec.Digest
+}
+
+const MAX_ROWS: u64 = 4096
+
+fn placement_tag(p: Placement) -> u8 {
+    match p { .Shared => 0, .Committed => 1, .Channel => 2, .Local => 3 }
+}
+
+fn kind_tag(k: Kind) -> u8 {
+    match k { .Component => 0, .Resource => 1, .Content => 2, .Lease => 3 }
+}
+
+pub fn admits(realm: Realm, p: Placement) -> bool {
+    match realm {
+        .Chain => p is .Shared | .Committed
+        .Match => p is .Channel
+    }
+}
+
+/// Static half of the placement rule: no declared system may write a type its realm cannot hold.
+pub fn Schema.check(s: Schema, realm: Realm) fails { world.codec.Reject } {
+    let last: u16 = 0
+    for t in s.types {
+        if t.id <= last { fail world.codec.Reject { why: .BadSchema } }
+        if (t.placement == .Local) != (t.size == 0) { fail world.codec.Reject { why: .BadSchema } }
+        if (t.placement == .Committed) != (t.kind == .Content) { fail world.codec.Reject { why: .BadSchema } }
+        last = t.id
+    }
+    for y in s.systems {
+        for id in y.writes {
+            let .Some(i) = type_index(s, id) else { fail world.codec.Reject { why: .BadSchema } }
+            if !admits(realm, s.types[i].placement) { fail world.codec.Reject { why: .Misplaced } }
+        }
+    }
+}
+
+fn type_index(s: Schema, id: u16) -> Option<u64> {
+    for i in 0..s.types.len() {
+        if s.types[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Schema.put_types(s: Schema, mut w: std.bytes.Writer) {
+    w.push_u32_le(s.types.len().to_u32())
+    for t in s.types {
+        w.push_u16_le(t.id)
+        world.codec.put_blob(mut w, std.bytes.of_str(t.name))
+        w.push_u8(kind_tag(t.kind))
+        w.push_u8(placement_tag(t.placement))
+        w.push_u32_le(t.size)
+    }
+}
+
+pub fn Schema.put_systems(s: Schema, mut w: std.bytes.Writer) {
+    w.push_u32_le(s.systems.len().to_u32())
+    for y in s.systems {
+        w.push_u16_le(y.id)
+        world.codec.put_blob(mut w, std.bytes.of_str(y.name))
+        w.push_u8(if y.spawns { 1 } else { 0 })
+        w.push_u32_le(y.writes.len().to_u32())
+        for id in y.writes { w.push_u16_le(id) }
+    }
+}
+
+pub fn World.new(realm: Realm, move schema: Schema) -> World {
+    let tables: Vec<Table> = []
+    for t in schema.types {
+        if admits(realm, t.placement) { tables.push(Table { id: t.id, rows: [] }) }
+    }
+    World { realm, schema: move schema, next: 1, live: [], tables: move tables, system: 0, events: [] }
+}
+
+/// Makes `system` the active writer until the next `enter`.
+pub fn World.enter(mut w: World, system: u16) { w.system = system }
+
+fn active(w: World) -> u64 fails { world.codec.Reject } {
+    for i in 0..w.schema.systems.len() {
+        if w.schema.systems[i].id == w.system { return i }
+    }
+    fail world.codec.Reject { why: .UndeclaredWrite }
+}
+
+fn table_index(w: World, id: u16) -> Option<u64> {
+    for i in 0..w.tables.len() {
+        if w.tables[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// First index whose entity is not below `e`.
+fn row_at(rows: Vec<Row>, e: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if rows[mid].entity < e { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn World.alive(w: World, e: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = w.live.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if w.live[mid] < e { lo = mid + 1 } else { hi = mid }
+    }
+    lo < w.live.len() && w.live[lo] == e
+}
+
+/// The write check. Returns the table index.
+fn writable(w: World, id: u16) -> u64 fails { world.codec.Reject } {
+    let sys = active(w)?
+    if !w.schema.systems[sys].writes.contains(id) { fail world.codec.Reject { why: .UndeclaredWrite } }
+    let .Some(t) = table_index(w, id) else { fail world.codec.Reject { why: .Misplaced } }
+    t
+}
+
+pub fn World.spawn(mut w: World) -> u32 fails { world.codec.Reject } {
+    let sys = active(w)?
+    if !w.schema.systems[sys].spawns { fail world.codec.Reject { why: .UndeclaredWrite } }
+    if w.live.len() >= MAX_ROWS { fail world.codec.Reject { why: .Full } }
+    let e = w.next
+    w.next += 1
+    w.live.push(e)
+    w.events.push(Event { system: w.system, type_id: 0, entity: e, data: .Some([]) })
+    e
+}
+
+/// Removes the entity and every row it owns. The system must be allowed to write each of them.
+pub fn World.despawn(mut w: World, e: u32) fails { world.codec.Reject } {
+    let sys = active(w)?
+    if !w.schema.systems[sys].spawns { fail world.codec.Reject { why: .UndeclaredWrite } }
+    if !w.alive(e) { fail world.codec.Reject { why: .NoEntity } }
+    for i in 0..w.tables.len() {
+        let id = w.tables[i].id
+        if w.has(id, e) { w.del(id, e)? }
+    }
+    w.live.retain { x => x != e }
+    w.events.push(Event { system: w.system, type_id: 0, entity: e, data: .None })
+}
+
+pub fn World.put(mut w: World, id: u16, e: u32, move data: Vec<u8>) fails { world.codec.Reject } {
+    let t = writable(w, id)?
+    let .Some(d) = type_index(w.schema, id) else { fail world.codec.Reject { why: .BadSchema } }
+    if data.len() != w.schema.types[d].size.to_u64() { fail world.codec.Reject { why: .WrongSize } }
+    if w.schema.types[d].kind == .Resource {
+        if e != 0 { fail world.codec.Reject { why: .NoEntity } }
+    } else if !w.alive(e) {
+        fail world.codec.Reject { why: .NoEntity }
+    }
+    let at = row_at(w.tables[t].rows, e)
+    w.events.push(Event { system: w.system, type_id: id, entity: e, data: .Some(data.clone()) })
+    if at < w.tables[t].rows.len() && w.tables[t].rows[at].entity == e {
+        w.tables[t].rows[at].data = move data
+    } else {
+        w.tables[t].rows.insert(at, Row { entity: e, data: move data }) ?? fail world.codec.Reject { why: .NoEntity }
+    }
+}
+
+pub fn World.del(mut w: World, id: u16, e: u32) fails { world.codec.Reject } {
+    let t = writable(w, id)?
+    let at = row_at(w.tables[t].rows, e)
+    if at >= w.tables[t].rows.len() || w.tables[t].rows[at].entity != e { fail world.codec.Reject { why: .NoEntity } }
+    let _ = w.tables[t].rows.remove(at) ?? fail world.codec.Reject { why: .NoEntity }
+    w.events.push(Event { system: w.system, type_id: id, entity: e, data: .None })
+}
+
+pub fn World.has(w: World, id: u16, e: u32) -> bool {
+    let .Some(t) = table_index(w, id) else { return false }
+    let at = row_at(w.tables[t].rows, e)
+    at < w.tables[t].rows.len() && w.tables[t].rows[at].entity == e
+}
+
+/// The row's bytes, or `NoEntity`.
+pub fn World.row(w: World, id: u16, e: u32) -> [u8] from { w } fails { world.codec.Reject } {
+    let .Some(t) = table_index(w, id) else { fail world.codec.Reject { why: .Misplaced } }
+    let at = row_at(w.tables[t].rows, e)
+    if at >= w.tables[t].rows.len() || w.tables[t].rows[at].entity != e { fail world.codec.Reject { why: .NoEntity } }
+    w.tables[t].rows[at].data.view_of()
+}
+
+/// Most rows are a few `u32`s. This is the `i`th one.
+pub fn World.word(w: World, id: u16, e: u32, i: u64) -> u32 fails { world.codec.Reject } {
+    let d = w.row(id, e)?
+    let r = std.bytes.Reader.new(d[i * 4..])
+    world.codec.u32(mut r)?
+}
+
+pub fn World.put_words(mut w: World, id: u16, e: u32, xs: [u32]) fails { world.codec.Reject } {
+    let d: Vec<u8> = Vec.with_capacity(xs.len() * 4)
+    for x in xs { d.push_u32_le(x) }
+    w.put(id, e, move d)?
+}
+
+pub fn World.put_digest(mut w: World, id: u16, e: u32, d: world.codec.Digest) fails { world.codec.Reject } {
+    w.put(id, e, std.slice.to_vec(d.b[..]))?
+}
+
+/// Entities holding `id`, ascending. This is the only query order systems may rely on.
+pub fn World.each(w: World, id: u16) -> Vec<u32> {
+    let .Some(t) = table_index(w, id) else { return [] }
+    [r.entity for r in w.tables[t].rows]
+}
+
+fn kind_root(w: World, k: Kind) -> world.codec.Digest {
+    let out = std.bytes.Writer.new()
+    for t in w.tables {
+        let .Some(d) = type_index(w.schema, t.id) else { continue }
+        if w.schema.types[d].kind != k { continue }
+        let body = std.bytes.Writer.new()
+        put_table(mut body, t)
+        out.push_bytes(world.codec.hash("wc/table", body.view_of()).b)
+    }
+    world.codec.hash(match k {
+        .Component => "wc/components"
+        .Resource => "wc/resources"
+        .Content => "wc/content"
+        .Lease => "wc/leases"
+    }, out.view_of())
+}
+
+fn put_table(mut out: std.bytes.Writer, t: Table) {
+    out.push_u16_le(t.id)
+    out.push_u32_le(t.rows.len().to_u32())
+    for r in t.rows {
+        out.push_u32_le(r.entity)
+        out.push_bytes(r.data)
+    }
+}
+
+fn put_entities(mut out: std.bytes.Writer, w: World) {
+    out.push_u32_le(w.next)
+    out.push_u32_le(w.live.len().to_u32())
+    for e in w.live { out.push_u32_le(e) }
+}
+
+pub fn World.roots(w: World) -> Roots {
+    let ents = std.bytes.Writer.new()
+    put_entities(mut ents, w)
+    let types = std.bytes.Writer.new()
+    w.schema.put_types(mut types)
+    let systems = std.bytes.Writer.new()
+    w.schema.put_systems(mut systems)
+    Roots {
+        entities: world.codec.hash("wc/entities", ents.view_of())
+        components: kind_root(w, .Component)
+        resources: kind_root(w, .Resource)
+        content: kind_root(w, .Content)
+        leases: kind_root(w, .Lease)
+        systems: world.codec.hash("wc/systems", systems.view_of())
+        placement: world.codec.hash("wc/placement", types.view_of())
+    }
+}
+
+pub fn Roots.put(r: Roots, mut out: std.bytes.Writer) {
+    out.push_bytes(r.entities.b)
+    out.push_bytes(r.components.b)
+    out.push_bytes(r.resources.b)
+    out.push_bytes(r.content.b)
+    out.push_bytes(r.leases.b)
+    out.push_bytes(r.systems.b)
+    out.push_bytes(r.placement.b)
+}
+
+pub fn World.root(w: World) -> world.codec.Digest {
+    let out = std.bytes.Writer.new()
+    w.roots().put(mut out)
+    world.codec.hash("wc/state", out.view_of())
+}
+
+/// Tables only. The schema is compiled in and pinned by genesis, and events belong to one block.
+pub fn World.encode(w: World, mut out: std.bytes.Writer) {
+    put_entities(mut out, w)
+    for t in w.tables { put_table(mut out, t) }
+}
+
+pub fn World.decode(realm: Realm, move schema: Schema, mut r: std.bytes.Reader) -> World fails { world.codec.Reject } {
+    let w = World.new(realm, move schema)
+    w.next = world.codec.u32(mut r)?
+    let n = world.codec.count(mut r, MAX_ROWS)?
+    let last: u32 = 0
+    for _ in 0..n {
+        let e = world.codec.u32(mut r)?
+        if e <= last || e >= w.next { fail world.codec.Reject { why: .Unsorted } }
+        w.live.push(e)
+        last = e
+    }
+    for i in 0..w.tables.len() {
+        let id = w.tables[i].id
+        if world.codec.u16(mut r)? != id { fail world.codec.Reject { why: .BadTag } }
+        let rows = world.codec.count(mut r, MAX_ROWS)?
+        let .Some(d) = type_index(w.schema, id) else { fail world.codec.Reject { why: .BadSchema } }
+        let size = w.schema.types[d].size.to_u64()
+        let resource = w.schema.types[d].kind == .Resource
+        let prev: Option<u32> = .None
+        for _ in 0..rows {
+            let e = world.codec.u32(mut r)?
+            if prev is .Some(p) && e <= p { fail world.codec.Reject { why: .Unsorted } }
+            if resource && e != 0 || !resource && !w.alive(e) { fail world.codec.Reject { why: .NoEntity } }
+            let .Some(s) = r.take(size) else { fail world.codec.Reject { why: .Truncated } }
+            let data: Vec<u8> = Vec.with_capacity(size)
+            data.push_bytes(s)
+            w.tables[i].rows.push(Row { entity: e, data: move data })
+            prev = .Some(e)
+        }
+    }
+    w
+}
+
+/// Canonical event log of one block.
+pub fn World.put_events(w: World, mut out: std.bytes.Writer) {
+    out.push_u32_le(w.events.len().to_u32())
+    for e in w.events {
+        out.push_u16_le(e.system)
+        out.push_u16_le(e.type_id)
+        out.push_u32_le(e.entity)
+        match e.data {
+            .Some(d) => {
+                out.push_u8(1)
+                world.codec.put_blob(mut out, d)
+            }
+            .None => out.push_u8(0)
+        }
+    }
+}

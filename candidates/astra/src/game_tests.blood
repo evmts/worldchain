@@ -1,0 +1,41 @@
+namespace world
+
+test "both diagonals and no late moves" {
+    let g = board()
+    for cell in b"\x00\x01\x04\x03\x08" { place(mut g, cell)? }
+    assert g[10] == 1 && g[9] == 0 && g[11] == 5
+    let bad = try place(mut g, 2)
+    assert bad.is_err()
+    let other = board()
+    let line: [u8; 6] = [0,2,1,4,5,6]
+    for cell in line { place(mut other, cell)? }
+    assert other[10] == 2
+}
+
+test "draw and rejection preserve channel state" {
+    let g = board()
+    let moves: [u8; 9] = [0,1,2,4,3,5,7,6,8]
+    for cell in moves {
+        place(mut g, cell)?
+        let before = g
+        let repeated = try place(mut g, cell)
+        assert repeated.is_err()
+        assert std.slice.eq(before, g)
+    }
+    assert g[10] == 3 && g[9] == 0
+}
+
+test "independent bit masks classify all single-symbol boards" {
+    let masks: [u64; 8] = [7,56,448,73,146,292,273,84]
+    for n in 0..512 {
+        let g = board()
+        for i in 0..9 {
+            if (n & (1 << i)) != 0 { g[i] = 1 }
+        }
+        let expected = false
+        for line in masks {
+            if (n & line) == line { expected = true }
+        }
+        assert won(g, 1) == expected
+    }
+}

@@ -1,0 +1,133 @@
+/// Canonical little-endian bytes, domain-separated hashes and signatures.
+/// Every decoder rejects trailing bytes, so one value has exactly one encoding.
+namespace world.codec
+
+/// Why a request, transaction, block or message was refused. The name crosses the ABI as text.
+@derive(Copy, Eq, Show)
+pub enum Why {
+    Truncated
+    Trailing
+    BadTag
+    TooLong
+    Unsorted
+    BadSignature
+    UndeclaredWrite
+    Misplaced
+    WrongSize
+    NoEntity
+    BadSchema
+    UnknownOp
+    BadGenesis
+    BadBlock
+    WrongChain
+    WrongNonce
+    NoPlayer
+    Taken
+    Full
+    OutOfBounds
+    NoFunds
+    NoChannel
+    Seated
+    StaleOpen
+    BondTooSmall
+    BadMap
+    BadContent
+    BadLog
+    NotFinished
+    Diverged
+    BadTick
+    BadInput
+    NoFault
+    NotMine
+}
+
+@derive(Copy)
+pub struct Reject { pub why: Why }
+
+@derive(Copy, Eq)
+pub struct Digest { pub b: [u8; 32] }
+
+@derive(Copy, Eq)
+pub struct Sig { pub b: [u8; 64] }
+
+pub fn Digest.zero() -> Digest { Digest { b: [0u8; 32] } }
+pub fn Sig.zero() -> Sig { Sig { b: [0u8; 64] } }
+
+pub fn u8(mut r: std.bytes.Reader) -> u8 fails { Reject } {
+    let .Some(v) = r.u8() else { fail Reject { why: .Truncated } }
+    v
+}
+
+pub fn u16(mut r: std.bytes.Reader) -> u16 fails { Reject } {
+    let .Some(v) = r.u16_le() else { fail Reject { why: .Truncated } }
+    v
+}
+
+pub fn u32(mut r: std.bytes.Reader) -> u32 fails { Reject } {
+    let .Some(v) = r.u32_le() else { fail Reject { why: .Truncated } }
+    v
+}
+
+pub fn u64(mut r: std.bytes.Reader) -> u64 fails { Reject } {
+    let .Some(v) = r.u64_le() else { fail Reject { why: .Truncated } }
+    v
+}
+
+pub fn digest(mut r: std.bytes.Reader) -> Digest fails { Reject } {
+    let .Some(s) = r.take(32) else { fail Reject { why: .Truncated } }
+    let d = Digest.zero()
+    for i in 0..32 { d.b[i] = s[i] }
+    d
+}
+
+pub fn sig(mut r: std.bytes.Reader) -> Sig fails { Reject } {
+    let .Some(s) = r.take(64) else { fail Reject { why: .Truncated } }
+    let d = Sig.zero()
+    for i in 0..64 { d.b[i] = s[i] }
+    d
+}
+
+/// A `u32` length, then that many bytes, at most `cap`.
+pub fn blob(mut r: std.bytes.Reader, cap: u64) -> Vec<u8> fails { Reject } {
+    let n = u32(mut r)?.to_u64()
+    if n > cap { fail Reject { why: .TooLong } }
+    let .Some(s) = r.take(n) else { fail Reject { why: .Truncated } }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    out.push_bytes(s)
+    out
+}
+
+/// A `u32` element count, at most `cap`.
+pub fn count(mut r: std.bytes.Reader, cap: u64) -> u64 fails { Reject } {
+    let n = u32(mut r)?.to_u64()
+    if n > cap { fail Reject { why: .TooLong } }
+    n
+}
+
+pub fn done(r: std.bytes.Reader) fails { Reject } {
+    if r.remaining() != 0 { fail Reject { why: .Trailing } }
+}
+
+pub fn put_blob(mut w: std.bytes.Writer, xs: [u8]) {
+    w.push_u32_le(xs.len().to_u32())
+    w.push_bytes(xs)
+}
+
+/// SHA-256 over `domain`, a zero byte, then `body`. No two message kinds share a preimage.
+pub fn hash(domain: str, body: [u8]) -> Digest {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(domain))
+    h.update(b"\x00")
+    h.update(body)
+    Digest { b: h.finish() }
+}
+
+pub fn verify(key: Digest, msg: Digest, s: Sig) -> bool {
+    std.crypto.ed25519_verify_bytes(key.b, msg.b, s.b) is .Valid
+}
+
+pub fn sign(seed: Digest, msg: Digest) -> Sig {
+    Sig { b: std.crypto.ed25519_sign_bytes(seed.b, msg.b) }
+}
+
+pub fn public(seed: Digest) -> Digest { Digest { b: std.crypto.ed25519_public(seed.b) } }

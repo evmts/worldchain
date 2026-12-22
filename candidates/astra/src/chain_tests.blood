@@ -1,0 +1,132 @@
+namespace world
+
+priv fn network() -> [u8; 616] {
+    let authority: [u8; 32] = [1; 32]
+    let manifest: [u8; 128] = [0; 128]
+    put(mut manifest, 0, std.crypto.ed25519_public(authority))
+    genesis(manifest)
+}
+
+priv fn seed_for(seat: u8) -> [u8; 32] {
+    let seed: [u8; 32] = [0; 32]
+    std.slice.fill(mut seed, seat + 2)
+    seed
+}
+
+priv fn send(s: [u8], tx: [u8]) -> [u8; 616] fails { Reject } {
+    let authority: [u8; 32] = [1; 32]
+    let block = std.bytes.Bytes.new()
+    propose(s, tx, authority, mut block)?
+    follow(s, block)?
+}
+
+priv fn joined() -> [u8; 616] fails { Reject } {
+    let s = network()
+    for op in 1..3 {
+        for i in 0..2 {
+            let tx = std.bytes.Bytes.new()
+            let action: [u8; 3] = [op.to_u8(), i.to_u8(), 0]
+            intent_tx(s, action, seed_for(i.to_u8()), mut tx)?
+            s = send(s, tx)?
+        }
+    }
+    s
+}
+
+test "native full signed transcript matches WASM fixture" {
+    let s = joined()?
+    let log = std.bytes.Bytes.new()
+    log.push_bytes(cursor(s, 0)?)
+    let moves: [u8; 5] = [0, 3, 1, 4, 2]
+    for i in 0..5 {
+        let intent: [u8; 33] = [0; 33]
+        put(mut intent, 0, seed_for((i % 2).to_u8()))
+        intent[32] = moves[i]
+        let next = std.bytes.Bytes.new()
+        play(s, log, intent, mut next)?
+        log = move next
+    }
+    let tx = std.bytes.Bytes.new()
+    tx.push_byte(4)
+    tx.push_bytes(log)
+    let after = send(s, tx)?
+    assert number(after, SCORES) == 1
+    assert !active(after, 0)
+    assert std.enc.hex_str(after[64..96]) == "65c3c4ca7e2379ce92e7419253b25a878b87b53251252353c8b997517d788c21"
+    assert std.enc.hex_32(root(after)) == "b79b3713491230b4212100e11a7e7c857f0f4b2707d1f603f6f46e207aad3a03"
+    let duplicate = try send(after, tx)
+    assert duplicate.is_err()
+}
+
+test "signed but incorrect post-root fails after execution" {
+    let s = network()
+    let tx: [u8; 1] = [0]
+    let authority: [u8; 32] = [1; 32]
+    let h = header(transition(s, tx)?, tx)
+    h[101] ^= 1
+    let block = std.bytes.Bytes.new()
+    block.push_bytes(h)
+    block.push_bytes(std.crypto.ed25519_sign_bytes(authority, digest("wc/block/1", h)))
+    block.push_bytes(tx)
+    let output: [u8; 616] = [77; 616]
+    assert step(6, s, block, b"", mut output) == -13
+    assert output[0] == 77 && output[615] == 77
+    assert number(s, 96) == 0
+}
+
+test "columns are contiguous and enforce scope and read-only state" {
+    let shared: u64 = 0
+    let channel: u64 = 0
+    for col in schema() {
+        if col.placement == CHANNEL {
+            assert col.offset == channel
+            channel += col.width * col.rows
+        } else {
+            assert col.offset == shared
+            shared += col.width * col.rows
+        }
+    }
+    assert shared == SIZE && channel == 12
+    let s = network()
+    let changed = s
+    changed[SCORES] = 1
+    assert writable(s, changed, 4, SHARED)
+    assert !writable(s, changed, 5, SHARED)
+    changed[101] = 1
+    assert !writable(s, changed, 4, SHARED)
+    let b = board()
+    let after = b
+    place(mut after, 0)?
+    assert !writable(b, after, 4, CHANNEL)
+    assert !writable(b, after, 5, SHARED)
+}
+
+test "system dispatch rejects wrong lengths without output" {
+    let s = network()
+    let tiny: [u8; 1] = [9]
+    assert step(7, s, b"", b"", mut tiny) == -2
+    assert step(999, s, b"", b"", mut tiny) == -1
+    assert step(0, s, b"", b"", mut tiny) == -1
+    assert step(1, s, b"", b"", mut tiny) == -1
+    assert step(12, s, b"\x04", b"", mut tiny) == -5
+    assert tiny[0] == 9
+}
+
+test "seeded malformed envelopes are rejected" (seed: u64) {
+    let s = network()
+    let data: [u8; 1025] = [255; 1025]
+    let output: [u8; 1024] = [0; 1024]
+    let n = seed % 1025
+    assert step(6, s, data[..n], b"", mut output) < 0
+    assert step(3, s, data[..n], b"", mut output) < 0
+    assert step(8, s, data[..n], b"", mut output) < 0
+    assert step(10, data, b"", b"", mut output) == -1
+}
+
+test "Ed25519 RFC 8032 empty message and SHA-256 known vector" {
+    let pk = std.enc.hex_decode_vec("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")?
+    let sig = std.enc.hex_decode_vec("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")?
+    assert valid(pk, b"", sig)
+    assert !valid(pk, b"x", sig)
+    assert std.enc.hex_32(std.crypto.sha256(b"hello")) == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+}

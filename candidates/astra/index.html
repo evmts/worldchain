@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Worldchain · Three in a row</title>
+<style>
+:root{color-scheme:dark;--glass:#1c2237;--line:#333c59;--sky:#93e3ff;--mint:#adffc1;--ice:#cad1e8;--orange:#ffc186}
+*{box-sizing:border-box}body{margin:0;color:#f6f7ff;background:radial-gradient(at 40% 0,#222341 0,transparent 65%),#0e1220;font:16px system-ui,sans-serif;min-height:100vh}
+header,main,footer{width:min(940px,93vw);margin:auto}header,footer,.status,.row{display:flex;align-items:center;gap:14px;justify-content:space-between}
+header{padding:26px 0 32px}strong{font-size:21px;letter-spacing:-.7px}canvas{width:34px;image-rendering:pixelated}
+main{display:grid;grid-template-columns:minmax(270px,.86fr) 1.4fr;gap:20px}section{padding:24px;border:1px solid var(--line);border-radius:24px;background:#13192dec;box-shadow:0 18px 50px -28px #05070f}
+small,output,footer,code{color:var(--ice);font:13px ui-monospace,monospace}h1,h2{margin:0 0 16px;letter-spacing:-.7px}h1{font-size:26px}h2{font-size:21px}
+a{color:var(--sky);text-decoration:none} .row{background:var(--glass);padding:12px;border-radius:11px;margin:6px 0;gap:5px;color:var(--ice);font-size:14px}
+.row.me{outline:1px solid var(--mint)}.row em{font:600 18px ui-monospace,monospace;color:var(--mint)}
+#board{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:16px auto;width:min(100%,390px)}
+button{border:0;border-radius:12px;cursor:pointer;font:inherit;font-weight:650;letter-spacing:-.25px;color:#192133;padding:12px 20px;background:var(--mint);touch-action:manipulation}
+button:enabled:hover{filter:brightness(1.2)}button:disabled{cursor:default;opacity:.6}button:focus-visible,a:focus-visible{outline:3px solid var(--orange)}
+.cell{display:grid;place-items:center;aspect-ratio:1;padding:0;font:600 clamp(40px,9vw,74px) system-ui;background:#262e47;opacity:1!important;color:var(--sky);box-shadow:inset 0 -5px #0b10202b}
+.cell[data-mark="2"]{color:var(--orange)}.cell:enabled:hover{background:#334065}
+.status{min-height:52px;border-top:1px solid var(--line);padding-top:16px}.status span{font-size:17px;font-weight:550}footer{padding:18px 0;flex-wrap:wrap}
+#stamp{color:var(--mint)}#error{color:var(--orange)}#peer{display:inline-block;margin-top:18px;font-size:14px}
+[hidden]{display:none!important}@media(max-width:700px){main{display:flex;flex-direction:column-reverse}header{padding:18px 0}section{padding:16px}#board{width:min(78vw,330px)}h1{font-size:21px}strong{font-size:18px}#stamp{font-size:11px}}
+</style>
+<header><div class="row"><canvas id="sprite" width="8" height="8"></canvas><strong>Worldchain</strong></div><output id="stamp">Connecting…</output></header>
+<main>
+<section><h2>Global lobby</h2><div id="roster"></div><a id="peer" target="_blank" rel="noopener">Open opponent’s seat ↗</a></section>
+<section>
+<div class="row"><small id="table"></small><small id="channel"></small></div>
+<h1>Three in a row</h1>
+<div id="board" aria-label="Board"></div>
+<div class="status"><span id="turn">Verifying chain…</span><button id="action" hidden></button></div>
+</section>
+</main>
+<footer><span id="head"></span><output id="error" role="status"></output></footer>
+<script type="module" src="/client.mjs"></script>
+</html>

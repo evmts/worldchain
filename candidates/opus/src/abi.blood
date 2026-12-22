@@ -1,0 +1,267 @@
+/// The one door into the module. A call maps bytes to bytes and keeps nothing, so a host can
+/// run each call in a fresh instance and a trap can never leave half-written state behind.
+///
+/// `wc_call(op, input, output)` returns the full response length. If that exceeds the output
+/// buffer, nothing useful was written and the host calls again with a larger one. Byte 0 of
+/// the response is 0 for success or 1 for a refusal, whose reason follows as text.
+namespace world
+
+@export("wc_call")
+pub fn call(op: u32, input: [u8], mut out: [u8]) -> u32 {
+    let w = std.bytes.Writer.new()
+    try {
+        let body = run(op, input)?
+        w.push_u8(0)
+        w.push_bytes(body)
+    } catch {
+        world.codec.Reject { why } => {
+            w.push_u8(1)
+            // `show` prints `Why.Name`.
+            w.push_bytes(std.bytes.of_str(std.text.show(why))[4..])
+        }
+    }
+    if w.len() <= out.len() { let _ = std.slice.copy_bytes(mut out, w.view_of()) }
+    w.len().to_u32()
+}
+
+const MAX: u64 = 16_777_216
+
+// Reads a nested value and insists that it fills its blob.
+priv fn world_in(mut r: std.bytes.Reader) -> world.ecs.World fails { world.codec.Reject } {
+    let d = world.codec.blob(mut r, MAX)?
+    let b = std.bytes.Reader.new(d)
+    let w = world.ecs.World.decode(.Chain, world.schema.chain(), mut b)?
+    world.codec.done(b)?
+    w
+}
+
+priv fn open_in(mut r: std.bytes.Reader) -> world.channel.Open fails { world.codec.Reject } {
+    let d = world.codec.blob(mut r, MAX)?
+    let b = std.bytes.Reader.new(d)
+    let o = world.channel.Open.read(mut b)?
+    world.codec.done(b)?
+    o
+}
+
+priv fn session_in(mut r: std.bytes.Reader) -> world.channel.Session fails { world.codec.Reject } {
+    world.channel.Session.decode(world.codec.blob(mut r, MAX)?)?
+}
+
+priv fn world_out(mut w: std.bytes.Writer, x: world.ecs.World) {
+    let b = std.bytes.Writer.new()
+    x.encode(mut b)
+    world.codec.put_blob(mut w, b.view_of())
+}
+
+priv fn run(op: u32, input: [u8]) -> Vec<u8> fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(input)
+    let w = std.bytes.Writer.new()
+    match op {
+        // describe() -> registry
+        1 => w.push_bytes(world.schema.encode())
+        // public(seed) -> key
+        2 => w.push_bytes(world.codec.public(world.codec.digest(mut r)?).b)
+        // node_new(me, genesis) -> node
+        3 => {
+            let me = world.codec.u8(mut r)?
+            w.push_bytes(world.consensus.Node.new(world.codec.blob(mut r, MAX)?, me)?.encode())
+        }
+        // node_step(seed, now, node, message) -> node, actions
+        4 => {
+            let seed = world.codec.digest(mut r)?
+            let now = world.codec.u32(mut r)?
+            let n = world.consensus.Node.decode(world.codec.blob(mut r, MAX)?)?
+            let acts = n.step(seed, now, world.codec.blob(mut r, MAX)?)?
+            world.codec.put_blob(mut w, n.encode())
+            put_actions(mut w, acts)
+        }
+        // node_view(node) -> chain, epoch, final height, final hash, tip height, tip hash, pool size,
+        //   final world, tip world, tip world with the pool applied (the optimistic overlay)
+        5 => {
+            let n = world.consensus.Node.decode(world.codec.blob(mut r, MAX)?)?
+            let tip = n.tip_world()
+            w.push_bytes(n.chain.b)
+            w.push_u32_le(n.epoch)
+            w.push_u32_le(world.chain.height(n.world)?)
+            w.push_bytes(n.final_hash.b)
+            w.push_u32_le(world.chain.height(tip)?)
+            w.push_bytes(n.tip_hash().b)
+            w.push_u32_le(n.pool.len().to_u32())
+            world_out(mut w, n.world)
+            world_out(mut w, tip)
+            world.chain.begin_frame(mut tip, world.chain.height(tip)? + 1)?
+            let _ = world.chain.overlay(mut tip, n.chain, n.pool)
+            world_out(mut w, tip)
+        }
+        // sign_tx(seed, chain, kind, nonce, body) -> tx
+        6 => {
+            let seed = world.codec.digest(mut r)?
+            let chain = world.codec.digest(mut r)?
+            let kind = world.codec.u8(mut r)?
+            let nonce = world.codec.u32(mut r)?
+            w.push_bytes(world.chain.sign_tx(seed, chain, kind, nonce, world.codec.blob(mut r, MAX)?))
+        }
+        // witness_tx(kind, body) -> tx
+        7 => {
+            let kind = world.codec.u8(mut r)?
+            w.push_bytes(world.chain.witness_tx(kind, world.codec.blob(mut r, MAX)?))
+        }
+        // block_events(parent world, block) -> events. Applying them to a copy of the parent's
+        // tables reaches the block's state root.
+        8 => {
+            let x = world_in(mut r)?
+            let d = world.codec.blob(mut r, MAX)?
+            let b = std.bytes.Reader.new(d)
+            let block = world.chain.Block.read(mut b)?
+            world.codec.done(b)?
+            world.chain.execute(x, block)?.put_events(mut w)
+        }
+        // pair(chain, world, hub, map, waiting players) -> opening
+        9 => {
+            let chain = world.codec.digest(mut r)?
+            let x = world_in(mut r)?
+            let hub = world.codec.u32(mut r)?
+            let map = world.codec.u32(mut r)?
+            let waiting: Vec<u32> = []
+            for _ in 0..world.codec.count(mut r, world.chain.MAX_PLAYERS)? { waiting.push(world.codec.u32(mut r)?) }
+            w.push_bytes(world.channel.pair(chain, x, hub, map, waiting)?.encode())
+        }
+        // open_sign(seed, chain, world, opening, map bytes) -> signature
+        10 => {
+            let seed = world.codec.digest(mut r)?
+            let chain = world.codec.digest(mut r)?
+            let x = world_in(mut r)?
+            let o = open_in(mut r)?
+            let map = world.codec.blob(mut r, MAX)?
+            w.push_bytes(world.channel.accept(seed, chain, x, o, map)?.b)
+        }
+        // open_id(opening) -> channel id
+        11 => w.push_bytes(open_in(mut r)?.id().b)
+        // session_new(world, lease, opening, map bytes) -> session
+        12 => {
+            let x = world_in(mut r)?
+            let lease = world.codec.u32(mut r)?
+            let o = open_in(mut r)?
+            w.push_bytes(world.channel.start(x, lease, move o, world.codec.blob(mut r, MAX)?)?.encode())
+        }
+        // session_offer(session, seat, base, action, signature) -> session
+        13 => {
+            let s = session_in(mut r)?
+            let seat = world.codec.u8(mut r)?
+            let base = world.codec.u32(mut r)?
+            let action = world.codec.u8(mut r)?
+            s.offer(seat, base, action, world.codec.sig(mut r)?)?
+            w.push_bytes(s.encode())
+        }
+        // session_tick(seed, session) -> session, tick
+        14 => {
+            let seed = world.codec.digest(mut r)?
+            let s = session_in(mut r)?
+            let t = s.tick(seed)?
+            world.codec.put_blob(mut w, s.encode())
+            world.codec.put_blob(mut w, t.encode())
+        }
+        // session_commit(session, tick) -> session
+        15 => {
+            let s = session_in(mut r)?
+            s.commit(world.channel.Tick.decode(world.codec.blob(mut r, MAX)?)?)?
+            w.push_bytes(s.encode())
+        }
+        // session_act(seed, session, seat, action) -> signature
+        16 => {
+            let seed = world.codec.digest(mut r)?
+            let s = session_in(mut r)?
+            let seat = world.codec.u8(mut r)?
+            w.push_bytes(s.act(seed, seat, world.codec.u8(mut r)?)?.b)
+        }
+        // session_view(session, predicted) -> tick, finished, root, match world
+        // `predicted` holds two actions per tick, run on a copy after the confirmed ticks.
+        17 => {
+            let s = session_in(mut r)?
+            for _ in 0..world.codec.count(mut r, world.channel.LAG.to_u64() + 1)? {
+                let a = world.codec.u8(mut r)?
+                let b = world.codec.u8(mut r)?
+                if !world.rules.finished(s.run.world)? { world.rules.step(mut s.run.world, a, b)? }
+            }
+            w.push_u32_le(world.rules.tick(s.run.world)?)
+            w.push_u8(if world.rules.finished(s.run.world)? { 1 } else { 0 })
+            w.push_bytes(s.run.world.root().b)
+            world_out(mut w, s.run.world)
+        }
+        // session_settle(session) -> settle tx
+        18 => w.push_bytes(world.chain.witness_tx(world.chain.SETTLE, session_in(mut r)?.settle()?.encode()))
+        // session_accuse(session, tick) -> fault tx
+        19 => {
+            let s = session_in(mut r)?
+            let t = world.channel.Tick.decode(world.codec.blob(mut r, MAX)?)?
+            w.push_bytes(world.chain.witness_tx(world.chain.FAULT, s.accuse(t)?.encode()))
+        }
+        // session_compare(session, settlement body) -> fault tx
+        20 => {
+            let s = session_in(mut r)?
+            let other = world.channel.Settlement.decode(world.codec.blob(mut r, MAX)?)?
+            w.push_bytes(world.chain.witness_tx(world.chain.FAULT, s.compare(other)?.encode()))
+        }
+        // content_check(row, bytes)
+        21 => {
+            let row = world.codec.blob(mut r, 40)?
+            world.chain.check_content(row, world.codec.blob(mut r, MAX)?)?
+        }
+        // content_digest(bytes) -> digest
+        22 => w.push_bytes(world.codec.hash("wc/bytes", world.codec.blob(mut r, MAX)?).b)
+        // roots(world) -> seven roots, state root
+        23 => {
+            let x = world_in(mut r)?
+            x.roots().put(mut w)
+            w.push_bytes(x.root().b)
+        }
+        // verify(key, digest, signature)
+        24 => {
+            let key = world.codec.digest(mut r)?
+            let d = world.codec.digest(mut r)?
+            if !world.codec.verify(key, d, world.codec.sig(mut r)?) { fail world.codec.Reject { why: .BadSignature } }
+        }
+        _ => fail world.codec.Reject { why: .UnknownOp }
+    }
+    world.codec.done(r)?
+    w.into_vec()
+}
+
+priv fn put_actions(mut w: std.bytes.Writer, acts: Vec<world.consensus.Action>) {
+    w.push_u32_le(acts.len().to_u32())
+    for a in acts {
+        match a {
+            .Broadcast(b) => {
+                w.push_u8(1)
+                world.codec.put_blob(mut w, b)
+            }
+            .Reply(b) => {
+                w.push_u8(2)
+                world.codec.put_blob(mut w, b)
+            }
+            .Replay { from, to } => {
+                w.push_u8(3)
+                w.push_u32_le(from)
+                w.push_u32_le(to)
+            }
+            .Final { height, cert } => {
+                w.push_u8(4)
+                w.push_u32_le(height)
+                world.codec.put_blob(mut w, cert)
+            }
+            .Notarized(b) => {
+                w.push_u8(5)
+                world.codec.put_blob(mut w, b)
+            }
+        }
+    }
+}
+
+test "refusals carry their name and success starts with zero" {
+    let out: Vec<u8> = Vec.zeroed_u8(64)
+    assert call(999, [], mut out.view_of_mut()) == 10
+    assert out[0] == 1 && std.slice.eq(out.view_of()[1..10], b"UnknownOp")
+    assert call(2, world.codec.Digest.zero().b, mut out.view_of_mut()) == 33 && out[0] == 0
+    assert call(2, [1, 2], mut out.view_of_mut()) == 10 && std.slice.eq(out.view_of()[1..10], b"Truncated")
+    assert call(1, [], mut out.view_of_mut()) > 64
+}

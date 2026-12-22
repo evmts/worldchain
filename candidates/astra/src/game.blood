@@ -1,0 +1,107 @@
+namespace world
+
+@derive(Copy)
+priv struct Reject { code: i32 }
+
+priv fn player(s: [u8], slot: u64) -> [u8; 32] {
+    key(s[ENTITY + slot * 32..])
+}
+
+priv fn lock_id(s: [u8], table: u64) -> [u8; 32] {
+    key(s[MATCH + table * 32..])
+}
+
+priv fn active(s: [u8], table: u64) -> bool {
+    number(s, DEADLINE + 4 * table) > number(s, 96)
+}
+
+// Match bytes: nine cell owners, next symbol, outcome (3 = draw), ply.
+priv fn board() -> [u8; 12] {
+    let g: [u8; 12] = [0; 12]
+    g[9] = 1
+    g
+}
+
+priv fn won(g: [u8], mark: u8) -> bool {
+    let lines: [u8; 24] = [0,1,2, 3,4,5, 6,7,8, 0,3,6, 1,4,7, 2,5,8, 0,4,8, 2,4,6]
+    for i in 0..8 {
+        let p = i * 3
+        if g[lines[p].to_u64()] == mark && g[lines[p + 1].to_u64()] == mark && g[lines[p + 2].to_u64()] == mark {
+            return true
+        }
+    }
+    false
+}
+
+priv fn place(mut g: [u8; 12], cell: u8) fails { Reject } {
+    if cell >= 9 || g[cell.to_u64()] != 0 || g[10] != 0 { fail Reject { code: -7 } }
+    let old = g
+    let mark = g[9]
+    g[cell.to_u64()] = mark
+    g[11] += 1
+    if won(g, mark) { g[10] = mark }
+    else if g[11] == 9 { g[10] = 3 }
+    g[9] = if g[10] == 0 { 3 - mark } else { 0 }
+    if !writable(old, g, 5, CHANNEL) { fail Reject { code: -14 } }
+}
+
+// A cursor is table ID, match ID and zero to nine (cell, signature) pairs.
+// Hashing the full prefix also distinguishes different paths to one board.
+priv fn move_hash(s: [u8], prefix: [u8], cell: u8) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update("wc/move/1")
+    h.update(s[..32])
+    h.update(std.crypto.sha256(prefix))
+    let tail: [u8; 2] = [((prefix.len() - 33) / 65).to_u8(), cell]
+    h.update(tail)
+    h.finish()
+}
+
+priv fn cursor(s: [u8], table: u64) -> [u8; 33] fails { Reject } {
+    if table >= TABLES || !active(s, table) { fail Reject { code: -5 } }
+    let log: [u8; 33] = [0; 33]
+    log[0] = table.to_u8()
+    put(mut log, 1, lock_id(s, table))
+    log
+}
+
+priv fn replay(s: [u8], log: [u8]) -> [u8; 12] fails { Reject } {
+    if log.len() < 33 || log.len() > 618 || (log.len() - 33) % 65 != 0 { fail Reject { code: -1 } }
+    let table = log[0].to_u64()
+    if !std.slice.eq(log[..33], cursor(s, table)?) { fail Reject { code: -6 } }
+    let g = board()
+    let p: u64 = 33
+    while p < log.len() {
+        if g[10] != 0 { fail Reject { code: -7 } }
+        let seat = table * 2 + g[9].to_u64() - 1
+        let msg = move_hash(s, log[..p], log[p])
+        if !valid(player(s, seat), msg, log[p + 1..p + 65]) { fail Reject { code: -3 } }
+        place(mut g, log[p])?
+        p += 65
+    }
+    g
+}
+
+priv fn play(s: [u8], log: [u8], intent: [u8], mut result: std.bytes.Bytes) fails { Reject } {
+    if intent.len() != 33 { fail Reject { code: -1 } }
+    let g = replay(s, log)?
+    if g[10] != 0 { fail Reject { code: -7 } }
+    let seat = log[0].to_u64() * 2 + g[9].to_u64() - 1
+    let seed = key(intent)
+    if !std.slice.eq(player(s, seat), std.crypto.ed25519_public(seed)) { fail Reject { code: -8 } }
+    let cell = intent[32]
+    place(mut g, cell)?
+    result.push_bytes(log)
+    result.push_byte(cell)
+    result.push_bytes(std.crypto.ed25519_sign_bytes(seed, move_hash(s, log, cell)))
+}
+
+// Both sides may retry a durable prefix. Only a strict extension can replace it.
+priv fn reconcile(s: [u8], known: [u8], incoming: [u8], mut result: std.bytes.Bytes) fails { Reject } {
+    let n = std.num.min(known.len(), incoming.len())
+    if !std.slice.eq(known[..n], incoming[..n]) { fail Reject { code: -9 } }
+    let _ = replay(s, known)?
+    let _ = replay(s, incoming)?
+    if known.len() > incoming.len() { result.push_bytes(known) }
+    else { result.push_bytes(incoming) }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "world"
+    entry: "world.call"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["wc_*"] }
+}

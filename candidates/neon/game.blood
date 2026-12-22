@@ -1,0 +1,701 @@
+namespace world.game
+
+pub const MAP_MIN_DIM: u8 = 4
+pub const MAP_MAX_DIM: u8 = 16
+pub const MAP_MAX_TICKS: u16 = 64
+pub const MAX_MAP_BYTES: u32 = 280
+pub const SPRITE_DIM: u8 = 8
+pub const SPRITE_BYTES: u32 = 82
+
+pub const TILE_FLOOR: u8 = 0
+pub const TILE_WALL: u8 = 1
+pub const TILE_GEM: u8 = 2
+pub const TILE_BONUS_GEM: u8 = 3
+
+pub const ACT_STAY: u8 = 0
+pub const ACT_UP: u8 = 1
+pub const ACT_DOWN: u8 = 2
+pub const ACT_LEFT: u8 = 3
+pub const ACT_RIGHT: u8 = 4
+
+pub const GEM_POINTS: u32 = 10
+pub const BONUS_GEM_POINTS: u32 = 25
+
+pub const WINNER_SEAT0: u8 = 0
+pub const WINNER_SEAT1: u8 = 1
+pub const WINNER_DRAW: u8 = 2
+pub const WINNER_ONGOING: u8 = 255
+
+pub const FAULT_EQUIVOCATION: u8 = 1
+pub const FAULT_BAD_TRANSITION: u8 = 2
+
+pub struct MapData {
+    pub width: u8
+    pub height: u8
+    pub max_ticks: u16
+    pub p0_x: u8
+    pub p0_y: u8
+    pub p1_x: u8
+    pub p1_y: u8
+    pub tiles: Vec<u8>
+}
+
+pub struct SpriteData {
+    pub width: u8
+    pub height: u8
+    pub palette: Vec<u8>
+    pub pixels: Vec<u8>
+}
+
+pub struct MatchState {
+    pub channel_id: [u8; 32]
+    pub seat0: [u8; 32]
+    pub seat1: [u8; 32]
+    pub hub: [u8; 32]
+    pub map_digest: [u8; 32]
+    pub width: u8
+    pub height: u8
+    pub max_ticks: u16
+    pub tick: u16
+    pub p0_x: u8
+    pub p0_y: u8
+    pub p0_score: u32
+    pub p1_x: u8
+    pub p1_y: u8
+    pub p1_score: u32
+    pub gems_remaining: u16
+    pub finished: bool
+    pub winner: u8
+    pub prev_tick_hash: [u8; 32]
+    pub tiles: Vec<u8>
+}
+
+@derive(Eq)
+pub struct SignedTick {
+    pub tick: u16
+    pub prev_tick_hash: [u8; 32]
+    pub p0_action: u8
+    pub p0_has_sig: bool
+    pub p0_sig: [u8; 64]
+    pub p1_action: u8
+    pub p1_has_sig: bool
+    pub p1_sig: [u8; 64]
+    pub claimed_channel_root: [u8; 32]
+    pub hub_sig: [u8; 64]
+}
+
+@derive(Eq)
+pub struct HubTickSummary {
+    pub tick: u16
+    pub prev_tick_hash: [u8; 32]
+    pub p0_action: u8
+    pub p1_action: u8
+    pub claimed_channel_root: [u8; 32]
+    pub hub_sig: [u8; 64]
+}
+
+pub fn decode_map(src: [u8]) -> MapData fails { world.codec.WcError } {
+    if src.len() > MAX_MAP_BYTES.to_u64() {
+        fail world.codec.err_detail(world.codec.ERR_BAD_MAP, 1)
+    }
+    let r: world.codec.Reader = world.codec.Reader.new()
+    let m0: u8 = r.read_u8(src)?
+    let m1: u8 = r.read_u8(src)?
+    let m2: u8 = r.read_u8(src)?
+    let m3: u8 = r.read_u8(src)?
+    if m0 != 'W' || m1 != 'C' || m2 != 'M' || m3 != '1' {
+        fail world.codec.err_detail(world.codec.ERR_BAD_MAP, 2)
+    }
+    let width: u8 = r.read_u8(src)?
+    let height: u8 = r.read_u8(src)?
+    let max_ticks: u16 = r.read_u16(src)?
+    let p0_x: u8 = r.read_u8(src)?
+    let p0_y: u8 = r.read_u8(src)?
+    let p1_x: u8 = r.read_u8(src)?
+    let p1_y: u8 = r.read_u8(src)?
+    if width < MAP_MIN_DIM || width > MAP_MAX_DIM || height < MAP_MIN_DIM || height > MAP_MAX_DIM {
+        fail world.codec.err_detail(world.codec.ERR_BAD_MAP, 3)
+    }
+    if max_ticks == 0 || max_ticks > MAP_MAX_TICKS {
+        fail world.codec.err_detail(world.codec.ERR_BAD_MAP, 4)
+    }
+    if p0_x >= width || p0_y >= height || p1_x >= width || p1_y >= height {
+        fail world.codec.err_detail(world.codec.ERR_BAD_MAP, 5)
+    }
+    if p0_x == p1_x && p0_y == p1_y {
+        fail world.codec.err_detail(world.codec.ERR_BAD_MAP, 6)
+    }
+    let n_tiles: u64 = width.to_u64() * height.to_u64()
+    let tiles: Vec<u8> = Vec.with_capacity<u8>(n_tiles)
+    let gem_count: u16 = 0
+    for _i in 0u64..n_tiles {
+        let t: u8 = r.read_u8(src)?
+        if t > TILE_BONUS_GEM {
+            fail world.codec.err_detail(world.codec.ERR_BAD_MAP, 7)
+        }
+        if t == TILE_GEM || t == TILE_BONUS_GEM {
+            gem_count += 1
+        }
+        tiles.push(t)
+    }
+    r.finish(src)?
+    let idx0: u64 = p0_y.to_u64() * width.to_u64() + p0_x.to_u64()
+    let idx1: u64 = p1_y.to_u64() * width.to_u64() + p1_x.to_u64()
+    if tiles[idx0] == TILE_WALL || tiles[idx1] == TILE_WALL {
+        fail world.codec.err_detail(world.codec.ERR_BAD_MAP, 8)
+    }
+    if gem_count == 0 {
+        fail world.codec.err_detail(world.codec.ERR_BAD_MAP, 9)
+    }
+    MapData { width, height, max_ticks, p0_x, p0_y, p1_x, p1_y, tiles }
+}
+
+pub fn decode_sprite(src: [u8]) -> SpriteData fails { world.codec.WcError } {
+    if src.len() != SPRITE_BYTES.to_u64() {
+        fail world.codec.err_detail(world.codec.ERR_BAD_SPRITE, 1)
+    }
+    let r: world.codec.Reader = world.codec.Reader.new()
+    let m0: u8 = r.read_u8(src)?
+    let m1: u8 = r.read_u8(src)?
+    let m2: u8 = r.read_u8(src)?
+    let m3: u8 = r.read_u8(src)?
+    if m0 != 'W' || m1 != 'C' || m2 != 'S' || m3 != '1' {
+        fail world.codec.err_detail(world.codec.ERR_BAD_SPRITE, 2)
+    }
+    let width: u8 = r.read_u8(src)?
+    let height: u8 = r.read_u8(src)?
+    if width != SPRITE_DIM || height != SPRITE_DIM {
+        fail world.codec.err_detail(world.codec.ERR_BAD_SPRITE, 3)
+    }
+    let palette: Vec<u8> = Vec.with_capacity<u8>(12)
+    for _i in 0u64..12 {
+        palette.push(r.read_u8(src)?)
+    }
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(64)
+    for _i in 0u64..64 {
+        let p: u8 = r.read_u8(src)?
+        if p > 3 {
+            fail world.codec.err_detail(world.codec.ERR_BAD_SPRITE, 4)
+        }
+        pixels.push(p)
+    }
+    r.finish(src)?
+    SpriteData { width, height, palette, pixels }
+}
+
+/// Verify externally delivered bytes against committed on-chain metadata + format validity.
+pub fn verify_external_blob(
+    kind: world.ecs.BlobKind,
+    expected_len: u32,
+    expected_digest: [u8; 32],
+    bytes: [u8],
+) fails { world.codec.WcError } {
+    if bytes.len() != expected_len.to_u64() {
+        fail world.codec.err_detail(world.codec.ERR_DIGEST_MISMATCH, 1)
+    }
+    let actual: [u8; 32] = std.crypto.sha256(bytes)
+    if !world.codec.bytes32_eq(actual, expected_digest) {
+        fail world.codec.err_detail(world.codec.ERR_DIGEST_MISMATCH, 2)
+    }
+    match kind {
+        .Map => {
+            let _m: MapData = decode_map(bytes)?
+        }
+        .Sprite => {
+            let _s: SpriteData = decode_sprite(bytes)?
+        }
+    }
+}
+
+pub fn encode_match_state(st: MatchState, mut out: std.bytes.Bytes) {
+    world.codec.push_bytes32(mut out, st.channel_id)
+    world.codec.push_bytes32(mut out, st.seat0)
+    world.codec.push_bytes32(mut out, st.seat1)
+    world.codec.push_bytes32(mut out, st.hub)
+    world.codec.push_bytes32(mut out, st.map_digest)
+    out.push_byte(st.width)
+    out.push_byte(st.height)
+    out.push_u16_le(st.max_ticks)
+    out.push_u16_le(st.tick)
+    out.push_byte(st.p0_x)
+    out.push_byte(st.p0_y)
+    out.push_u32_le(st.p0_score)
+    out.push_byte(st.p1_x)
+    out.push_byte(st.p1_y)
+    out.push_u32_le(st.p1_score)
+    out.push_u16_le(st.gems_remaining)
+    world.codec.push_bool(mut out, st.finished)
+    out.push_byte(st.winner)
+    world.codec.push_bytes32(mut out, st.prev_tick_hash)
+    world.codec.push_vec_bytes(mut out, st.tiles.view_of())
+}
+
+pub fn decode_match_state_from(mut r: world.codec.Reader, src: [u8]) -> MatchState fails { world.codec.WcError } {
+    let channel_id: [u8; 32] = r.read_bytes32(src)?
+    let seat0: [u8; 32] = r.read_bytes32(src)?
+    let seat1: [u8; 32] = r.read_bytes32(src)?
+    let hub: [u8; 32] = r.read_bytes32(src)?
+    let map_digest: [u8; 32] = r.read_bytes32(src)?
+    let width: u8 = r.read_u8(src)?
+    let height: u8 = r.read_u8(src)?
+    let max_ticks: u16 = r.read_u16(src)?
+    let tick: u16 = r.read_u16(src)?
+    let p0_x: u8 = r.read_u8(src)?
+    let p0_y: u8 = r.read_u8(src)?
+    let p0_score: u32 = r.read_u32(src)?
+    let p1_x: u8 = r.read_u8(src)?
+    let p1_y: u8 = r.read_u8(src)?
+    let p1_score: u32 = r.read_u32(src)?
+    let gems_remaining: u16 = r.read_u16(src)?
+    let finished: bool = r.read_bool(src)?
+    let winner: u8 = r.read_u8(src)?
+    let prev_tick_hash: [u8; 32] = r.read_bytes32(src)?
+    let tiles: Vec<u8> = r.read_vec_bounded(src, 256)?
+    if width < MAP_MIN_DIM || width > MAP_MAX_DIM || height < MAP_MIN_DIM || height > MAP_MAX_DIM {
+        fail world.codec.err_detail(world.codec.ERR_BAD_MAP, 10)
+    }
+    if tiles.len() != width.to_u64() * height.to_u64() {
+        fail world.codec.err_detail(world.codec.ERR_BAD_MAP, 11)
+    }
+    MatchState {
+        channel_id, seat0, seat1, hub, map_digest,
+        width, height, max_ticks, tick,
+        p0_x, p0_y, p0_score, p1_x, p1_y, p1_score,
+        gems_remaining, finished, winner, prev_tick_hash, tiles,
+    }
+}
+
+pub fn decode_match_state(src: [u8]) -> MatchState fails { world.codec.WcError } {
+    let r: world.codec.Reader = world.codec.Reader.new()
+    let st: MatchState = decode_match_state_from(mut r, src)?
+    r.finish(src)?
+    st
+}
+
+/// Canonical commitment over channel-local match ECS state (excluding prev_tick_hash so hash chain stays non-circular).
+pub fn compute_channel_root(st: MatchState) -> [u8; 32] {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128 + st.tiles.len())
+    world.codec.push_bytes32(mut buf, st.channel_id)
+    world.codec.push_bytes32(mut buf, st.map_digest)
+    buf.push_byte(st.width)
+    buf.push_byte(st.height)
+    buf.push_u16_le(st.max_ticks)
+    buf.push_u16_le(st.tick)
+    buf.push_byte(st.p0_x)
+    buf.push_byte(st.p0_y)
+    buf.push_u32_le(st.p0_score)
+    buf.push_byte(st.p1_x)
+    buf.push_byte(st.p1_y)
+    buf.push_u32_le(st.p1_score)
+    buf.push_u16_le(st.gems_remaining)
+    world.codec.push_bool(mut buf, st.finished)
+    buf.push_byte(st.winner)
+    world.codec.push_vec_bytes(mut buf, st.tiles.view_of())
+    world.codec.hash_domain(b"wc:v1:channel_root", buf.view_of())
+}
+
+pub fn compute_tick_hash(
+    channel_id: [u8; 32],
+    tick: u16,
+    prev_tick_hash: [u8; 32],
+    p0_action: u8,
+    p1_action: u8,
+    channel_root: [u8; 32],
+) -> [u8; 32] {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(100)
+    world.codec.push_bytes32(mut buf, channel_id)
+    buf.push_u16_le(tick)
+    world.codec.push_bytes32(mut buf, prev_tick_hash)
+    buf.push_byte(p0_action)
+    buf.push_byte(p1_action)
+    world.codec.push_bytes32(mut buf, channel_root)
+    world.codec.hash_domain(b"wc:v1:tick_hash", buf.view_of())
+}
+
+pub fn init_match(
+    channel_id: [u8; 32],
+    seat0: [u8; 32],
+    seat1: [u8; 32],
+    hub: [u8; 32],
+    map_bytes: [u8],
+) -> MatchState fails { world.codec.WcError } {
+    world.ecs.check_write(world.ecs.COMP_MATCH_ENTITY, .Channel, world.ecs.SYS_CHANNEL_SIM, 256)?
+    let md: MapData = decode_map(map_bytes)?
+    let map_digest: [u8; 32] = std.crypto.sha256(map_bytes)
+    let gems: u16 = 0
+    for i in 0u64..md.tiles.len() {
+        if md.tiles[i] == TILE_GEM || md.tiles[i] == TILE_BONUS_GEM {
+            gems += 1
+        }
+    }
+    let st: MatchState = MatchState {
+        channel_id,
+        seat0,
+        seat1,
+        hub,
+        map_digest,
+        width: md.width,
+        height: md.height,
+        max_ticks: md.max_ticks,
+        tick: 0,
+        p0_x: md.p0_x,
+        p0_y: md.p0_y,
+        p0_score: 0,
+        p1_x: md.p1_x,
+        p1_y: md.p1_y,
+        p1_score: 0,
+        gems_remaining: gems,
+        finished: false,
+        winner: WINNER_ONGOING,
+        prev_tick_hash: world.codec.bytes32_zero(),
+        tiles: md.tiles,
+    }
+    let root0: [u8; 32] = compute_channel_root(st)
+    let init_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96)
+    world.codec.push_bytes32(mut init_buf, channel_id)
+    world.codec.push_bytes32(mut init_buf, map_digest)
+    world.codec.push_bytes32(mut init_buf, root0)
+    st.prev_tick_hash = world.codec.hash_domain(b"wc:v1:match_init", init_buf.view_of())
+    st
+}
+
+priv fn try_move(x: u8, y: u8, act: u8, width: u8, height: u8, tiles: [u8]) -> (u8, u8) {
+    let nx: u8 = x
+    let ny: u8 = y
+    if act == ACT_UP && y > 0 {
+        ny = y - 1
+    } else if act == ACT_DOWN && y + 1 < height {
+        ny = y + 1
+    } else if act == ACT_LEFT && x > 0 {
+        nx = x - 1
+    } else if act == ACT_RIGHT && x + 1 < width {
+        nx = x + 1
+    }
+    let idx: u64 = ny.to_u64() * width.to_u64() + nx.to_u64()
+    if tiles[idx] == TILE_WALL {
+        (x, y)
+    } else {
+        (nx, ny)
+    }
+}
+
+/// Pure integer Gem Rush deterministic tick transition.
+/// Returns (channel_root, next_tick_hash).
+pub fn step_match(
+    mut st: MatchState,
+    p0_action: u8,
+    p1_action: u8,
+) -> ([u8; 32], [u8; 32]) fails { world.codec.WcError } {
+    world.ecs.check_write(world.ecs.COMP_MATCH_ENTITY, .Channel, world.ecs.SYS_CHANNEL_SIM, 256)?
+    if st.finished {
+        fail world.codec.err(world.codec.ERR_MATCH_FINISHED)
+    }
+    if p0_action > ACT_RIGHT || p1_action > ACT_RIGHT {
+        fail world.codec.err_detail(world.codec.ERR_INVALID_ACTION, (p0_action.to_u32() << 8) | p1_action.to_u32())
+    }
+    let cand0: (u8, u8) = try_move(st.p0_x, st.p0_y, p0_action, st.width, st.height, st.tiles.view_of())
+    let cand1: (u8, u8) = try_move(st.p1_x, st.p1_y, p1_action, st.width, st.height, st.tiles.view_of())
+    let nx0: u8 = cand0.0
+    let ny0: u8 = cand0.1
+    let nx1: u8 = cand1.0
+    let ny1: u8 = cand1.1
+
+    // Symmetric collision resolution: same target or head-on swap bounces both players back.
+    let same_cell: bool = nx0 == nx1 && ny0 == ny1
+    let swapped: bool = nx0 == st.p1_x && ny0 == st.p1_y && nx1 == st.p0_x && ny1 == st.p0_y
+    if !same_cell && !swapped {
+        st.p0_x = nx0
+        st.p0_y = ny0
+        st.p1_x = nx1
+        st.p1_y = ny1
+    }
+
+    // Collect gems at player 0 cell
+    let idx0: u64 = st.p0_y.to_u64() * st.width.to_u64() + st.p0_x.to_u64()
+    if st.tiles[idx0] == TILE_GEM {
+        st.p0_score += GEM_POINTS
+        st.tiles[idx0] = TILE_FLOOR
+        if st.gems_remaining > 0 { st.gems_remaining -= 1 }
+    } else if st.tiles[idx0] == TILE_BONUS_GEM {
+        st.p0_score += BONUS_GEM_POINTS
+        st.tiles[idx0] = TILE_FLOOR
+        if st.gems_remaining > 0 { st.gems_remaining -= 1 }
+    }
+
+    // Collect gems at player 1 cell (guaranteed distinct from player 0)
+    let idx1: u64 = st.p1_y.to_u64() * st.width.to_u64() + st.p1_x.to_u64()
+    if st.tiles[idx1] == TILE_GEM {
+        st.p1_score += GEM_POINTS
+        st.tiles[idx1] = TILE_FLOOR
+        if st.gems_remaining > 0 { st.gems_remaining -= 1 }
+    } else if st.tiles[idx1] == TILE_BONUS_GEM {
+        st.p1_score += BONUS_GEM_POINTS
+        st.tiles[idx1] = TILE_FLOOR
+        if st.gems_remaining > 0 { st.gems_remaining -= 1 }
+    }
+
+    st.tick += 1
+
+    // Deterministic mid-match bonus gem spawn (pure SHA-256 integer selection).
+    if st.max_ticks >= 4 && st.tick == st.max_ticks / 2 {
+        let seed_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(34)
+        world.codec.push_bytes32(mut seed_buf, st.channel_id)
+        seed_buf.push_u16_le(st.tick)
+        let h: [u8; 32] = world.codec.hash_domain(b"wc:v1:bonus_gem", seed_buf.view_of())
+        let n_tiles: u64 = st.tiles.len()
+        let start: u64 = (h[0].to_u64() | (h[1].to_u64() << 8)) % n_tiles
+        for offset in 0u64..n_tiles {
+            let cell: u64 = (start + offset) % n_tiles
+            if cell != idx0 && cell != idx1 && st.tiles[cell] == TILE_FLOOR {
+                st.tiles[cell] = TILE_BONUS_GEM
+                st.gems_remaining += 1
+                break
+            }
+        }
+    }
+
+    if st.tick >= st.max_ticks || st.gems_remaining == 0 {
+        st.finished = true
+        if st.p0_score > st.p1_score {
+            st.winner = WINNER_SEAT0
+        } else if st.p1_score > st.p0_score {
+            st.winner = WINNER_SEAT1
+        } else {
+            st.winner = WINNER_DRAW
+        }
+    }
+
+    let channel_root: [u8; 32] = compute_channel_root(st)
+    let next_hash: [u8; 32] = compute_tick_hash(
+        st.channel_id, st.tick, st.prev_tick_hash, p0_action, p1_action, channel_root
+    )
+    st.prev_tick_hash = next_hash
+    (channel_root, next_hash)
+}
+
+pub fn decode_signed_tick_from(mut r: world.codec.Reader, src: [u8]) -> SignedTick fails { world.codec.WcError } {
+    let tick: u16 = r.read_u16(src)?
+    let prev_tick_hash: [u8; 32] = r.read_bytes32(src)?
+    let p0_action: u8 = r.read_u8(src)?
+    let p0_has_sig: bool = r.read_bool(src)?
+    let p0_sig: [u8; 64] = if p0_has_sig { r.read_bytes64(src)? } else { world.codec.bytes64_zero() }
+    let p1_action: u8 = r.read_u8(src)?
+    let p1_has_sig: bool = r.read_bool(src)?
+    let p1_sig: [u8; 64] = if p1_has_sig { r.read_bytes64(src)? } else { world.codec.bytes64_zero() }
+    let claimed_channel_root: [u8; 32] = r.read_bytes32(src)?
+    let hub_sig: [u8; 64] = r.read_bytes64(src)?
+    SignedTick {
+        tick, prev_tick_hash,
+        p0_action, p0_has_sig, p0_sig,
+        p1_action, p1_has_sig, p1_sig,
+        claimed_channel_root, hub_sig,
+    }
+}
+
+pub fn decode_signed_tick(src: [u8]) -> SignedTick fails { world.codec.WcError } {
+    let r: world.codec.Reader = world.codec.Reader.new()
+    let t: SignedTick = decode_signed_tick_from(mut r, src)?
+    r.finish(src)?
+    t
+}
+
+pub fn decode_tick_log(src: [u8]) -> Vec<SignedTick> fails { world.codec.WcError } {
+    let r: world.codec.Reader = world.codec.Reader.new()
+    let n: u32 = r.read_count_bounded(src, MAP_MAX_TICKS.to_u32())?
+    let ticks: Vec<SignedTick> = Vec.with_capacity<SignedTick>(n.to_u64())
+    for _i in 0u32..n {
+        ticks.push(decode_signed_tick_from(mut r, src)?)
+    }
+    r.finish(src)?
+    ticks
+}
+
+/// Verify and apply a single hub-signed tick to a match state (used in browser, hub, and L1 replay).
+pub fn verify_and_apply_tick(
+    chain_id: [u8; 32],
+    mut st: MatchState,
+    t: SignedTick,
+) -> ([u8; 32], [u8; 32]) fails { world.codec.WcError } {
+    let expected_tick: u16 = st.tick + 1
+    if t.tick != expected_tick {
+        fail world.codec.err_detail(world.codec.ERR_TICK_MISMATCH, t.tick.to_u32())
+    }
+    if !world.codec.bytes32_eq(t.prev_tick_hash, st.prev_tick_hash) {
+        fail world.codec.err_detail(world.codec.ERR_TICK_MISMATCH, 0xffff)
+    }
+    // Verify hub signature over tick transition.
+    let hub_msg: Vec<u8> = world.codec.sign_payload_hub_tick(
+        chain_id, st.channel_id, t.tick, t.prev_tick_hash,
+        t.p0_action, t.p1_action, t.claimed_channel_root,
+    )
+    if !world.codec.verify_ed25519(st.hub, hub_msg.view_of(), t.hub_sig) {
+        fail world.codec.err_detail(world.codec.ERR_BAD_SIGNATURE, 100)
+    }
+    // Verify seat 0 input signature (non-Stay MUST be signed by seat 0).
+    if t.p0_action != ACT_STAY && !t.p0_has_sig {
+        fail world.codec.err_detail(world.codec.ERR_BAD_SIGNATURE, 101)
+    }
+    if t.p0_has_sig {
+        let m0: Vec<u8> = world.codec.sign_payload_player_input(
+            chain_id, st.channel_id, t.tick, t.prev_tick_hash, 0, t.p0_action
+        )
+        if !world.codec.verify_ed25519(st.seat0, m0.view_of(), t.p0_sig) {
+            fail world.codec.err_detail(world.codec.ERR_BAD_SIGNATURE, 102)
+        }
+    }
+    // Verify seat 1 input signature (non-Stay MUST be signed by seat 1).
+    if t.p1_action != ACT_STAY && !t.p1_has_sig {
+        fail world.codec.err_detail(world.codec.ERR_BAD_SIGNATURE, 103)
+    }
+    if t.p1_has_sig {
+        let m1: Vec<u8> = world.codec.sign_payload_player_input(
+            chain_id, st.channel_id, t.tick, t.prev_tick_hash, 1, t.p1_action
+        )
+        if !world.codec.verify_ed25519(st.seat1, m1.view_of(), t.p1_sig) {
+            fail world.codec.err_detail(world.codec.ERR_BAD_SIGNATURE, 104)
+        }
+    }
+    let res: ([u8; 32], [u8; 32]) = step_match(mut st, t.p0_action, t.p1_action)?
+    if !world.codec.bytes32_eq(res.0, t.claimed_channel_root) {
+        fail world.codec.err_detail(world.codec.ERR_ROOT_MISMATCH, t.tick.to_u32())
+    }
+    res
+}
+
+/// Replay a full signed tick log from initial map bytes (used identically in browser and L1 settlement).
+pub fn replay_channel_log(
+    chain_id: [u8; 32],
+    channel_id: [u8; 32],
+    seat0: [u8; 32],
+    seat1: [u8; 32],
+    hub: [u8; 32],
+    map_bytes: [u8],
+    tick_log_bytes: [u8],
+) -> (MatchState, [u8; 32]) fails { world.codec.WcError } {
+    let st: MatchState = init_match(channel_id, seat0, seat1, hub, map_bytes)?
+    let ticks: Vec<SignedTick> = decode_tick_log(tick_log_bytes)?
+    for i in 0u64..ticks.len() {
+        let _r: ([u8; 32], [u8; 32]) = verify_and_apply_tick(chain_id, mut st, ticks[i])?
+    }
+    let log_digest: [u8; 32] = std.crypto.sha256(tick_log_bytes)
+    (st, log_digest)
+}
+
+pub fn decode_hub_tick_summary_from(mut r: world.codec.Reader, src: [u8]) -> HubTickSummary fails { world.codec.WcError } {
+    let tick: u16 = r.read_u16(src)?
+    let prev_tick_hash: [u8; 32] = r.read_bytes32(src)?
+    let p0_action: u8 = r.read_u8(src)?
+    let p1_action: u8 = r.read_u8(src)?
+    let claimed_channel_root: [u8; 32] = r.read_bytes32(src)?
+    let hub_sig: [u8; 64] = r.read_bytes64(src)?
+    HubTickSummary { tick, prev_tick_hash, p0_action, p1_action, claimed_channel_root, hub_sig }
+}
+
+/// Verify an equivocation fault proof: two distinct valid hub-signed ticks at the same (channel_id, tick).
+pub fn verify_fault_equivocation(
+    chain_id: [u8; 32],
+    channel_id: [u8; 32],
+    hub: [u8; 32],
+    proof_bytes: [u8],
+) fails { world.codec.WcError } {
+    let r: world.codec.Reader = world.codec.Reader.new()
+    let a: HubTickSummary = decode_hub_tick_summary_from(mut r, proof_bytes)?
+    let b: HubTickSummary = decode_hub_tick_summary_from(mut r, proof_bytes)?
+    r.finish(proof_bytes)?
+    if a.tick == 0 || a.tick != b.tick {
+        fail world.codec.err_detail(world.codec.ERR_FAULT_INVALID, 1)
+    }
+    let same_payload: bool =
+        world.codec.bytes32_eq(a.prev_tick_hash, b.prev_tick_hash)
+        && a.p0_action == b.p0_action
+        && a.p1_action == b.p1_action
+        && world.codec.bytes32_eq(a.claimed_channel_root, b.claimed_channel_root)
+    if same_payload {
+        fail world.codec.err_detail(world.codec.ERR_FAULT_INVALID, 2)
+    }
+    let msg_a: Vec<u8> = world.codec.sign_payload_hub_tick(
+        chain_id, channel_id, a.tick, a.prev_tick_hash, a.p0_action, a.p1_action, a.claimed_channel_root
+    )
+    let msg_b: Vec<u8> = world.codec.sign_payload_hub_tick(
+        chain_id, channel_id, b.tick, b.prev_tick_hash, b.p0_action, b.p1_action, b.claimed_channel_root
+    )
+    if !world.codec.verify_ed25519(hub, msg_a.view_of(), a.hub_sig) {
+        fail world.codec.err_detail(world.codec.ERR_BAD_SIGNATURE, 201)
+    }
+    if !world.codec.verify_ed25519(hub, msg_b.view_of(), b.hub_sig) {
+        fail world.codec.err_detail(world.codec.ERR_BAD_SIGNATURE, 202)
+    }
+}
+
+/// Verify a bad-transition fault proof: valid prefix + hub-signed bad tick whose root disagrees with Blood replay
+/// (or uses an invalid action / forged unsigned non-Stay action).
+pub fn verify_fault_bad_transition(
+    chain_id: [u8; 32],
+    channel_id: [u8; 32],
+    seat0: [u8; 32],
+    seat1: [u8; 32],
+    hub: [u8; 32],
+    expected_map_len: u32,
+    expected_map_digest: [u8; 32],
+    proof_bytes: [u8],
+) fails { world.codec.WcError } {
+    let r: world.codec.Reader = world.codec.Reader.new()
+    let map_bytes: Vec<u8> = r.read_vec_bounded(proof_bytes, MAX_MAP_BYTES)?
+    let prefix_bytes: Vec<u8> = r.read_vec_bounded(proof_bytes, 32768)?
+    let bad_tick: SignedTick = decode_signed_tick_from(mut r, proof_bytes)?
+    r.finish(proof_bytes)?
+
+    verify_external_blob(.Map, expected_map_len, expected_map_digest, map_bytes.view_of())?
+    let st: MatchState = init_match(channel_id, seat0, seat1, hub, map_bytes.view_of())?
+    let prefix: Vec<SignedTick> = decode_tick_log(prefix_bytes.view_of())?
+    for i in 0u64..prefix.len() {
+        let _ok: ([u8; 32], [u8; 32]) = verify_and_apply_tick(chain_id, mut st, prefix[i])?
+    }
+    if st.finished {
+        fail world.codec.err_detail(world.codec.ERR_FAULT_INVALID, 10)
+    }
+    // Bad tick must match expected tick number & prev_tick_hash and carry a VALID hub signature!
+    if bad_tick.tick != st.tick + 1 || !world.codec.bytes32_eq(bad_tick.prev_tick_hash, st.prev_tick_hash) {
+        fail world.codec.err_detail(world.codec.ERR_FAULT_INVALID, 11)
+    }
+    let hub_msg: Vec<u8> = world.codec.sign_payload_hub_tick(
+        chain_id, channel_id, bad_tick.tick, bad_tick.prev_tick_hash,
+        bad_tick.p0_action, bad_tick.p1_action, bad_tick.claimed_channel_root,
+    )
+    if !world.codec.verify_ed25519(hub, hub_msg.view_of(), bad_tick.hub_sig) {
+        fail world.codec.err_detail(world.codec.ERR_BAD_SIGNATURE, 203)
+    }
+    // Check if hub signed an invalid action (out of range) -> valid fault!
+    if bad_tick.p0_action > ACT_RIGHT || bad_tick.p1_action > ACT_RIGHT {
+        return
+    }
+    // Check if player sigs are valid for the actions; if hub forged a move without valid sig, we only accept
+    // bad-root faults here so someone can't strip a player's signature to frame an honest hub!
+    if bad_tick.p0_action != ACT_STAY {
+        if !bad_tick.p0_has_sig {
+            fail world.codec.err_detail(world.codec.ERR_FAULT_INVALID, 12)
+        }
+        let m0: Vec<u8> = world.codec.sign_payload_player_input(
+            chain_id, channel_id, bad_tick.tick, bad_tick.prev_tick_hash, 0, bad_tick.p0_action
+        )
+        if !world.codec.verify_ed25519(seat0, m0.view_of(), bad_tick.p0_sig) {
+            fail world.codec.err_detail(world.codec.ERR_FAULT_INVALID, 13)
+        }
+    }
+    if bad_tick.p1_action != ACT_STAY {
+        if !bad_tick.p1_has_sig {
+            fail world.codec.err_detail(world.codec.ERR_FAULT_INVALID, 14)
+        }
+        let m1: Vec<u8> = world.codec.sign_payload_player_input(
+            chain_id, channel_id, bad_tick.tick, bad_tick.prev_tick_hash, 1, bad_tick.p1_action
+        )
+        if !world.codec.verify_ed25519(seat1, m1.view_of(), bad_tick.p1_sig) {
+            fail world.codec.err_detail(world.codec.ERR_FAULT_INVALID, 15)
+        }
+    }
+    let actual: ([u8; 32], [u8; 32]) = step_match(mut st, bad_tick.p0_action, bad_tick.p1_action)?
+    if world.codec.bytes32_eq(actual.0, bad_tick.claimed_channel_root) {
+        // The transition was actually honest — reject false fault accusation!
+        fail world.codec.err_detail(world.codec.ERR_FAULT_INVALID, 16)
+    }
+}
