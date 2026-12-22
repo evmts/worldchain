@@ -1,1 +1,0 @@
-Package { name: "world", entry: "world.step", caps: [], test_caps: [], ffi: Ffi { symbols: ["wc_*"] } }

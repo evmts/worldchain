@@ -1,0 +1,88 @@
+# One engine, two schedules
+
+The shared lobby advances by blocks. A match advances by signed ticks. Both use the same table storage, checked system writes, fixed-width integers and deterministic iteration. A host calls `wc_call` on a fresh WASM instance with encoded state and an input. It adopts the returned state only on success. Nothing inside WASM fetches URLs, reads the clock or asks the host for randomness.
+
+```text
+  Browser A  ── signed actions ──►   Operator hub   ◄── signed actions ──  Browser B
+             ◄── signed ticks ──   orders and saves   ── signed ticks ──►
+       │                                │                                    │
+       └──────────── transactions, certificates and settlement ───────────────┘
+                                        │
+                        Four independent validator processes
+                         execute the same world.wasm locally
+```
+
+The game here is Gem Rush. Adding a new game changes the compiled rules and genesis. This keeps the example small. It has no dynamic plugin loader, gas meter, arbitrary user WASM, general physics library or compatibility layer for Bevy games.
+
+## What is agreed
+
+The [registry](../src/schema.blood) declares schedules, row sizes, allowed writes, spawn permissions and placement. The [engine](../src/ecs.blood) checks writes at the table boundary. Entity lifetime and canonical order are part of the encoded world. A system cannot write a renderer field into a block.
+
+| Placement | Examples | Agreement and delivery |
+| --- | --- | --- |
+| Shared | Clock, supply, identity, nonce, position, score, wallet, seat, bond, hub record, lease | Full rows are replicated. A frame advances the clock, expires leases and runs transactions in block order. |
+| Committed | Map, avatar | A 40-byte row binds length, publisher and digest. Clients verify delivered bytes. An avatar can disappear without affecting execution. |
+| Channel | Tick, quota, seed, tiles, pawns, purses, gems | Participants keep these tables locally. Signed heads commit to match state. Validators reconstruct it during settlement. |
+| Local | Camera, overlays, sprites, easing, input sampling | Type declarations are known. Values have no consensus encoding. |
+
+Each world combines seven roots in order — entities, components, resources, content, leases, systems and placement. The block header also commits to the event log. An indexer can replay writes without running gameplay and compare the reconstructed root. The [reference tests](../test/engine.test.mjs) use a separately encoded registry and Node's cryptography.
+
+**Availability is separate from integrity.** The operator supplies content by hash. Opening requires players to check the map. A settlement or a replay proof carries its own 68-byte map witness, so validators never fetch a missing URL. This reveals that map in historical block data. The chain retains its commitment in world state. The hub keeps a disk copy of blobs and clients verify the content hash before use. Avatar bytes stay outside the chain. Treat the channel as a way to avoid per-tick consensus. It offers no privacy guarantee.
+
+## From a lobby to a match and back
+
+1. The client applies a pending lobby action immediately over the verified state. A player can see a walk before a block includes it. A new authoritative state replaces the base and remaining pending inputs are replayed.
+2. A hub pairs two seats. Both seats and the hub sign the chain, hub, participants, per-player opening counters, map identity, digest and validity height. A single transaction locks both seats. Play starts after finality.
+3. A player signs at most one move per verified head. The browser predicts movement while the hub orders actions. The default is one tick per 100 ms. A signed move can arrive up to seven ticks late. Its base must advance strictly. Missing moves are idle.
+4. The hub signs the previous head, tick, two encoded actions and resulting match root. Players verify signed ticks, re-execute them, reconcile the prediction and keep settlement evidence. A later signature over a head attests to its prefix. The remaining action receipts are bounded by eight per seat plus the hub's terminal signature.
+5. Any holder of a valid finished transcript can settle directly with validators. They verify the map and signatures, replay all 64 ticks in Blood, update scores and release both seats. An incomplete transcript cannot claim the win. Without settlement, the seats unlock at opening height + 120. This is a block deadline and stops advancing if the chain stalls.
+6. Evidence is admissible strictly before that same deadline, including after settlement. Conflicting signed histories or a provably invalid signed transition can penalize a hub. An already settled score is retained. A player must preserve evidence and monitor the chain. The browser does not provide an always-on watchtower.
+
+## Consensus and recovery
+
+The demo has a fixed set of four keys. The [Streamlet-style step function](../src/consensus.blood) rotates leaders every 500 ms. A validator votes at most once per epoch for a valid extension of a longest notarized history. Votes bind the chain, epoch and block hash. Three signatures notarize a block. Three parent-linked notarizations in consecutive epochs finalize through the middle block. The browser and hub run the observer variant and replay certificates. Finality is distinct from prediction and notarization.
+
+A validator persists its voting state before publishing messages. The engine rejects a transition if credits in wallets and bonds differ from the supply or a hub no longer covers its reserved stake. [Recovery](../host/node.mjs) checks the saved identity, snapshot checksum, chain and finalized journal, and completes a torn append when it has the corresponding certificates. Conflicting durable histories require intervention. Treat the filesystem and clock as trusted. A checksum cannot detect deliberate rollback of the entire directory.
+
+The target fault assumption is at most one Byzantine validator with clocks close relative to one epoch. Tests cover selected partitions, reordering, vote timing and leader faults. **There is no unconditional liveness guarantee.** Predictable leaders, delayed messages or exhaustion of the bounded unfinalized tree can stop progress. The tree supports 256 records and reserves the last two slots for consecutive extensions. The node snapshot is capped at 16 MiB. Two unavailable validators prevent a quorum. Two equivocators can split the chain, which the negative control demonstrates. No view-change service, dynamic validator set or external settlement network rescues it.
+
+## Hub trust and pricing
+
+The hub sees inputs, controls tick order, distributes content and can delay, omit or stop play. An absent packet cannot identify who dropped it. The protocol records expiries without slashing for them. This avoids automatically blaming the hub for a network outage. Invalid player receipts alone do not prove who altered them.
+
+The local hub starts with 1,000 play credits and bonds 500. Each live or settled lease reserves 100 until its evidence deadline. A proven fault transfers 50 to each player once. Thus even a quick settlement occupies capacity until the deadline. With the default bond the hub can have five unexpired, unfaulted leases at a time.
+
+For real pricing, let G be the operator's incremental gain from cheating once, p the probability of detection and enforcement, B the economic loss on a proven fault, and F the discounted future margin lost when customers leave. Honest operation is preferable under the simple model when **G < p × (B + F)**. Use margin after operating costs, estimate detection separately for each abuse, and discount F if operators can cheaply change identities. For unprovable censorship the effective B may be zero. No price alone guarantees fairness. The demo records settled, faulted and expired counts. It has no money, fee market, withdrawals or measured model for reputation.
+
+## Operational boundaries
+
+- Loopback only. The transport lacks TLS, authenticated peers and public rate limiting. Use a single writer per data directory and a single active tab per player.
+- The page trusts the initially served JavaScript and first genesis. It pins the chain ID in IndexedDB and checks the WASM digest before compiling. An independent `#chain=<hex>` pins the expected ID for that visit. A malicious origin could replace the verifier itself. Player seeds are unencrypted in browser storage.
+- There are 256 player slots, 64 map slots, up to 64 transactions per block and a 2,048-byte transaction limit. Accounts are free. The engine copies and hashes tables, replays whole matches at settlement, and new followers start from genesis. The journal grows with history.
+- One code artifact simplifies parity and shares compiler bugs across all roles. [Blood's upstream warning](https://github.com/anomalyco/blood/blob/v0.0.19/README.md) applies. Use no valuable assets or reused keys.
+
+## Byte layout
+
+Integers are little-endian `u32` unless noted. `blob` is a length and its bytes, `list` is a count
+and its items. `H(domain, body)` is SHA-256 of the domain, a zero byte and the body. Every
+signature covers one such digest.
+
+| Value | Bytes |
+| --- | --- |
+| Chain id | `H("wc/genesis", genesis)` |
+| Genesis | name blob, artifact 32, registry 32, epoch ms, list of validator keys, list of (key 32, name 16, credits) |
+| World | next entity, list of live entities, then each table in type order |
+| Table | type `u16`, list of (entity, row), a row's size comes from the registry |
+| State root | `H("wc/state", ...)` over the seven roots in the order given above |
+| Component, resource, content and lease roots | `H(d, ...)` over each table's `H("wc/table", table)`, where `d` is `wc/components`, `wc/resources`, `wc/content` or `wc/leases` |
+| Content hash | `H("wc/bytes", bytes)` |
+| Block header | chain 32, height, epoch, parent 32, proposer `u8`, state 32, events 32 |
+| Block hash | `H("wc/block", header + H("wc/txs", list of tx blobs))` |
+| Vote | `H("wc/vote", chain, epoch, block hash)` |
+| Transaction | kind `u8`, key 32, nonce, body blob, signature 64 over `H("wc/tx", chain, kind, key, nonce, body)` |
+| Opening | chain 32, hub, seats 2x, games 2x, map, map hash 32, valid until, its id is `H("wc/open", opening)` |
+| Action | `H("wc/input", id, base tick, head before base, action u8)` |
+| Tick | `H("wc/tick", id, tick, previous head, code u8 2x, match root)`, a code is `action + 8 * lag` |
+
+The first head of a match is its id. Settlements and fault proofs are encoded in
+`../src/channel.blood`.

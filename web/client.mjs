@@ -1,0 +1,391 @@
+// A player: follows and verifies the chain, plays matches locally, and can settle or accuse
+// without the hub. No DOM here, so the browser page and the Node tests run the same client.
+import { FAULTED, LAG, LIVE, Reader, Refused, SETTLED, Tx, blob, cat, hex, name16, parseCertified, parseGenesis, parseOpening, publishBody, same, txMessage, u32, u8, unb64, unframes } from './world.mjs';
+import { Follower, Runtime } from './runtime.mjs';
+
+/** A lease that passed its deadline and left the chain. The other statuses are in world.mjs. */
+export const GONE = 3;
+
+/** A lease's status in a lobby, or null if that lobby is from before the lease opened. */
+export function leaseStatus(lobby, { lease, deadline }) {
+  const row = lobby.leases.find((l) => l.entity === lease);
+  return row ? row.status : lobby.height < deadline ? null : GONE;
+}
+
+/** Whether no later block can accept an opening: its window closed, or a seat has opened another game. */
+export function lapsed(opening, lobby) {
+  const { seats, games, validUntil } = parseOpening(opening);
+  return lobby.height > validUntil || seats.some((e, i) => lobby.players.find((p) => p.entity === e)?.games > games[i]);
+}
+
+// A tick is: number 4, codes 2, seat signatures 128, root 32, hub signature 64.
+/** What the hub's signature covers, apart from the history before it. */
+const statement = (tick) => cat(tick.slice(0, 6), tick.slice(134, 166));
+/** A settlement body that holds only a log and the hub's signature over it. */
+const signedLog = (m, ticks) => cat(u32(m.lease), blob(m.map), blob(cat(...ticks.map((t) => t.slice(4, 6)))), u32(0), u32(0), ticks.at(-1).slice(166));
+/** The reasons `sessionCommit` gives before it has accepted the hub's signature. */
+const UNSIGNED = ['Truncated', 'Trailing', 'BadSignature'];
+
+export class MemoryStore {
+  constructor() { this.map = new Map(); }
+  async get(k) { return this.map.get(k); }
+  async put(k, v) { this.map.set(k, v); }
+  async drop(k) { this.map.delete(k); }
+}
+
+const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
+
+export class Client {
+  /**
+   * @param {object} o
+   * @param {import('./world.mjs').Engine} o.engine
+   * @param {Uint8Array} o.genesis
+   * @param {Uint8Array} o.seed This player's key seed. It never leaves the client.
+   * @param {string} o.hub Hub base URL.
+   * @param {string[]} o.validators Used for blocks and transactions when the hub is gone.
+   * @param {{get, put, drop}} [o.store] Survives reloads.
+   * @param {(client: Client) => void} [o.onChange]
+   */
+  constructor({ engine, genesis, seed, hub, validators, store = new MemoryStore(), onChange = () => {} }) {
+    Object.assign(this, { engine, genesis, seed, hub, store, onChange, key: engine.public(seed), match: null, offers: [], proofs: [], last: null, wanted: false, accused: null, dropped: 0 });
+    this.peers = [hub, ...validators];
+  }
+
+  async start() {
+    const [node, match, offers, proofs] = await Promise.all(['node', 'match', 'offers', 'proofs'].map((k) => this.store.get(k)));
+    this.node = new Follower(this.engine, node ?? this.engine.nodeNew(this.genesis));
+    this.chain = this.node.view().chain;
+    Object.assign(this, { match: match ?? null, offers: offers ?? [], proofs: proofs ?? [] });
+    if (this.match) this.look();
+    const proof = this.proofs.find((p) => p.lease === this.match?.lease);
+    if (proof) this.accused = hex(proof.tx);
+    this.runtime = new Runtime({ node: this.node, epochMs: parseGenesis(this.genesis).epochMs, peers: this.peers, follower: true, onChange: (out) => this.changed(out) });
+    this.refresh();
+    this.runtime.start();
+    this.advance(); // An idle chain sends nothing that would prompt this.
+    this.listen();
+  }
+
+  stop() { this.stopped = true; this.runtime.stop(); this.abort?.abort(); }
+
+  refresh() {
+    const v = this.node.view();
+    Object.assign(this, { raw: v, height: v.height, final: this.engine.lobby(v.final), predicted: this.engine.lobby(v.predicted) });
+    this.me = this.final.players.find((p) => same(p.key, this.key)) ?? null;
+    // What the player sees at once: the tip plus their own unconfirmed transactions.
+    this.shadow = this.predicted.players.find((p) => same(p.key, this.key)) ?? null;
+  }
+
+  changed(out) {
+    this.refresh();
+    for (const c of out.finals) this.inspect(c);
+    this.advance();
+    // Last, so that a reload in between looks at these blocks again.
+    if (out.finalized) this.store.put('node', this.node.state);
+    this.onChange(this);
+  }
+
+  /** Runs a transaction on the local copy first. Throws `Refused` if the chain would refuse it. */
+  submit(tx) {
+    this.runtime.receive(txMessage(tx));
+    this.refresh();
+    this.onChange(this);
+  }
+
+  /** Submits a transaction that someone else may have posted first. */
+  attempt(tx) { try { this.submit(tx); } catch (e) { if (!(e instanceof Refused)) throw e; } }
+
+  send(kind, body) { this.submit(this.engine.signTx(this.seed, this.chain, kind, this.shadow?.nonce ?? 0, body)); }
+  join(name) { this.send(Tx.JOIN, name16(name)); }
+  walk(direction) { this.send(Tx.WALK, u8(direction)); }
+
+  async setAvatar(bytes) {
+    const res = await fetch(`${this.hub}/content`, { method: 'PUT', body: bytes });
+    if (!res.ok) throw new Error(`the hub refused the avatar: ${res.status}`);
+    this.send(Tx.PUBLISH, publishBody(this.engine, 1, bytes));
+  }
+
+  /** Content bytes for a chain row, or null if they are missing or do not match its hash. */
+  async content(row) {
+    try {
+      const res = await fetch(`${this.hub}/content/${hex(row.slice(8))}`, { signal: AbortSignal.timeout(2000) });
+      if (!res.ok) return null;
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      this.engine.checkContent(row, bytes);
+      return bytes;
+    } catch { return null; }
+  }
+
+  post(path, data) {
+    return fetch(`${this.hub}/${path}`, { method: 'POST', body: JSON.stringify(data), signal: AbortSignal.timeout(2000) }).catch(() => null);
+  }
+
+  async queue() { this.wanted = true; await this.post('queue', { who: this.me.entity }); }
+
+  /** Server-sent events, read with fetch so that Node and browsers share the code. */
+  async listen() {
+    while (!this.stopped) {
+      const who = this.me?.entity;
+      try {
+        this.abort = new AbortController();
+        const res = await fetch(`${this.hub}/stream?who=${who ?? ''}`, { signal: this.abort.signal });
+        if (this.match) this.rejoin();
+        else if (this.wanted && this.me) this.post('queue', { who });
+        const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+        for (let text = ''; ;) {
+          if (who !== this.me?.entity) { this.abort.abort(); break; } // Joined: reopen under the new id.
+          const { value, done } = await reader.read();
+          if (done) break;
+          text += value;
+          for (let cut; (cut = text.indexOf('\n\n')) >= 0; text = text.slice(cut + 2)) {
+            const m = text.slice(0, cut).match(/^event: (\w+)\ndata: (.*)$/);
+            if (m) this.heard(m[1], JSON.parse(m[2]));
+          }
+        }
+      } catch { /* The hub went away. Blocks still arrive from the validators. */ }
+      if (!this.stopped) await wait(300);
+    }
+  }
+
+  heard(event, data) {
+    if (event === 'cert') this.runtime.receive(unb64(data.cert), this.hub);
+    if (event === 'offer') this.consider(unb64(data.opening));
+    if (event === 'tick' && data.id === this.match?.id) this.tick(unb64(data.tick));
+  }
+
+  /**
+   * Signs an opening only if this client asked to play and its own chain copy accepts it. That
+   * copy can trail the hub's by a block, so a refusal is tried again before giving up.
+   */
+  async consider(opening) {
+    const o = parseOpening(opening);
+    for (let tries = 0; tries < 10 && this.wanted && !this.match && !this.stopped; tries++, await wait(300)) {
+      const seat = o.seats.indexOf(this.me?.entity);
+      const row = this.final.maps.find((m) => m.entity === o.map)?.row;
+      const map = seat >= 0 && row && await this.content(row);
+      if (!map) continue;
+      let sig;
+      try { sig = this.engine.openSign(this.seed, this.chain, this.raw.final, opening, map); } catch (e) {
+        if (!(e instanceof Refused)) throw e;
+        this.refused = e.why;
+        continue;
+      }
+      const id = hex(this.engine.openId(opening));
+      // Saved before the hub can use the signature, so a reload cannot lose a match it opened.
+      this.offers = [...this.offers.filter((x) => x.id !== id), { id, opening, map, seat }];
+      await this.store.put('offers', this.offers);
+      await this.post('sign', { id, seat, sig: hex(sig) });
+      return;
+    }
+  }
+
+  /**
+   * Starts, settles or closes a match as the final chain state changes, and repeats whatever
+   * the chain still lacks from this client.
+   */
+  advance() {
+    if (this.advancing) return; // A transaction submitted below reports back here.
+    this.advancing = true;
+    try { this.begin(); this.end(); this.pursue(); } finally { this.advancing = false; }
+  }
+
+  begin() {
+    for (const { id, opening, map, seat } of this.match ? [] : this.offers) {
+      const lease = this.final.leases.find((l) => hex(l.id) === id && l.status === LIVE);
+      if (!lease) continue;
+      const start = this.engine.sessionNew(this.raw.final, lease.entity, opening, map);
+      // `start` and `ticks` rebuild any earlier session, which is what a proof about the past needs.
+      this.match = {
+        id, seat, lease: lease.entity, deadline: lease.deadline, seats: lease.seats, opponent: lease.seats[1 - seat], points: this.points(lease.seats),
+        map, start, ticks: [], session: start, frozen: null,
+      };
+      Object.assign(this, { wanted: false, accused: null });
+      this.look();
+      this.store.put('match', this.match);
+      this.post('ready', { id, seat });
+      break;
+    }
+    const kept = this.offers.filter((o) => !lapsed(o.opening, this.final));
+    if (kept.length === this.offers.length) return;
+    this.offers = kept;
+    this.store.put('offers', kept);
+  }
+
+  points(seats) { return seats.map((e) => this.final.players.find((p) => p.entity === e).points); }
+
+  end() {
+    const m = this.match, status = m ? leaseStatus(this.final, m) : null;
+    if (status === null) return;
+    if (status === LIVE) {
+      if (m.view.finished && !m.frozen && leaseStatus(this.predicted, m) === LIVE) this.settle();
+      return;
+    }
+    // This copy may have missed the last ticks, so a settled score comes from the chain.
+    const gems = status === SETTLED ? this.points(m.seats).map((p, i) => p - m.points[i]) : m.view.pawns.map((p) => p.gems);
+    this.last = { id: m.id, seat: m.seat, gems, outcome: ['live', 'settled', 'faulted', 'expired'][status] };
+    this.match = null;
+    this.store.drop('match');
+  }
+
+  /** Repeats each accusation until the chain records the fault or can no longer hear it. */
+  pursue() {
+    const kept = this.proofs.filter((p) => ![FAULTED, GONE].includes(leaseStatus(this.final, p)));
+    if (kept.length !== this.proofs.length) {
+      this.proofs = kept;
+      this.store.put('proofs', kept);
+    }
+    for (const p of kept) if ([LIVE, SETTLED].includes(leaseStatus(this.predicted, p))) this.attempt(p.tx);
+  }
+
+  look() {
+    const m = this.match;
+    m.view = this.engine.sessionView(m.session);
+    m.sent ??= [];
+    this.predict();
+  }
+
+  /** What the player sees: the confirmed state plus their own actions still in flight. */
+  predict() {
+    const m = this.match;
+    m.shown = m.sent.length ? this.engine.sessionView(m.session, m.sent.map(({ action }) => (m.seat === 0 ? [action, 0] : [0, action]))) : m.view;
+  }
+
+  /** Signs an action over the current head, shows its result at once and sends it. */
+  act(action) {
+    const m = this.match, base = m?.view.tick;
+    if (!m || m.frozen || m.view.finished || m.shown.finished || m.sent.length > LAG || m.sent.at(-1)?.base === base) return;
+    const sig = this.engine.sessionAct(this.seed, m.session, m.seat, action);
+    m.sent.push({ base, action, sig });
+    this.store.put('match', m);
+    this.predict();
+    this.onChange(this);
+    return this.post('act', { id: m.id, seat: m.seat, base, action, sig: hex(sig) });
+  }
+
+  /** Verifies and replays one hub tick, then rebuilds the prediction on top of it. */
+  tick(bytes) {
+    const m = this.match;
+    if (!m || m.frozen || bytes.length < 4) return;
+    const n = new Reader(bytes).u32();
+    if (n < m.view.tick) return this.late(n, bytes);
+    if (n > m.view.tick) return this.resync();
+    try {
+      m.session = this.engine.sessionCommit(m.session, bytes);
+    } catch (e) {
+      if (!(e instanceof Refused)) throw e;
+      if (!UNSIGNED.includes(e.why)) return this.freeze(e.why, this.proof(() => this.engine.sessionAccuse(m.session, bytes)));
+      // Noise, or a tick that extends a history this client was never shown. The hub's older
+      // ticks tell which, so ask for them, once per tick.
+      if (m.audited === n) return;
+      m.audited = n;
+      return this.resync(0);
+    }
+    m.ticks.push(bytes);
+    const landed = bytes[4 + m.seat];
+    const base = landed ? n - (landed >> 3) : -1;
+    // An action is settled once it lands, once a later one lands, or once it is too old.
+    const open = m.sent.filter((s) => s.base > base && n + 1 - s.base <= LAG);
+    this.dropped += m.sent.length - open.length - (landed ? 1 : 0);
+    m.sent = open;
+    this.look();
+    this.store.put('match', m);
+    if (m.view.finished) this.advance();
+    this.onChange(this);
+  }
+
+  /**
+   * Handles a tick this client already has. The same statement again is a redelivery. Another
+   * one matters only if the hub signed it, and Blood checks that before it returns a proof.
+   */
+  late(n, bytes) {
+    const m = this.match, before = m.ticks.slice(0, n);
+    if (same(statement(bytes), statement(m.ticks[n]))) return;
+    const proof = this.proof(() => this.engine.sessionCompare(m.session, signedLog(m, [...before, bytes])))
+      ?? this.proof(() => this.engine.sessionAccuse(before.reduce((s, t) => this.engine.sessionCommit(s, t), m.start), bytes));
+    if (proof) this.freeze('Forked', proof);
+  }
+
+  /** The fault transaction `f` builds, or null if there is nothing Blood can prove. */
+  proof(f) {
+    try { return f(); } catch (e) {
+      if (!(e instanceof Refused)) throw e;
+      return null;
+    }
+  }
+
+  /** Stops play for good, since anything signed now would extend a history the hub denies. */
+  freeze(why, proof) {
+    this.match.frozen = why;
+    this.store.put('match', this.match);
+    if (proof) this.accuse(proof);
+    this.onChange(this);
+  }
+
+  async resync(from = this.match.view.tick) {
+    const m = this.match;
+    let ticks;
+    try {
+      const res = await fetch(`${this.hub}/ticks/${m.id}?from=${from}`, { signal: AbortSignal.timeout(2000) });
+      if (!res.ok) return;
+      ticks = unframes(new Uint8Array(await res.arrayBuffer()));
+    } catch { return; } // The hub is gone, or its reply was cut short.
+    for (const t of ticks) {
+      // Stop at a gap. To hand that tick on would ask the hub again at once, without end.
+      if (this.match !== m || m.frozen || t.length < 4 || new Reader(t).u32() > m.view.tick) return;
+      this.tick(t);
+    }
+  }
+
+  /** Catches up after the stream dropped, and repeats actions the hub may have lost with it. */
+  async rejoin() {
+    const m = this.match;
+    await this.resync();
+    if (this.match !== m || m.frozen) return;
+    for (const { base, action, sig } of m.sent.slice()) await this.post('act', { id: m.id, seat: m.seat, base, action, sig: hex(sig) });
+    await this.post('ready', { id: m.id, seat: m.seat });
+  }
+
+  /** Both players and the hub post the same bytes, so the pool keeps one copy. */
+  settle() { this.attempt(this.engine.sessionSettle(this.match.session)); }
+
+  /** Saves a proof apart from the match, because it stays valid after the match has closed. */
+  accuse(tx) {
+    const { lease, deadline } = this.match;
+    this.accused = hex(tx);
+    this.proofs = [...(this.proofs ?? []), { lease, deadline, tx }];
+    this.store?.put('proofs', this.proofs);
+    this.attempt(tx);
+  }
+
+  /** Looks for a settlement of this match whose history differs from the one seen here. */
+  inspect(cert) {
+    const m = this.match;
+    if (!m) return;
+    for (const tx of parseCertified(cert).txs) {
+      if (tx.kind !== Tx.SETTLE || new Reader(tx.body).u32() !== m.lease) continue;
+      const proof = this.proof(() => this.engine.sessionCompare(m.session, tx.body));
+      if (proof) this.accuse(proof); // Null means the same history, or a longer one.
+    }
+  }
+}
+
+/** A greedy player: a step along the shortest path to the nearest gem. */
+export function greedy({ tiles, pawns, gems }, seat) {
+  const at = (p) => p.y * 8 + p.x;
+  const goals = new Set(gems.map(at)), other = at(pawns[1 - seat]);
+  const seen = new Set([at(pawns[seat])]);
+  for (let edge = [[at(pawns[seat]), 0]]; edge.length;) {
+    const next = [];
+    for (const [c, first] of edge) {
+      if (goals.has(c)) return first;
+      for (const [move, to, ok] of [[1, c - 8, c > 7], [2, c + 8, c < 56], [3, c - 1, c % 8 > 0], [4, c + 1, c % 8 < 7]]) {
+        if (!ok || tiles[to] === 1 || to === other || seen.has(to)) continue;
+        seen.add(to);
+        next.push([to, first || move]);
+      }
+    }
+    edge = next;
+  }
+  return 0;
+}
+

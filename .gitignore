@@ -1,5 +1,9 @@
 .blood/
-out/
+.b2-link-*/
 node_modules/
 .DS_Store
 *.log
+/data/
+/data-*/
+*.seed
+/.build-*/

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Worldchain · Gem Rush</title>
+<style>
+  :root {color-scheme:dark; font:15px/1.45 system-ui,sans-serif; color:#edf4ff; background:#0b101b; --mint:#72f1c0; --line:#29344a; --muted:#9aacc8}
+  * {box-sizing:border-box}
+  body {margin:0 auto; max-width:1032px; padding:0 24px 36px; font-variant-numeric:tabular-nums}
+  header,form,#controls,.caption {display:flex; align-items:center; gap:10px}
+  header {height:76px; border-bottom:1px solid var(--line); margin-bottom:24px}
+  h1,h2,p {margin:0}
+  h1 {font-size:21px;letter-spacing:-.7px}
+  header svg {color:var(--mint)}
+  header span,.tag,h2 {font:600 11px ui-monospace,monospace;text-transform:uppercase;letter-spacing:1.4px;color:var(--muted)}
+  header span {margin-left:auto; color:var(--mint)}
+  main {display:grid;grid-template-columns:minmax(0,1fr) 316px;gap:24px}
+  section,aside {min-width:0}
+  section,article {border:1px solid var(--line);border-radius:18px;background:#121a2a;padding:18px}
+  aside {display:flex; flex-direction:column; gap:14px}
+  h2 {margin-bottom:12px}
+  .caption {justify-content:space-between;margin-bottom:14px}
+  #mode {font-size:19px;font-weight:650}
+  canvas {width:100%;display:block;border-radius:10px;background:#182238;touch-action:none; outline:1px solid #394766}
+  button,input {font:inherit;color:inherit;min-width:0;background:#222f47;border:1px solid #3d4c68;border-radius:9px;padding:10px 13px;min-height:44px}
+  button {cursor:pointer;font-weight:600}
+  button:disabled {opacity:.5;cursor:default}
+  button:enabled:hover{filter:brightness(1.14)}
+  button:focus-visible,input:focus-visible,canvas:focus-visible {outline:3px solid #ffc951;outline-offset:3px}
+  #join button,#play {background:var(--mint);color:#0a2924;border-color:transparent}
+  input,#play {flex:1}
+  #status {color:#c9d6ec;margin-top:14px;min-height:1.5em}
+  table {width:100%;border-collapse:collapse}
+  td,th {text-align:right;padding:6px 0;overflow-wrap:anywhere}
+  th,td:first-child {color:var(--muted);font-size:13px}
+  td:first-child,th:first-child {text-align:left}
+  #players td:first-child {max-width:95px;font-size:14px;color:white}
+  #chain td:nth-child(2) {font:13px ui-monospace,monospace;color:var(--mint)}
+  tr+tr {border-top:1px solid #202c40}
+  #pad {display:flex;gap:8px;margin-top:12px}
+  #pad button {flex:1}
+  [hidden] {display:none!important}
+  @media(max-width:780px) {main {display:flex;flex-direction:column;gap:12px} aside {display:contents} #actions {order:-1} header {height:56px;margin-bottom:12px} body {padding:0 12px 28px} section,article {padding:14px} #pad {display:flex}}
+</style>
+<header>
+  <svg width="27" height="27" viewBox="0 0 28 28" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M14 0 28 8v12l-14 8L0 20V8zm0 4L5 9l9 5 9-5zm-2 13-8-5v6l8 5zm4 0v6l8-5v-6z"/></svg>
+  <h1>Worldchain</h1><span>Gem Rush</span>
+</header>
+<main>
+  <section>
+    <div class="caption"><strong id="mode">Lobby</strong><span class="tag" id="height"></span></div>
+    <canvas id="board" width="640" height="640" tabindex="0" aria-label="Game board. Use arrow keys or WASD to move."></canvas>
+    <p id="status" role="status">Connecting…</p>
+    <div id="pad" hidden>
+      <button aria-label="Left" data-move="3">←</button><button aria-label="Up" data-move="1">↑</button>
+      <button aria-label="Down" data-move="2">↓</button><button aria-label="Right" data-move="4">→</button>
+    </div>
+  </section>
+  <aside>
+    <article id="actions">
+      <form id="join" hidden><input id="name" maxlength="16" pattern="[!-~]+" placeholder="Name" required aria-label="Name"><button>Join</button></form>
+      <div id="controls" hidden><button id="play">Find match</button><button id="face">New avatar</button></div>
+    </article>
+    <article><h2>Players</h2><table id="players"></table></article>
+    <article><h2>Hub</h2><table id="hub"></table></article>
+    <article><h2>Chain</h2><table id="chain"></table></article>
+  </aside>
+</main>
+<script type="module" src="/ui.mjs"></script>
+</html>

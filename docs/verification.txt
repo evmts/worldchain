@@ -1,0 +1,87 @@
+Local verification • macOS arm64 • 2026-12-22
+Blood 0.0.19 (#54f5e63e), Clang 23.1.6, wasm-ld 23.1.5, Node v26.10.0
+CHROME_CHANNEL=chrome ./test.sh
+
+query-v2 test scope=workspace
+world.rules.random play keeps every invariant (depth 0, Direct) native
+  pass cases=8
+ok listed=0 picked=54 executed=54 passed=54 failed=0 skipped=0 refused=0
+query-v2 test scope=declarations
+world.rules.random play keeps every invariant (depth 0, Direct) native
+  pass cases=256
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+ok: check
+ok: 0 lint findings
+ok: built world.call -> world.wasm
+ok: built world.call -> world.wasm
+ok: built world.call -> world.wasm
+Two independent clean rebuilds match the release
+world.wasm 739687 bytes, sha256 67f47b7a93a9aa6e9c42beb9da3ea8255689172884fe23ada6dc3ad1a55c2c57
+✔ restoring a network respects genesis and never regenerates a missing identity (21.246333ms)
+✔ the demo CLI restarts its four validators and accepts only its browser origin (426.927417ms)
+✔ loss, duplication, reordering and crashes keep agreement, then heal (seeds 1-5) (794.870833ms)
+✔ loss, duplication, reordering and crashes keep agreement, then heal (seeds 6-10) (738.193292ms)
+✔ loss, duplication, reordering and crashes keep agreement, then heal (seeds 11-15) (875.7345ms)
+✔ a partition that moves around never splits the chain, and healing finalizes (684.975333ms)
+✔ one equivocating validator cannot split the chain or stop it (1621.133209ms)
+✔ control: two equivocating validators do split the chain, and the checker sees it (64.244ms)
+✔ two stopped validators halt finality; one does not (61.904708ms)
+✔ a buffered vote belongs to one epoch, including when the same signer corrects it (11.158334ms)
+✔ a long sequence of notarizations without finality remains readable and heals (131.133166ms)
+✔ a full certified backlog reserves two slots for a three-chain and otherwise stops signing (945.503583ms)
+✔ content survives the hub, is served only if it matches its hash, and cannot fill the disk (1020.138084ms)
+✔ the module imports nothing and exports one door (1.118ms)
+✔ Ed25519 agrees with RFC 8032 and node:crypto in both directions (18.820041ms)
+✔ the declared placements are the ones the README promises (0.2575ms)
+✔ the client uses the lag the channel enforces (0.30475ms)
+✔ WASM reproduces the native golden trace (478.548ms)
+✔ an independent verifier recomputes every root, hash and vote of a real chain (19.529334ms)
+✔ content is refused unless length and hash both match (0.76675ms)
+✔ 2,000 mutated messages are refused or harmless, and never corrupt a node (473.331917ms)
+✔ worlds decode canonically: unsorted, dead-owned and trailing rows are refused (2.991542ms)
+✔ every truncated prefix and single byte position of a certificate fails closed (116.102625ms)
+✔ a seat settles alone; the score is the replayed one (115.589292ms)
+✔ an unfinished match does not settle, and the deadline frees both seats (51.220208ms)
+✔ a hub that settles a second history is caught by the player who saw the first (163.389542ms)
+✔ nobody can frame an honest hub (482.495916ms)
+✔ a hub cannot stretch, repeat or invent an action (13.076333ms)
+✔ only the hub signature can establish fault for an impossible action code (13.492084ms)
+✔ hard-coded independent registry matches world.wasm byte-for-byte and isolates all placements (5.390125ms)
+✔ before/after column-diff oracle verifies every WASM chain transition and catches raw bypasses (278.045791ms)
+✔ WASM enforces credit conservation, genesis overflow bounds, bond capacity and fair expiry (140.253625ms)
+✔ WASM external blob integrity: exhaustive byte-flip and truncation checks on content, settlements and faults (91.392375ms)
+✔ exhaustive truncation and single-byte flip sweep over signed, settlement and fault transactions (563.14975ms)
+✔ a crash at every write point recovers to the uninterrupted state (1509.548792ms)
+✔ a torn tail is dropped; damage anywhere else stops the node (129.17ms)
+✔ corrupt or missing snapshot fails closed even before the first final block (20.637125ms)
+✔ a snapshot from a different finalized history cannot vote (91.040333ms)
+✔ a vote saved before a failed send survives restart and cannot switch roles (31.557417ms)
+✔ restart completes a partly appended batch, then finalizes and serves catch-up (179.531709ms)
+✔ every partial length, checksum and payload of the final frame is recoverable (1306.51625ms)
+✔ 60 random matches agree with an independent model, tick by tick (6907.901625ms)
+✔ a lying hub: a false tick freezes play and costs the hub its stake (2351.674916ms)
+✔ the hub dies: a restart resumes the match, and players settle without it (6182.818875ms)
+✔ two Chromium profiles verify a match, recover and pin their first chain (11775.833583ms)
+✔ two simultaneous matches isolate inputs, scores and leases on one hub (8096.810625ms)
+✔ lobby, match, settlement, and an audit from genesis (7217.092166ms)
+✔ a hub, both players and two validators stop while an opening waits for finality (16601.352541ms)
+✔ a hub that dies after a durable write finishes that step when it returns (1302.245041ms)
+✔ an opening the chain can no longer accept is dropped, and both players wait again (1167.660208ms)
+✔ a hub whose chain copy is behind keeps what it signed (233.124166ms)
+✔ a hub refuses to guess what it signed (78.537583ms)
+✔ a second signed version of an old tick stops play and proves the fault, across a reload (62.459625ms)
+✔ evidence outlives the match when a settlement becomes final first (157.687625ms)
+✔ a false root for an old tick is proven from the history before it (37.457042ms)
+✔ nothing without the hub's signature stops play or accuses anyone (51.987625ms)
+✔ a client that reconnects to a rewritten history finds where it forked (213.447333ms)
+✔ a client that reloads after the last tick settles, and takes its score from the chain (346.035792ms)
+✔ a client sends its unlanded actions again when the hub comes back (26.511042ms)
+✔ a validator crashes and catches up; a reloaded player resumes its match (5634.089458ms)
+ℹ tests 60
+ℹ suites 0
+ℹ pass 60
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 83725.957333

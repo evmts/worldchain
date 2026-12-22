@@ -1,0 +1,430 @@
+namespace world.ecs
+
+priv fn toy() -> Schema {
+    Schema {
+        types: [
+            TypeDecl { id: 1, name: "clock", kind: .Resource, placement: .Shared, size: 1 }
+            TypeDecl { id: 2, name: "hp", kind: .Component, placement: .Shared, size: 1 }
+            TypeDecl { id: 3, name: "skin", kind: .Content, placement: .Committed, size: 1 }
+            TypeDecl { id: 4, name: "pawn", kind: .Component, placement: .Channel, size: 1 }
+            TypeDecl { id: 5, name: "camera", kind: .Component, placement: .Local, size: 0 }
+        ]
+        systems: [
+            SystemDecl { id: 1, name: "all", spawns: true, writes: [1, 2, 3] }
+            SystemDecl { id: 2, name: "narrow", spawns: false, writes: [2] }
+            SystemDecl { id: 3, name: "rogue", spawns: true, writes: [4, 5] }
+        ]
+    }
+}
+
+priv fn why_put(mut w: World, id: u16, e: u32, move d: Vec<u8>) -> Option<world.codec.Why> {
+    try { w.put(id, e, move d)?; .None } catch { world.codec.Reject { why } => .Some(why) }
+}
+
+test "a system writes only what the schema declares" {
+    let w = World.new(.Chain, toy())
+    w.enter(1)
+    let e = w.spawn()?
+    assert why_put(mut w, 2, e, [9]) is .None
+    w.enter(2)
+    assert why_put(mut w, 2, e, [8]) is .None
+    assert why_put(mut w, 1, 0, [8]) is .Some(.UndeclaredWrite)
+    w.enter(99)
+    assert why_put(mut w, 2, e, [8]) is .Some(.UndeclaredWrite)
+}
+
+test "the chain realm refuses channel and local types even from a system that declares them" {
+    let w = World.new(.Chain, toy())
+    w.enter(3)
+    let e = w.spawn()?
+    assert why_put(mut w, 4, e, [1]) is .Some(.Misplaced)
+    assert why_put(mut w, 5, e, []) is .Some(.Misplaced)
+    let m = World.new(.Match, toy())
+    m.enter(3)
+    let p = m.spawn()?
+    assert why_put(mut m, 4, p, [1]) is .None
+    assert why_put(mut m, 5, p, []) is .Some(.Misplaced)
+}
+
+test "the static schema check finds the same misplaced writer" {
+    let why = try { toy().check(.Chain)?; Option<world.codec.Why>.None } catch { world.codec.Reject { why } => .Some(why) }
+    assert why is .Some(.Misplaced)
+}
+
+test "rows have a fixed size, a live owner, and resources belong to entity zero" {
+    let w = World.new(.Chain, toy())
+    w.enter(1)
+    let e = w.spawn()?
+    assert why_put(mut w, 2, e, [1, 2]) is .Some(.WrongSize)
+    assert why_put(mut w, 2, e + 1, [1]) is .Some(.NoEntity)
+    assert why_put(mut w, 1, e, [1]) is .Some(.NoEntity)
+    assert why_put(mut w, 1, 0, [1]) is .None
+}
+
+test "each write moves only its own root" {
+    let w = World.new(.Chain, toy())
+    w.enter(1)
+    let e = w.spawn()?
+    let a = w.roots()
+    w.put(2, e, [1])?
+    let b = w.roots()
+    assert a.components != b.components
+    assert a.entities == b.entities && a.resources == b.resources && a.content == b.content
+    assert a.systems == b.systems && a.placement == b.placement
+    w.put(3, e, [1])?
+    let c = w.roots()
+    assert b.components == c.components && b.content != c.content
+}
+
+test "encode then decode is identity, and write order does not change the root" {
+    let a = World.new(.Chain, toy())
+    a.enter(1)
+    let _ = a.spawn()?
+    let _ = a.spawn()?
+    let b = a.clone()
+    a.put(2, 1, [7])?
+    a.put(2, 2, [8])?
+    b.put(2, 2, [8])?
+    b.put(2, 1, [7])?
+    assert a.root() == b.root()
+    let out = std.bytes.Writer.new()
+    a.encode(mut out)
+    let r = std.bytes.Reader.new(out.view_of())
+    let c = World.decode(.Chain, toy(), mut r)?
+    world.codec.done(r)?
+    assert c.root() == a.root()
+}
+
+test "despawn clears every row and never reuses the id" {
+    let w = World.new(.Chain, toy())
+    w.enter(1)
+    let e = w.spawn()?
+    w.put(2, e, [1])?
+    w.put(3, e, [1])?
+    w.despawn(e)?
+    assert !w.alive(e) && !w.has(2, e) && !w.has(3, e)
+    assert w.spawn()? == e + 1
+}
+
+priv fn u32s_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn table_rows_eq(a: Vec<Row>, b: Vec<Row>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].entity != b[i].entity || !std.slice.eq(a[i].data.view_of(), b[i].data.view_of()) { return false }
+    }
+    true
+}
+
+priv fn find_sys(s: Schema, id: u16) -> Option<u64> {
+    for i in 0..s.systems.len() {
+        if s.systems[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_type(s: Schema, id: u16) -> Option<u64> {
+    for i in 0..s.types.len() {
+        if s.types[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn has_sys(xs: [u16], x: u16) -> bool {
+    for v in xs {
+        if v == x { return true }
+    }
+    false
+}
+
+/// Independent before/after diff oracle (Astra-style): inspects raw tables, live entity sets,
+/// placements, kind roots, and event replay without relying on `World.put`/`World.spawn`.
+priv fn oracle_diff(before: World, after: World, systems: [u16], ev_start: u64) fails { world.codec.Reject } {
+    if before.realm != after.realm || before.tables.len() != after.tables.len() {
+        fail world.codec.Reject { why: .BadSchema }
+    }
+    let rb = before.roots()
+    let ra = after.roots()
+    if rb.systems != ra.systems || rb.placement != ra.placement {
+        fail world.codec.Reject { why: .BadSchema }
+    }
+    let allowed: Vec<u16> = []
+    let can_spawn = false
+    let touches_comp = false
+    let touches_res = false
+    let touches_content = false
+    let touches_lease = false
+    for sid in systems {
+        let .Some(si) = find_sys(before.schema, sid) else { fail world.codec.Reject { why: .UndeclaredWrite } }
+        let sys = before.schema.systems[si]
+        if sys.spawns { can_spawn = true }
+        for tid in sys.writes {
+            let .Some(ti) = find_type(before.schema, tid) else { fail world.codec.Reject { why: .BadSchema } }
+            let ty = before.schema.types[ti]
+            if !admits(before.realm, ty.placement) { fail world.codec.Reject { why: .Misplaced } }
+            if !allowed.contains(tid) { allowed.push(tid) }
+            match ty.kind {
+                .Component => { touches_comp = true }
+                .Resource => { touches_res = true }
+                .Content => { touches_content = true }
+                .Lease => { touches_lease = true }
+            }
+        }
+    }
+    if !can_spawn {
+        if before.next != after.next || !u32s_eq(before.live.view_of(), after.live.view_of()) || rb.entities != ra.entities {
+            fail world.codec.Reject { why: .UndeclaredWrite }
+        }
+    } else {
+        if after.next < before.next { fail world.codec.Reject { why: .UndeclaredWrite } }
+        let prev: u32 = 0
+        for e in after.live {
+            if e <= prev || e >= after.next { fail world.codec.Reject { why: .Unsorted } }
+            if e < before.next && !before.alive(e) { fail world.codec.Reject { why: .NoEntity } }
+            prev = e
+        }
+    }
+    for i in 0..before.tables.len() {
+        let tid = before.tables[i].id
+        if after.tables[i].id != tid { fail world.codec.Reject { why: .BadSchema } }
+        let .Some(ti) = find_type(after.schema, tid) else { fail world.codec.Reject { why: .BadSchema } }
+        let ty = after.schema.types[ti]
+        if !admits(after.realm, ty.placement) { fail world.codec.Reject { why: .Misplaced } }
+        if !table_rows_eq(before.tables[i].rows, after.tables[i].rows) && !allowed.contains(tid) {
+            fail world.codec.Reject { why: .UndeclaredWrite }
+        }
+        let prev: Option<u32> = .None
+        for row in after.tables[i].rows {
+            if row.data.len() != ty.size.to_u64() { fail world.codec.Reject { why: .WrongSize } }
+            if prev is .Some(p) && row.entity <= p { fail world.codec.Reject { why: .Unsorted } }
+            if ty.kind == .Resource && row.entity != 0 || ty.kind != .Resource && !after.alive(row.entity) {
+                fail world.codec.Reject { why: .NoEntity }
+            }
+            prev = .Some(row.entity)
+        }
+    }
+    if !touches_comp && rb.components != ra.components { fail world.codec.Reject { why: .UndeclaredWrite } }
+    if !touches_res && rb.resources != ra.resources { fail world.codec.Reject { why: .UndeclaredWrite } }
+    if !touches_content && rb.content != ra.content { fail world.codec.Reject { why: .UndeclaredWrite } }
+    if !touches_lease && rb.leases != ra.leases { fail world.codec.Reject { why: .UndeclaredWrite } }
+    // Independently replay emitted events onto `before` and verify the exact post-state root.
+    let mirror = before.clone()
+    for i in ev_start..after.events.len() {
+        let ev = after.events[i]
+        if !has_sys(systems, ev.system) { fail world.codec.Reject { why: .UndeclaredWrite } }
+        let .Some(si) = find_sys(after.schema, ev.system) else { fail world.codec.Reject { why: .UndeclaredWrite } }
+        let sys = after.schema.systems[si]
+        if ev.type_id == 0 {
+            if !sys.spawns { fail world.codec.Reject { why: .UndeclaredWrite } }
+            match ev.data {
+                .Some(_) => {
+                    mirror.live.push(ev.entity)
+                    mirror.next = ev.entity + 1
+                }
+                .None => mirror.live.retain { x => x != ev.entity }
+            }
+            continue
+        }
+        if !sys.writes.contains(ev.type_id) { fail world.codec.Reject { why: .UndeclaredWrite } }
+        let .Some(ti) = find_type(after.schema, ev.type_id) else { fail world.codec.Reject { why: .BadSchema } }
+        if !admits(after.realm, after.schema.types[ti].placement) { fail world.codec.Reject { why: .Misplaced } }
+        let .Some(t) = table_index(mirror, ev.type_id) else { fail world.codec.Reject { why: .Misplaced } }
+        let at = row_at(mirror.tables[t].rows, ev.entity)
+        match ev.data {
+            .Some(d) => {
+                if at < mirror.tables[t].rows.len() && mirror.tables[t].rows[at].entity == ev.entity {
+                    mirror.tables[t].rows[at].data = d.clone()
+                } else {
+                    mirror.tables[t].rows.insert(at, Row { entity: ev.entity, data: d.clone() }) ?? fail world.codec.Reject { why: .NoEntity }
+                }
+            }
+            .None => {
+                let _ = mirror.tables[t].rows.remove(at) ?? fail world.codec.Reject { why: .NoEntity }
+            }
+        }
+    }
+    if mirror.root() != after.root() { fail world.codec.Reject { why: .BadBlock } }
+}
+
+priv fn why_oracle(before: World, after: World, systems: [u16], ev_start: u64) -> Option<world.codec.Why> {
+    try { oracle_diff(before, after, systems, ev_start)?; .None } catch { world.codec.Reject { why } => .Some(why) }
+}
+
+test "before/after diff oracle validates declared writes and isolates unaffected roots" {
+    let w = World.new(.Chain, toy())
+    let b0 = w.clone()
+    w.enter(1)
+    let e = w.spawn()?
+    w.put(1, 0, [5])?
+    w.put(2, e, [9])?
+    w.put(3, e, [7])?
+    oracle_diff(b0, w, [1], 0)?
+
+    let b1 = w.clone()
+    let ev1 = w.events.len()
+    w.enter(2)
+    w.put(2, e, [4])?
+    oracle_diff(b1, w, [2], ev1)?
+    assert b1.roots().entities == w.roots().entities
+    assert b1.roots().resources == w.roots().resources
+    assert b1.roots().content == w.roots().content
+    assert b1.roots().components != w.roots().components
+
+    let b2 = w.clone()
+    let ev2 = w.events.len()
+    w.enter(1)
+    w.despawn(e)?
+    oracle_diff(b2, w, [1], ev2)?
+}
+
+test "before/after diff oracle catches raw state mutations that bypass World.put" {
+    let w = World.new(.Chain, toy())
+    w.enter(1)
+    let e = w.spawn()?
+    w.put(1, 0, [5])?
+    w.put(2, e, [9])?
+    w.put(3, e, [7])?
+    let ev = w.events.len()
+
+    // Undeclared table write under system 2 (which may only write type 2).
+    let raw_undeclared = w.clone()
+    raw_undeclared.tables[0].rows[0].data[0] = 6
+    assert why_oracle(w, raw_undeclared, [2], ev) is .Some(.UndeclaredWrite)
+
+    // Undeclared spawn under non-spawning system 2.
+    let raw_spawn = w.clone()
+    raw_spawn.live.push(2)
+    raw_spawn.next = 3
+    assert why_oracle(w, raw_spawn, [2], ev) is .Some(.UndeclaredWrite)
+
+    // Silent mutation to a declared table without a matching event fails replay equivalence.
+    let silent = w.clone()
+    silent.tables[1].rows[0].data[0] = 8
+    assert why_oracle(w, silent, [2], ev) is .Some(.BadBlock)
+
+    // Wrong row byte size.
+    let bad_size = w.clone()
+    bad_size.tables[1].rows[0].data.push(0)
+    assert why_oracle(w, bad_size, [2], ev) is .Some(.WrongSize)
+
+    // Dead-owned row in a component table.
+    let dead_owner = w.clone()
+    dead_owner.tables[1].rows.push(Row { entity: 99, data: [1] })
+    assert why_oracle(w, dead_owner, [2], ev) is .Some(.NoEntity)
+
+    // Unsorted rows in a component table.
+    let w2 = w.clone()
+    w2.enter(1)
+    let e2 = w2.spawn()?
+    w2.put(2, e2, [3])?
+    let ev2 = w2.events.len()
+    let unsorted = w2.clone()
+    let tmp = unsorted.tables[1].rows[0].clone()
+    unsorted.tables[1].rows[0] = unsorted.tables[1].rows[1].clone()
+    unsorted.tables[1].rows[1] = move tmp
+    assert why_oracle(w2, unsorted, [2], ev2) is .Some(.Unsorted)
+
+    // Resurrected despawned entity id under a spawning system.
+    let w3 = w.clone()
+    w3.enter(1)
+    w3.despawn(e)?
+    let ev3 = w3.events.len()
+    let undead = w3.clone()
+    undead.live.push(e)
+    assert why_oracle(w3, undead, [1], ev3) is .Some(.NoEntity)
+
+    // Misplaced table injected into the world.
+    let bad_table = w.clone()
+    bad_table.tables[2].id = 5
+    let bad_before = bad_table.clone()
+    assert why_oracle(bad_before, bad_table, [2], ev) is .Some(.Misplaced)
+}
+
+priv fn why_schema(s: Schema, realm: Realm) -> Option<world.codec.Why> {
+    try { s.check(realm)?; .None } catch { world.codec.Reject { why } => .Some(why) }
+}
+
+test "schema check rejects malformed declarations and cross-realm writes" {
+    // Unsorted type ids.
+    let unsorted = Schema {
+        types: [
+            TypeDecl { id: 2, name: "a", kind: .Component, placement: .Shared, size: 4 }
+            TypeDecl { id: 1, name: "b", kind: .Component, placement: .Shared, size: 4 }
+        ]
+        systems: []
+    }
+    assert why_schema(unsorted, .Chain) is .Some(.BadSchema)
+    // Local type with non-zero size.
+    let sized_local = Schema {
+        types: [TypeDecl { id: 1, name: "cam", kind: .Component, placement: .Local, size: 4 }]
+        systems: []
+    }
+    assert why_schema(sized_local, .Chain) is .Some(.BadSchema)
+    // Non-local type with zero size.
+    let empty_shared = Schema {
+        types: [TypeDecl { id: 1, name: "bad", kind: .Component, placement: .Shared, size: 0 }]
+        systems: []
+    }
+    assert why_schema(empty_shared, .Chain) is .Some(.BadSchema)
+    // Committed placement on non-Content kind.
+    let bad_committed = Schema {
+        types: [TypeDecl { id: 1, name: "bad", kind: .Component, placement: .Committed, size: 40 }]
+        systems: []
+    }
+    assert why_schema(bad_committed, .Chain) is .Some(.BadSchema)
+    // Content kind on Shared placement.
+    let bad_content = Schema {
+        types: [TypeDecl { id: 1, name: "bad", kind: .Content, placement: .Shared, size: 40 }]
+        systems: []
+    }
+    assert why_schema(bad_content, .Chain) is .Some(.BadSchema)
+    // Unknown type id in system writes.
+    let unknown_write = Schema {
+        types: [TypeDecl { id: 1, name: "ok", kind: .Component, placement: .Shared, size: 4 }]
+        systems: [SystemDecl { id: 1, name: "s", spawns: false, writes: [99] }]
+    }
+    assert why_schema(unknown_write, .Chain) is .Some(.BadSchema)
+    // Match realm refuses Shared, Committed, and Local writes.
+    let shared_in_match = Schema {
+        types: [TypeDecl { id: 1, name: "w", kind: .Component, placement: .Shared, size: 4 }]
+        systems: [SystemDecl { id: 1, name: "s", spawns: false, writes: [1] }]
+    }
+    assert why_schema(shared_in_match, .Match) is .Some(.Misplaced)
+    let local_in_match = Schema {
+        types: [TypeDecl { id: 1, name: "cam", kind: .Component, placement: .Local, size: 0 }]
+        systems: [SystemDecl { id: 1, name: "s", spawns: false, writes: [1] }]
+    }
+    assert why_schema(local_in_match, .Match) is .Some(.Misplaced)
+}
+
+test "real chain and match schemas isolate placements and match ticks pass the before/after oracle" {
+    let cw = World.new(.Chain, world.schema.chain())
+    for t in cw.tables {
+        let .Some(ti) = find_type(cw.schema, t.id) else { assert false; continue }
+        assert admits(.Chain, cw.schema.types[ti].placement)
+    }
+    assert !cw.has(world.schema.CAMERA, 0) && !cw.has(world.schema.PAWN, 1)
+    cw.enter(world.schema.S_CLOCK)
+    assert why_put(mut cw, world.schema.CAMERA, 0, []) is .Some(.UndeclaredWrite)
+    assert why_put(mut cw, world.schema.PAWN, 1, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) is .Some(.UndeclaredWrite)
+
+    let empty_match = World.new(.Match, world.schema.game())
+    let mw = world.rules.begin(world.codec.hash("test", b"match"), world.rules.sample_map())?
+    oracle_diff(empty_match, mw, [world.schema.S_SETUP], 0)?
+    for t in mw.tables {
+        let .Some(ti) = find_type(mw.schema, t.id) else { assert false; continue }
+        assert admits(.Match, mw.schema.types[ti].placement)
+    }
+    let actions = [(world.rules.RIGHT, world.rules.LEFT), (world.rules.RIGHT, world.rules.UP), (world.rules.DOWN, world.rules.LEFT)]
+    for pair in actions {
+        let before = mw.clone()
+        world.rules.step(mut mw, pair.0, pair.1)?
+        oracle_diff(before, mw, [world.schema.S_STEER, world.schema.S_COLLECT, world.schema.S_RESPAWN, world.schema.S_TICK], 0)?
+    }
+}

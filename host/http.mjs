@@ -1,0 +1,49 @@
+// A small HTTP server for a chain node. Listens on loopback only.
+import http from 'node:http';
+import { Refused, frames } from '../web/world.mjs';
+
+const CORS = { 'access-control-allow-headers': 'content-type', 'access-control-allow-methods': 'GET, POST, PUT' };
+const LIMIT = 1 << 20;
+
+export async function body(req) {
+  const parts = [];
+  let n = 0;
+  for await (const p of req) {
+    if ((n += p.length) > LIMIT) throw Object.assign(new Error('too large'), { status: 413 });
+    parts.push(p);
+  }
+  return new Uint8Array(Buffer.concat(parts));
+}
+
+/**
+ * Serves `POST /msg`, `GET /genesis` and `GET /world.wasm`, then `routes`.
+ * A route returns bytes, a plain object for JSON, or undefined if it answered by itself.
+ */
+export function serve({ port, origin = `http://127.0.0.1:${port}`, runtime, genesis, wasm, routes = async () => null }) {
+  const server = http.createServer(async (req, res) => {
+    if (req.headers.host !== `127.0.0.1:${port}` || (req.headers.origin && req.headers.origin !== origin)) {
+      return res.writeHead(403).end();
+    }
+    res.setHeader('access-control-allow-origin', origin);
+    const send = (status, type, data) => res.writeHead(status, { ...CORS, 'content-type': type, 'cache-control': 'no-store' }).end(data);
+    try {
+      if (req.method === 'OPTIONS') return send(204, 'text/plain');
+      const url = new URL(req.url, 'http://localhost');
+      let out;
+      if (req.method === 'POST' && url.pathname === '/msg') out = frames(runtime.receive(await body(req)));
+      else if (url.pathname === '/genesis') out = genesis;
+      else if (url.pathname === '/world.wasm') return send(200, 'application/wasm', wasm);
+      else out = await routes(req, res, url);
+      if (out === undefined) return;
+      if (out === null) return send(404, 'text/plain', 'not found');
+      if (out instanceof Uint8Array) return send(200, 'application/octet-stream', out);
+      send(200, 'application/json', JSON.stringify(out));
+    } catch (e) {
+      if (e instanceof Refused) return send(422, 'text/plain', e.why);
+      if (e.status) return send(e.status, 'text/plain', e.message);
+      console.error(e);
+      send(500, 'text/plain', 'internal error');
+    }
+  });
+  return new Promise((ok, no) => server.once('error', no).listen(port, '127.0.0.1', () => ok(server)));
+}
