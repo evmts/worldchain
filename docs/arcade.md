@@ -21,7 +21,9 @@ The editor keeps one draft for this chain and origin. Export it before changing 
 
 ## Play
 
-Choose the same game number on two profiles. Join with different names and choose **Find match**. Verify the publisher and digest under **Release details**. Use the arrow keys, WASD or touch controls. A signed opening can still finalize after you leave a queue. Losing your connection during a match triggers catch-up from the hub. Reloading restores the signed session. Only the confirmed timeline enters settlement.
+Choose the same game number on two profiles, or use **Copy link** on a game's card to share a link of the form `#chain=<chain-id>&map=<id>&digest=<digest>`. Opening a share link pins the chain ID, waits for finality, verifies the on-chain map row and downloaded bytes against the pinned digest, and opens that game without joining or signing automatically. If the browser cannot write to the clipboard, the page shows a selected link field for manual copy.
+
+Join with different names and choose **Find match**. Verify the publisher and digest under **Release details**. Use the arrow keys, WASD or touch controls. A signed opening can still finalize after you leave a queue. Losing your connection during a match triggers catch-up from the hub. Reloading restores the signed session. Only the confirmed timeline enters settlement.
 
 Open a third profile and choose **Watch match**. The spectator verifies each signed tick before rendering. The hub keeps the last 64 public transcripts in memory after settlement. A restart drops that cache. An incomplete replay is labeled. The replay slider on your own match pauses the view while the live game continues. **Live** returns to the latest prediction.
 

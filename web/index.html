@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Worldchain Arcade</title>
 <link rel="stylesheet" href="/arcade.css">
 <header><nav>
@@ -55,7 +55,8 @@
 <div id="pad" hidden><button aria-label="Left" data-move="3">←</button><button aria-label="Up" data-move="1">↑</button><button aria-label="Down" data-move="2">↓</button><button aria-label="Right" data-move="4">→</button></div></div>
 <aside><article id="release" hidden><h3 id="game-name"></h3><p id="game-rules"></p>
 <details><summary>Release details</summary><p id="publisher"></p><code id="game-hash"></code></details>
-<div class="row"><button id="practice-map">Practice</button><button id="remix">Remix</button></div></article>
+<div class="row"><button id="practice-map">Practice</button><button id="remix">Remix</button><button id="copy-link">Copy link</button></div>
+<input id="share-url" type="url" readonly hidden aria-label="Shareable game link"></article>
 <article id="actions">
 <form id="join" hidden><input id="name" maxlength="16" pattern="[!-~]+" placeholder="Name" required aria-label="Name"><button>Join</button></form>
 <div class="row" id="controls" hidden><button class="primary" id="play">Find match</button><button id="face">New avatar</button><button id="leave" hidden>Leave queue</button></div>

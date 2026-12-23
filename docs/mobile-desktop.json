@@ -1,40 +1,42 @@
 {
   "date": "2026-12-23",
-  "build": "b80dfa0619ef17511bef2d4d13f82624d258936c8890ebc2fd83730a2558e419",
+  "build": "bff91ea91ca52e0cb8c14c92d66315bec120594e7f0f659c7a9ea17bcf1e498d",
   "physical": false,
   "observer": {
     "runtime": "v26.10.0",
     "arch": "arm64",
     "os": "darwin",
     "epochMs": 2000,
-    "wasmBytes": 1301710,
-    "height": 8,
-    "elapsedMs": 15740,
+    "wasmBytes": 1304885,
+    "height": 9,
+    "elapsedMs": 16248,
     "requests": 3,
-    "httpBytes": 8618,
-    "bytesPerSecond": 548,
+    "httpBytes": 9288,
+    "bytesPerSecond": 572,
     "observerBytes": 808,
-    "peakProcessKiB": 108784
+    "peakProcessKiB": 110688
   },
   "queue": {
-    "engine": "fa24517c20536894db46b2b06207d47afd552479bb10fb5776313983c0c729de",
+    "engine": "b2604896bbbd0a3c3b8c237df2be52943df59bf94d7ff8a3ed89335d7d2526eb",
     "runtime": "v26.10.0",
     "arch": "arm64",
     "players": 256,
     "pool": 128,
-    "admissionMs": 2146,
+    "settlements": 4,
+    "faults": 4,
+    "admissionMs": 4715,
     "finalizeMs": [
-      71,
-      21,
-      6
+      171,
+      38,
+      12
     ],
     "blockBytes": [
+      8146,
       8094,
-      8094,
-      2359
+      4260
     ],
-    "replayBlocks": 14,
-    "replayMs": 90,
-    "peakProcessKiB": 161648
+    "replayBlocks": 15,
+    "replayMs": 123,
+    "peakProcessKiB": 176240
   }
 }

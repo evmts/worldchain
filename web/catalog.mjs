@@ -2,6 +2,100 @@
 // observer is the catalog. A response from the file host is never a receipt.
 import { Reader, Tx, blob, hex, same, u8, u32, list, unframes } from './world.mjs';
 
+const HEX64 = /^[0-9a-f]{64}$/;
+const POS_INT = /^[1-9]\d*$/;
+const hex32 = (value, label) => {
+  const s = value instanceof Uint8Array && value.length === 32 ? hex(value) : value;
+  if (typeof s !== 'string' || !HEX64.test(s)) throw RangeError(`Invalid ${label}`);
+  return s;
+};
+const trustedOrigin = (origin) => {
+  const url = new URL(origin);
+  const local = url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname);
+  if ((url.protocol !== 'https:' && !local) || url.username || url.password) {
+    throw RangeError('Invalid origin');
+  }
+  return url.origin;
+};
+
+/** Canonical share link pinning chain, map ID, and content digest. Never triggers signing. */
+export function shareUrl({ origin, chain, map, digest, sync = false }) {
+  const base = trustedOrigin(origin);
+  const chainHex = hex32(chain, 'chain');
+  if (!Number.isInteger(map) || map < 1 || map > 0xffffffff) throw RangeError('Invalid map');
+  const digestHex = hex32(digest, 'digest');
+  const params = new URLSearchParams({ chain: chainHex, map: String(map), digest: digestHex });
+  if (sync) params.set('sync', 'checkpoint');
+  return `${base}/#${params}`;
+}
+
+/** Parses a `#chain=...&map=...&digest=...` fragment, or returns null when absent. */
+export function parseShare(hash) {
+  const params = hash instanceof URLSearchParams
+    ? hash
+    : new URLSearchParams(String(hash ?? '').replace(/^#/, ''));
+  if (!params.has('map') && !params.has('digest')) return null;
+  if (params.has('auto') || params.has('game') ||
+      ['chain','map','digest','sync'].some(k => params.getAll(k).length > 1)) throw Error('Invalid game link.');
+  const chain = params.get('chain') ?? '';
+  const rawMap = params.get('map') ?? '';
+  const digest = params.get('digest') ?? '';
+  if (!HEX64.test(chain) || !POS_INT.test(rawMap) || !HEX64.test(digest)) {
+    throw Error('Invalid game link.');
+  }
+  const map = Number(rawMap);
+  if (!Number.isSafeInteger(map) || map < 1 || map > 0xffffffff) {
+    throw Error('Invalid game link.');
+  }
+  return { chain, map, digest, sync: params.get('sync') === 'checkpoint' };
+}
+
+/** Verifies a parsed share target against finalized chain state and optional game bytes. */
+export function verifySharedMap(engine, lobby, share, bytes) {
+  const entry = lobby?.maps?.find((m) => m.entity === share.map);
+  if (!entry) return { status: 'pending' };
+  const rowDigest = hex(entry.row.slice(8));
+  if (rowDigest !== share.digest) throw Error('Shared game digest does not match chain.');
+  if (!bytes) return { status: 'matched', entity: entry.entity, row: entry.row, digest: rowDigest };
+  engine.checkContent(entry.row, bytes);
+  if (hex(engine.contentDigest(bytes)) !== share.digest) {
+    throw Error('Shared game digest does not match content.');
+  }
+  return { status: 'verified', entity: entry.entity, row: entry.row, digest: rowDigest };
+}
+
+/** Copies text via Clipboard API, falling back to selection copy, or 'manual' when unavailable. */
+export async function copyText(text, { clipboard = globalThis.navigator?.clipboard, doc = globalThis.document } = {}) {
+  if (typeof clipboard?.writeText === 'function') {
+    try {
+      await clipboard.writeText(text);
+      return 'copied';
+    } catch { /* Fall through to selection copy or manual input fallback. */ }
+  }
+  if (doc?.body && typeof doc.createElement === 'function' && typeof doc.execCommand === 'function') {
+    const area = doc.createElement('textarea');
+    area.value = text;
+    area.readOnly = true;
+    area.setAttribute?.('readonly', '');
+    if (area.style) {
+      area.style.position = 'fixed';
+      area.style.top = '0';
+      area.style.left = '0';
+      area.style.opacity = '0';
+      area.style.fontSize = '16px';
+    }
+    doc.body.append(area);
+    try {
+      area.focus?.({ preventScroll: true });
+      area.select?.();
+      area.setSelectionRange?.(0, text.length);
+      if (doc.execCommand('copy')) return 'copied';
+    } catch { /* Fall through to manual fallback. */ }
+    finally { area.remove?.(); }
+  }
+  return 'manual';
+}
+
 export class Arcade {
   state = new Uint8Array(6);
   constructor(engine) { this.engine = engine; }

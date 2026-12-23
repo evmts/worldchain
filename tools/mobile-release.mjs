@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const root = new URL('../', import.meta.url);
 export function fingerprint() {
   const h = createHash('sha256');
-  const files = ['world.wasm', ...['host', 'web'].flatMap(dir =>
+  const files = ['world.wasm', 'wrangler.jsonc', ...['cloud','host', 'web'].flatMap(dir =>
     readdirSync(new URL(dir, root)).sort().map(f => dir + '/' + f))];
   for (const name of files) {
     const bytes = readFileSync(new URL(name, root));

@@ -1,0 +1,12 @@
+{
+  "name": "worldchain-playtest",
+  "main": "cloud/worker.mjs",
+  "compatibility_date": "2026-09-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "assets": { "directory": ".cloud/public", "binding": "ASSETS", "run_worker_first": true },
+  "durable_objects": { "bindings": [ { "name": "NODES", "class_name": "Replica" } ] },
+  "migrations": [ { "tag": "v1", "new_sqlite_classes": ["Replica"] } ],
+  "vars": { "NETWORK": "worldchain-playtest-1" }
+}

@@ -7,3 +7,9 @@ node_modules/
 /data-*/
 *.seed
 /.build-*/
+/.wrangler/
+/.cloud/
+/.dev.vars*
+/.env*
+*.pem
+*.key

@@ -447,3 +447,41 @@ test('a lost replacement cannot orphan the original on-chain grant', async () =>
   c.advance(4);
   assert.deepEqual(next.grants(lobby(c)).map(g => g.current), [true]);
 });
+
+test('an operator behind a finalized access grant waits before queueing or checking the seat', async t => {
+  const { c, open, world } = setup();
+  const wallet = await open();
+  const [join, grant] = (await wallet.create({ name: 'ann', world: world() })).txs;
+  c.send(c.tx('hub', Tx.BOND, 1, u32(500)));
+  c.send(c.tx('hub', Tx.PUBLISH, 2, publishBody(engine, 0, ref.MAP)));
+  c.send(join);
+  bob(c)(3);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-lag-'));
+  const hub = new Hub({ engine, genesis: c.genesis, seed: c.hub, dir, peers: [], map: ref.MAP });
+  t.after(() => { hub.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  for (const cert of c.certs) hub.runtime.receive(cert);
+  hub.setUp();
+  const seen = c.certs.length;
+  const [ann, bobId] = ['ann', 'bob'].map(n => lobby(c).players.find(p => p.name === n).entity);
+  const post = (path, data) => hub.answer('POST', new URL('https://hub.example/' + path),
+    () => new TextEncoder().encode(JSON.stringify(data)));
+  c.send(grant);
+  c.advance(4);
+  const height = c.view().height;
+  assert.ok(height > hub.node.view().height);
+  await assert.rejects(post('queue', { who: ann, height }), { status: 425 });
+  assert.deepEqual(hub.waiting, []);
+  // A grant can also arrive between matchmaking and signing.
+  hub.enqueue([ann, bobId]);
+  hub.pairUp();
+  const [[id, offer]] = hub.offers;
+  const { sig, serial } = await wallet.open({ chain: c.chain, world: c.view().final, opening: offer.opening, map: ref.MAP });
+  assert.throws(() => hub.sign(id, 0, sig, serial), why('NoGrant'));
+  const request = { id, seat: 0, serial, sig: hex(sig), height };
+  await assert.rejects(post('sign', request), { status: 425 });
+  assert.equal(hub.syncWaits, 2);
+  assert.equal(offer.sigs[0], null);
+  for (const cert of c.certs.slice(seen)) hub.runtime.receive(cert);
+  await post('sign', request);
+  assert.deepEqual(offer.sigs[0], sig);
+});

@@ -7,8 +7,8 @@ blood test --engine native --seeds 256 -k 'random play keeps every invariant'
 blood check
 blood lint
 ./build.sh --verify
-for file in web/*.mjs host/*.mjs test/*.mjs; do node --check "$file"; done
+for file in web/*.mjs host/*.mjs cloud/*.mjs tools/*.mjs test/*.mjs; do node --check "$file"; done
 # Real networks use four independent filesystem journals. Run serially.
 set -- node --test --test-concurrency=1 --test-timeout=120000 test/*.test.mjs
-if [ "$(uname)" = Darwin ]; then exec caffeinate -disu -t 300 "$@"; fi
+if [ "$(uname)" = Darwin ]; then exec caffeinate -disu -t 600 "$@"; fi
 exec "$@"

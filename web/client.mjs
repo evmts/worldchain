@@ -229,6 +229,17 @@ export class Client {
     return fetch(`${this.hub}/${path}`, { method: 'POST', body: JSON.stringify(data), signal: AbortSignal.timeout(2000) }).catch(() => null);
   }
 
+  // Pin the requested height once. Chasing a moving tip could starve a seat.
+  async postAtHeight(path, data, choice) {
+    const height = this.height;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      if (this.choice !== choice || !this.wanted || this.match || this.stopped) return;
+      const res = await this.post(path, { ...data, height });
+      if (res?.status !== 425) return res;
+      await wait(200);
+    }
+  }
+
   async queue(game, operator) {
     if (this.retainedMatch) throw Error('Waiting for proof storage.');
     if (this.match || !this.me) throw Error('Join the lobby first.');
@@ -238,14 +249,7 @@ export class Client {
     this.refused = null;
     this.wanted = true;
     const choice = this.choice = { game: target, hub };
-    // The follower can finalize both the player and release before the hub.
-    let res;
-    for(let attempt=0;attempt<20;attempt++){
-      if(this.choice!==choice||!this.wanted||this.match||this.stopped)return;
-      res=await this.post('queue', {who:this.me.entity,game:target});
-      if(res?.status!==425)break;
-      await wait(200);
-    }
+    const res = await this.postAtHeight('queue', { who: this.me.entity, game: target }, choice);
     if (this.choice===choice && !res?.ok && !this.match) {
       this.wanted = false;
       throw Error('Hub could not queue this release.');
@@ -277,7 +281,7 @@ export class Client {
         this.runtime.streaming = true;
         backoff = 300;
         if (!this.connected) { this.connected = true; this.onChange(this); }
-        if (!this.match && this.wanted && this.me) this.post('queue', { who, game: this.choice?.game });
+        if (!this.match && this.wanted && this.me) this.postAtHeight('queue', { who, game: this.choice?.game }, this.choice);
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
         for (let text = ''; ;) {
           if (who !== this.me?.entity) { this.abort.abort(); break; } // Joined: reopen under the new id.
@@ -362,7 +366,11 @@ export class Client {
       this.offers = [...this.offers.filter((x) => x.id !== id), { id, opening, map, seat }];
       await this.store.put('offers', this.offers);
       if (!this.wanted || this.choice !== choice || this.match || this.stopped) return;
-      await this.post('sign', { id, seat, serial, sig: hex(sig) });
+      const res = await this.postAtHeight('sign', { id, seat, serial, sig: hex(sig) }, choice);
+      if (!res?.ok && this.wanted && this.choice === choice && !this.match && !this.stopped) {
+        this.refused = res ? 'Hub returned ' + res.status : 'Hub unavailable';
+        this.onChange(this);
+      }
       return;
     }
   }

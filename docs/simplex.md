@@ -72,8 +72,9 @@ A settled or faulted lease, a live room and a closed room also keep blocks comin
 
 A block carries at most 64 transactions, 2,048 bytes each and **8,192 bytes together**. The sum counts whole signed transactions without their length prefixes. Decoding, execution and the builder each enforce it, so an oversized block is refused even with a quorum of signatures.
 
-- **Order.** The builder takes pooled transactions oldest first and skips those that do not apply. The first one that applies but does not fit ends the block. Smaller ones behind it wait too. Otherwise a stream of small transactions could postpone a settlement until its lease expired. The cost is up to 2,047 unused bytes in a full block.
-- **Pool.** Admission and pruning replay the whole pool without block limits. Only a transaction that no longer applies is dropped.
+- **Admission.** Each node holds at most 128 transactions. Up to 120 can be ordinary transactions. Four slots are reserved for settlements and another four for fault proofs. Either kind can use spare ordinary capacity. A node checks each transaction under the normal rules before accepting or relaying it. An identical resend occupies no extra slot.
+- **Order.** Settlements and fault proofs share one queue in arrival order. They move ahead of ordinary traffic if every previously applicable transaction still applies. A settlement that depends on a pooled opening waits behind it. Ordinary transactions retain their order. Admission and pruning replay the whole pool without block limits. A node never evicts a valid transaction to admit another.
+- **Packing.** The builder follows that order and skips transactions that no longer apply. The first applicable transaction that does not fit ends the block. Smaller ones behind it wait too. The cost is up to 2,047 unused bytes in a full block. These are local scheduling choices. Validators still judge the actual order in the proposed block.
 - **Optimistic view.** It shows the final or tip state plus the next block, not the whole pool. An account with more than one block of its own transactions waiting cannot take its next nonce from this view. The node refuses a transaction signed with it (`WrongNonce`).
 
 ## Limits counted in blocks
@@ -164,7 +165,7 @@ The last few rows change when messages are sent. None changes which votes are al
 - **Pace.** Validators do not check that a leader waited for the next tick. A faulty leader can add a block early in its own view, which shortens lease deadlines slightly.
 - **Idle chains.** One faulty validator can keep an idle chain changing views by nullifying. The chain then adds a block about every 16 views.
 - **Blocks without transactions.** One open lease costs up to 120 blocks and one room up to 7,200, renewed at each checkpoint. A block without transactions and its three-vote certificate take 346 bytes, by the layout below. At one every 2 s that is 14.9 MB a day before transport overhead. Full blocks add up to 354 MB of transactions a day, so a phone cannot follow a saturated chain within 100 MB.
-- **Congestion.** Settlement and evidence have no priority. A pool holds 128 transactions and refuses more, and accounts are free. A flood can delay a settlement or keep it out of the pool until its lease expires.
+- **Congestion.** The reserves protect against a flood of ordinary traffic. Enough valid settlements or fault proofs can still exhaust their own capacity. A node may return `Full` and an unconfirmed proof can miss its deadline.
 - **Storage.** The tree holds 128 unfinalized blocks. At 4,096 pending views the node refuses new ordinary rounds. Up to 128 extra slots let verified certificates repair a lagging node. If the entire quorum exhausts its store without finalizing, progress can stop. The 16 MiB byte limit can bind sooner. Check `pendingViews`, `roundCapacity`, `atCapacity` and `treeSize` on the validator's `/view`.
 - **Transport.** Peers are not authenticated and statuses are not signed. A false status can waste bandwidth or delay skipping an absent leader. It cannot forge a vote.
 - **Rollback.** Restoring an old copy of a data directory can make a validator vote twice. The checksum cannot detect this.
@@ -179,7 +180,7 @@ The last few rows change when messages are sent. None changes which votes are al
 | One validator running as two copies cannot split or stop the chain, and two can split it | The same file |
 | No honest validator breaks a voting rule, across all its crashes | The same file checks every message sent |
 | 8,192 bytes pass and 8,193 fail when decoding, executing and building | [`chain_tests.blood`](../src/chain_tests.blood) |
-| A full pool drains in order with nothing lost, and expiry still ends an idle chain | [`consensus_tests.blood`](../src/consensus_tests.blood) and [`block-limit.test.mjs`](../test/block-limit.test.mjs) |
+| Settlements and fault proofs get priority, dependencies survive pruning and expiry ends an idle chain | [`consensus_tests.blood`](../src/consensus_tests.blood) and [`block-limit.test.mjs`](../test/block-limit.test.mjs) |
 | Recovery from a crash at every write | [`journal.test.mjs`](../test/journal.test.mjs) |
 | Four real processes, killed and restarted | [`net-consensus.test.mjs`](../test/net-consensus.test.mjs) |
 

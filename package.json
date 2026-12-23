@@ -11,6 +11,10 @@
     "studio": "node host/studio.mjs",
     "test": "./test.sh",
     "start": "node host/demo.mjs",
-    "release:mobile": "./test.sh && node tools/mobile-release.mjs"
+    "release:mobile": "./test.sh && node tools/mobile-release.mjs",
+    "cloud:local": "node cloud/stage.mjs && npx wrangler@4.151.2 dev --local --var LOCAL:true --ip 127.0.0.1",
+    "cloud:test": "npx --package=wrangler@4.151.2 -- node test/cloud-local.mjs",
+    "cloud:check": "node cloud/stage.mjs && npx wrangler@4.151.2 deploy --dry-run",
+    "cloud:deploy": "node cloud/stage.mjs && npx wrangler@4.151.2 deploy"
   }
 }

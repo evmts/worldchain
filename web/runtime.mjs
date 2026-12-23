@@ -11,7 +11,10 @@ async function reply(url, msg) {
   const expire = () => abort.abort();
   let timer = setTimeout(expire, 2000);
   try {
-    const res = await fetch(url + '/msg', { method: 'POST', body: msg, signal: abort.signal });
+    // A redirect could move signed messages to a host outside the manifest. Over HTTPS the
+    // type makes a browser ask the peer first, so other sites' pages cannot post here.
+    const headers = url.startsWith('https:') ? { 'content-type': 'application/octet-stream' } : {};
+    const res = await fetch(url + '/msg', { method: 'POST', body: msg, headers, redirect: 'error', signal: abort.signal });
     if (!res.ok || !res.body || Number(res.headers.get('content-length')) > MAX_REPLY) {
       abort.abort();
       return [];

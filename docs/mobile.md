@@ -1,6 +1,6 @@
 # Mobile verification is a release requirement
 
-**Status: awaiting physical phone measurements.** A successful desktop build or an emulated viewport cannot qualify a phone. A mobile release requires the automated suite and a device report for the same engine, browser files and host files. The development network still binds only to loopback.
+**Status: awaiting physical phone measurements.** A successful desktop build or an emulated viewport cannot qualify a phone. A mobile release requires the automated suite and a device report for the same engine, browser, host and Cloudflare files. The default demo binds only to loopback. The [Cloudflare playtest](devnet.md) has a separate browser smoke test.
 
 ## What a phone does
 
@@ -24,7 +24,7 @@ The origin serves the verifier itself. Use a trusted copy. The lab network has n
 | --- | --- |
 | Default genesis interval | 2,000 ms. A local test network can override this at creation. |
 | Block | 8,192 bytes of signed transactions, excluding framing and certificates. At most 64 transactions, each at most 2,048 bytes. |
-| Packing | An eligible transaction that cannot fit ends the block. Later transactions wait. Pool revalidation includes the deferred suffix. |
+| Packing | Independent settlements and fault proofs get priority. The first eligible transaction that cannot fit ends the block. Pool revalidation includes the deferred suffix. |
 | Production | Fully idle validators stop proposing. Open rooms, leases, finality work and consensus housekeeping can still require blocks. |
 | Time | The deterministic block clock drives expiry. A 120-block lease takes about four minutes at full pace. Validator clocks only affect pacing. |
 | Linear memory | 64 MiB per engine instance. Process memory is measured separately. |
@@ -35,12 +35,12 @@ Continuously full blocks alone carry 353,894,400 bytes per day. The background b
 
 One macOS arm64 run on 2026-12-23 with Node v26.10.0 and the [verified engine](verification.txt). The desktop suite was also running. These are reproduction examples and do not qualify a phone.
 
-- [Journal replay](../test/mobile-follow.test.mjs). A cold observer took 1,144 ms to replay 1,000 signed blocks over loopback from one validator. The fixture contains a join followed by walks. Setup, engine loading and compilation are excluded. This measures only the catch-up path.
-- [Observer traffic](../test/mobile-bench.mjs). Run `node test/mobile-bench.mjs`. In 15.740 seconds a separate observer followed eight blocks through a two-player settlement. It used three HTTP requests and transferred 8,618 bytes including the stream. The observer checked its block hash against a validator. The result excludes startup assets, TLS, player traffic and radio overhead. The short sample cannot predict a day of traffic.
-- [Full queue](../test/mobile-load.mjs). Run `node test/mobile-load.mjs`. With 256 players, a single validator admitted 127 avatar updates followed by one settlement in 2,146 ms. It rejected a 129th transaction. The queue drained in order over blocks of 8,094, 8,094 and 2,359 transaction bytes. The three steps took 71, 21 and 6 ms. Replaying all 14 blocks from genesis in a fresh observer took 90 ms and reproduced the final state. Signing, fixture setup and networking are outside the timers. This exercises one transaction mix with one validator.
+- [Journal replay](../test/mobile-follow.test.mjs). A cold observer took 670 ms to replay 1,000 signed blocks over loopback from one validator. The fixture contains a join followed by walks. Setup, engine loading and compilation are excluded. This measures only the catch-up path.
+- [Observer traffic](../test/mobile-bench.mjs). Run `node test/mobile-bench.mjs`. In 16.248 seconds a separate observer followed nine blocks through a two-player settlement. It used three HTTP requests and transferred 9,288 bytes including the stream. The observer checked its block hash against a validator. The result excludes startup assets, TLS, player traffic and radio overhead. The short sample cannot predict a day of traffic.
+- [Full queue](../test/mobile-load.mjs). Run `node test/mobile-load.mjs`. With 256 players, a single validator admitted 120 avatar updates, four settlements and four fault proofs in 4,715 ms. All eight witnesses came first in block one. All ordinary transactions retained their order. The three blocks carried 8,146, 8,094 and 4,260 bytes. Finalization took 171, 38 and 12 ms respectively. An observer replayed the entire 15-block journal in 123 ms and reproduced the final state. Signing, fixture setup and networking are outside the timers. This exercises one transaction mix with one validator.
 - [Raw results](mobile-desktop.json) include the engine hash and process memory. Process peaks cover Node, the test and the engine. They do not indicate browser memory.
 
-The admission burst exceeded a two-second interval on this machine. Rechecking the pending queue on each arrival repeats work that a follower executing finalized blocks avoids. A full pool can also refuse a late dispute or settlement. Test congestion and admission fairness before public use.
+The admission burst exceeded a two-second interval on this machine. Rechecking the pending queue on each arrival repeats work that a follower executing finalized blocks avoids. A flood of ordinary traffic cannot consume the four places reserved for each kind of witness. A flood of valid witnesses can still exhaust them. Test congestion and admission fairness before public use.
 
 ## Release procedure
 

@@ -4,9 +4,13 @@ Build a game in your browser, publish it as WebAssembly, and play it in a state 
 
 ![Worldchain Arcade with the Gem Rush board, games from the network and local practice](docs/arcade.png)
 
-**Local development network.** Use disposable identities and play credits. The consensus implementation, game interpreter and Blood toolchain are experimental and unaudited. This repository runs a standalone network with four validators. It has no dependency on Ethereum or a hosted wallet provider.
+**Private playtest.** The [Cloudflare and HTTPS guide](docs/devnet.md) covers deployment and recovery. The default local demo stays on loopback. Use disposable identities and play credits. The consensus implementation, game interpreter and Blood toolchain are experimental and unaudited. This repository runs a standalone network with four validators. It has no dependency on Ethereum or a hosted wallet provider.
 
 **Mobile release requirement.** Every player can verify finalized blocks and execute the lobby locally. The default is replay from genesis. New clients can explicitly trust a signed checkpoint for earlier history. The [device gate](docs/mobile.md) requires physical measurements before claiming phone support. [Lessons from eWASM](docs/ewasm.md) explain the two execution layers and the remaining risks.
+
+## Play on Cloudflare locally
+
+Run `npm run cloud:local` with Node 26. Open [the local arcade](http://localhost:8787/), deploy a game and choose **Copy link**. Another player can open the verified game in a separate browser profile. Run `npm run cloud:test` after installing the browser test dependencies to exercise a restart during play.
 
 ## Play locally
 
@@ -20,7 +24,7 @@ Open [Worldchain Arcade](http://localhost:7100/). **Practice** works without an 
 
 The wallet requires WebAuthn with user verification and PRF support. Keep the encrypted record in this browser. A passkey alone cannot restore the account on another device. In the demo, [Ann](http://127.0.0.1:7100/#auto=ann) and [Bob](http://127.0.0.1:7100/#auto=bob) use disposable test identities and play automatically. Remove the fragment and reload the same tab to take control.
 
-The demo uses loopback ports 7100–7104. Use Ctrl-C to stop and run the same command to resume. **Start fresh for v3.** Consensus version 3 limits blocks to 8 KiB and cannot read earlier histories. Keep old directories intact. After changing the module, use a new directory and port, for example `PORT=7110 node host/demo.mjs data-next`. Use one writer per directory.
+The demo uses loopback ports 7100–7104. Use Ctrl-C to stop and run the same command to resume. **Start fresh for this engine.** Even earlier v3 directories pin different WASM bytes. Consensus version 3 limits blocks to 8 KiB and cannot read earlier histories. Keep old directories intact. After changing the module, use a new directory and port, for example `PORT=7110 node host/demo.mjs data-next`. Use one writer per directory.
 
 ## Make and deploy a game
 
@@ -42,7 +46,7 @@ The [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.19) implementat
 
 ![Two seats open a channel, play signed ticks and settle the result in the shared world](docs/how-it-works.gif)
 
-[Protocol and trust model](docs/design.md) · [Prior art](docs/references.md) · [Mobile review](docs/panel/v3.md) · [v2 review](docs/panel/v2/README.md) · [Original comparison](docs/panel/README.md)
+[Protocol and trust model](docs/design.md) · [Prior art](docs/references.md) · [Devnet review](docs/panel/devnet.md) · [Mobile review](docs/panel/v3.md) · [v2 review](docs/panel/v2/README.md) · [Original comparison](docs/panel/README.md)
 
 ## Game views
 
@@ -63,7 +67,7 @@ The [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.19) implementat
 
 ## Rebuild and test
 
-Use [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) with its bundled standard library, LLVM 23 Clang and wasm-ld, WABT (wasm2wat and wat2wasm, tested with 1.0.36 git~1.0.37), and Node 26. If the compiler cannot locate the tools, set `BLOOD_CC` and `BLOOD_WASM_LD` to the absolute paths of the matching executables. Both scripts accept `WORLDCHAIN_ENV` pointing to an optional trusted shell environment file. Run `./build.sh` to regenerate the module after editing Blood. Each build uses a fresh project database. Genesis pins the artifact, so machines joining the same chain must use identical bytes.
+Use OpenSSL 3 for the transport test certificates, [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) with its bundled standard library, LLVM 23 Clang and wasm-ld, WABT (wasm2wat and wat2wasm, tested with 1.0.36 git~1.0.37), and Node 26. If the compiler cannot locate the tools, set `BLOOD_CC` and `BLOOD_WASM_LD` to the absolute paths of the matching executables. Both scripts accept `WORLDCHAIN_ENV` pointing to an optional trusted shell environment file. Run `./build.sh` to regenerate the module after editing Blood. Each build uses a fresh project database. Genesis pins the artifact, so machines joining the same chain must use identical bytes.
 
 ```sh
 npm ci

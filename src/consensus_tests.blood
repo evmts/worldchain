@@ -439,10 +439,10 @@ priv fn follow_blocks(mut t: Net, from: u32, end: u32) -> Vec<Vec<Vec<u8>>> fail
 
 test "transactions that wait for room are neither dropped nor reordered, then the chain goes quiet" {
     let t = net()?
-    // Each one needs the nonce before it, so a single loss would strand the rest. A full pool
-    // still holds more than one block after the first is final, which is when pruning runs.
-    let sent = world.chain.avatars(t.nodes[0].chain, 1, 128)
-    assert sent.len() == MAX_POOL && world.chain.payload(sent) > 2 * world.chain.MAX_BLOCK_BYTES
+    // Each one needs the nonce before it, so a single loss would strand the rest. The
+    // ordinary queue still holds more than one block when the first pruning runs.
+    let sent = world.chain.avatars(t.nodes[0].chain, 1, 120)
+    assert sent.len() == MAX_POOL - 2 * RESERVE && world.chain.payload(sent) > 2 * world.chain.MAX_BLOCK_BYTES
     // A message is admitted behind more than one block of others.
     let n = t.nodes[0].clone()
     for i in 0..70u64 { let _ = n.step(t.seeds[0], 0, tx_message(sent[i].clone()))? }
@@ -561,4 +561,78 @@ test "a network whose finality takes longer than a tick still goes quiet" {
         assert n.view == settled[0] && n.tree.is_empty()
     }
     assert agree(t)
+}
+
+test "congestion leaves a separate reserve for each witness kind" {
+    for tag in [world.chain.SETTLE, world.chain.FAULT] {
+        let other = if tag == world.chain.SETTLE { world.chain.FAULT } else { world.chain.SETTLE }
+        let pool: Vec<Vec<u8>> = [[world.chain.PUBLISH] for _ in 0..MAX_POOL - 2 * RESERVE]
+        assert try { let _ = pool_position(pool, [world.chain.JOIN])?; false } catch { world.codec.Reject { why } => why == .Full }
+        for _ in 0..RESERVE {
+            let _ = pool_position(pool, [tag])?
+            pool.push([tag])
+        }
+        assert try { let _ = pool_position(pool, [tag])?; false } catch { world.codec.Reject { why } => why == .Full }
+        for _ in 0..RESERVE {
+            let _ = pool_position(pool, [other])?
+            pool.push([other])
+        }
+        assert pool.len() == MAX_POOL
+        assert try { let _ = pool_position(pool, [other])?; false } catch { world.codec.Reject { why } => why == .Full }
+    }
+}
+
+test "congestion promotes verified settlements and faults without losing nonces or dependencies" {
+    let t = net()?
+    let chain = t.nodes[0].chain
+    let hub = world.chain.seed("hub")
+    let map = world.rules.sample_map()
+    pool(mut t, world.chain.sign_tx(hub, chain, world.chain.POST_BOND, 1, world.chain.words([500])))
+    pool(mut t, world.chain.sign_tx(world.chain.seed("a"), chain, world.chain.JOIN, 0, world.chain.pad("ann")))
+    pool(mut t, world.chain.sign_tx(world.chain.seed("b"), chain, world.chain.JOIN, 0, world.chain.pad("bob")))
+    pool(mut t, world.chain.sign_tx(hub, chain, world.chain.PUBLISH, 2, world.chain.publish_body(0, map)))
+    tick(mut t, 1, 0)
+    let o = world.chain.opening(t.nodes[0].world)?
+    o.chain = chain
+    let open = world.chain.open_tx(o)
+    let result = world.chain.finished(o)?.settle()?
+    let settle = world.chain.witness_tx(world.chain.SETTLE, result.encode())
+    let keys = [world.codec.public(world.chain.seed("a")), world.codec.public(world.chain.seed("b")), world.codec.public(hub)]
+    let fork = world.channel.Session.new(o, 5, keys, map)?
+    let _ = fork.tick(hub)?
+    let fault = world.chain.witness_tx(world.chain.FAULT, fork.compare(result)?.encode())
+    // A settlement that cannot run before its opening remains behind it.
+    let dependent = t.nodes[0].clone()
+    dependent.admit(open.clone())?
+    dependent.admit(settle.clone())?
+    assert dependent.pool[0] == open && dependent.pool[1] == settle
+    pool(mut t, open)
+    tick(mut t, 2, 0)
+
+    let regular = world.chain.avatars(chain, 3, 120)
+    let n = t.nodes[0].clone()
+    n.pool = regular.clone()
+    assert refusal(n, t.seeds[0], 2, tx_message(join(t, "extra"))) is .Some(.Full)
+    let bent = settle.clone()
+    bent[bent.len() - 65] ^= 1
+    assert refusal(n, t.seeds[0], 2, tx_message(bent)) is .Some(_)
+    let _ = n.step(t.seeds[0], 2, tx_message(settle))?
+    let _ = n.step(t.seeds[0], 2, tx_message(fault))?
+    let _ = n.step(t.seeds[0], 2, tx_message(settle))?
+    assert n.pool.len() == regular.len() + 2 && n.pool[0] == settle && n.pool[1] == fault
+    for i in 0..4u64 { t.nodes[i].pool = Node.decode(n.encode())?.pool.clone() }
+    let blocks = follow_blocks(mut t, 3, 6)?
+    assert blocks.len() == 3 && blocks[0][0] == settle && blocks[0][1] == fault
+    let i: u64 = 0
+    for block in blocks {
+        for tx in block {
+            if i >= 2 { assert tx == regular[i - 2] }
+            i += 1
+        }
+    }
+    assert i == 122 && agree(t)
+    for x in t.nodes {
+        assert x.pool.is_empty() && world.chain.total_credits(x.world)? == 1000
+        assert x.world.word(world.schema.RECORD, 1, 0)? == 1 && x.world.word(world.schema.RECORD, 1, 2)? == 1
+    }
 }

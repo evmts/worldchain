@@ -1,12 +1,15 @@
 // The page. Everything here is `local` state: it draws, tweens and reads keys, and nothing it
 // holds can reach consensus except through `Client`.
 //
-// `#chain=<hex>` pins the expected chain id. `#auto=<name>` joins, walks and plays by itself.
+// `#chain=<hex>` pins the expected chain id. `#chain=<hex>&map=<id>&digest=<hex>` opens a
+// verified published game after sync without joining or signing. `#auto=<name>` joins, walks and plays by itself.
 import { Engine, hex, cat, NO_SEED, parseGenesis, LIVE, unhex, Reader, unb64 } from './world.mjs';
 import { Client, bot } from './client.mjs';
 
 const $ = (id) => document.getElementById(id);
 const hash = new URLSearchParams(location.hash.slice(1));
+const sharing = hash.has('map') || hash.has('digest');
+const autoplay = !sharing && hash.has('auto');
 async function bytes(path) {
   const res = await fetch(path);
   if (!res.ok) throw Error(`Cannot load ${path} (${res.status})`);
@@ -59,7 +62,7 @@ async function boot(onChange) {
   if (info.chain !== chainId) throw Error('Wrong hub.');
   const chain = unhex(chainId);
   const testKey='wc-auto-'+chainId;
-  const auto=hash.has('auto')||sessionStorage.getItem(testKey);
+  const auto=!sharing && (autoplay||sessionStorage.getItem(testKey));
 
   let wallet, seed, store;
   if(auto) {
@@ -78,7 +81,7 @@ async function boot(onChange) {
 
 import { Wallet } from './wallet.mjs';
 import { account } from './account.mjs';
-import { Arcade, deploy, published, watch, playback } from './catalog.mjs';
+import { Arcade, deploy, published, watch, playback, shareUrl, parseShare, verifySharedMap, copyText } from './catalog.mjs';
 import { editor, element, button } from './arcade.mjs';
 import { practice, suggest, describe } from './studio.mjs';
 import { cover, arena, court, platform } from './view.mjs';
@@ -107,7 +110,7 @@ async function mount() {
   const app=new Arcade(engine);
   const local={seen:new Map(),sprites:new Map()};
   const catalog=new Map(), loading=new Set();
-  let workspace, profile, pending, solo, observing, history, paused, selected, ready=false;
+  let workspace, profile, pending, solo, observing, history, paused, selected, shared=null, ready=false;
   let activeSet='', activeId='', intent=0, input=0;
   const board=$('board'),ctx=board.getContext('2d');
   addEventListener('online',paint);addEventListener('offline',paint);
@@ -129,6 +132,7 @@ async function mount() {
     scrollTo(0,0);
   }
   function go(page,id){
+    if(shared){shared=null;delete document.body.dataset.share;}
     app.dispatch(page,id);
     renderPage();paint();
   }
@@ -155,6 +159,27 @@ async function mount() {
   $('lobby').onclick=()=>flow(()=>lobby(classic()?.id));
   $('practice-map').onclick=()=>flow(()=>practiceGame(catalog.get(selected).bytes));
   $('remix').onclick=()=>flow(()=>{go(1);workspace.load(catalog.get(selected).bytes);});
+  $('share-url').onfocus=$('share-url').onclick=()=>{
+    $('share-url').select();
+    $('share-url').setSelectionRange(0,$('share-url').value.length);
+  };
+  $('copy-link').onclick=()=>flow(async()=>{
+    const picked=catalog.get(selected);
+    if(!picked)throw Error('Waiting for game publication.');
+    const url=shareUrl({origin:location.origin,chain:chainId,map:picked.id,digest:hex(picked.digest)});
+    $('share-url').value=url;
+    $('copy-link').dataset.url=url;
+    if(await copyText(url)==='copied'){
+      $('share-url').hidden=true;
+      notify('Game link copied');
+    }else{
+      $('share-url').hidden=false;
+      $('share-url').focus();
+      $('share-url').select();
+      $('share-url').setSelectionRange(0,url.length);
+      notify('Clipboard unavailable. Copy the selected link.');
+    }
+  });
   $('featured').onclick=()=>flow(()=>lobby(classic().id));
   $('solo').onclick=()=>flow(()=>practiceGame(classic().bytes));
   $('play').onclick=()=>flow(async()=>{
@@ -195,17 +220,60 @@ async function mount() {
       }catch(e){app.dispatch(16);$('receipt').textContent='Deployment stopped';throw e;}
     });
   }
-  const fast = hash.has('chain') && hash.get('sync') === 'checkpoint';
+  const fast = !hash.has('auto') && hash.has('chain') && hash.get('sync') === 'checkpoint';
   await client.start({ acceptCheckpoint: fast ? () => confirm(
     'Trust the validator quorum for earlier history? OK starts at a signed checkpoint. Cancel verifies every block from genesis.'
   ) : undefined });
   workspace=await editor(engine,store,{play:bytes=>flow(()=>practiceGame(bytes)),publish,notify});
   if(wallet)profile=await account({client,wallet,flow,notify});
   else $('keys').textContent='Test player in this tab';
+  function armShare(rawHash){
+    try{
+      const parsed=parseShare(rawHash);
+      if(!parsed)return;
+      if(parsed.chain!==chainId){
+        shared=null;
+        document.body.dataset.share='mismatch';
+        notify('This hub serves a different chain.');
+        return;
+      }
+      shared=parsed;
+      document.body.dataset.share='syncing';
+      clearTimeout(timeout);
+      $('notice').textContent='Syncing shared game #'+shared.map+'…';
+    }catch(e){
+      shared=null;
+      document.body.dataset.share='invalid';
+      notify(e.message);
+    }
+  }
+  function resolveShare(){
+    if(!shared||!ready||!client.final)return;
+    if(client.match){shared=null;delete document.body.dataset.share;return;}
+    if(client.wanted||(app.flags&7))return;
+    const loaded=catalog.get(shared.map);
+    let check;
+    try{
+      check=verifySharedMap(engine,client.final,shared,loaded?.bytes);
+    }catch(e){
+      shared=null;
+      document.body.dataset.share='mismatch';
+      notify(e.why??e.message);
+      return;
+    }
+    if(check.status!=='verified')return;
+    const id=shared.map;
+    shared=null;
+    document.body.dataset.share='opened';
+    flow(()=>lobby(id));
+    notify('Opened shared game #'+id);
+  }
+  addEventListener('hashchange',()=>{armShare(location.hash);resolveShare();});
   $('notice').textContent='';
   ready=true;
-  if(hash.has('auto')||client.shadow)app.dispatch(4);
-  if(hash.has('game')&&!client.match){
+  if(!client.match)armShare(location.hash);
+  if(autoplay||(client.shadow&&!shared))app.dispatch(4);
+  if(!sharing&&hash.has('game')&&!client.match){
     const encoded=hash.get('game');
     if(encoded.length>684)throw Error('Game too large');
     const bytes=unb64(encoded);
@@ -261,8 +329,11 @@ async function mount() {
           const owner=new Reader(row.slice(4)).u32();
           const publisher=client.final.players.find(p=>p.entity===owner)?.name??'#'+owner;
           catalog.set(id,{...describe(engine,bytes),id,bytes,publisher});
-          loading.delete(id);games();
-        }catch(e){notify('Cannot display game #'+id+' · '+(e.why??e.message));}
+          loading.delete(id);games();resolveShare();
+        }catch(e){
+          if(shared&&shared.map===id){shared=null;document.body.dataset.share='mismatch';}
+          notify('Cannot display game #'+id+' · '+(e.why??e.message));
+        }
       });
     }
     const live=client.final.leases.filter(l=>l.status===LIVE);
@@ -281,6 +352,7 @@ async function mount() {
   }
   games();
   function practiceGame(bytes,steps=false){
+    if(shared){shared=null;delete document.body.dataset.share;}
     app.dispatch(5);
     const sim=bytes?null:new Practice(engine,steps);
     solo={bytes,inputs:[],steps,sim,name:bytes?describe(engine,bytes).name:steps?'Sky Steps':'Pong',
@@ -374,9 +446,10 @@ async function mount() {
     }
     $('dismiss').hidden=!pending||!(app.flags&4);
     if(intent&&client.me&&wallet?.status==='open'&&wallet.grants(client.final).some(g=>g.current&&g.expires>client.height&&g.actions>0)&&app.page===3&&!match){
-      app.dispatch(intent);intent=0;renderPage();
+      app.dispatch(intent===4&&selected?10:intent,intent===4&&selected?selected:0);intent=0;renderPage();
     }
     refreshCatalog();
+    resolveShare();
     profile?.refresh();
     const connected=client.connected??(navigator.onLine&&!info.offline);
     $('height').textContent=(connected?'':'Offline · ')+'Block '+client.height;
@@ -392,6 +465,12 @@ async function mount() {
       $('game-hash').textContent=hex(picked.digest);
       $('publisher').textContent='Game #'+picked.id+' · '+picked.publisher;
       $('remix').hidden=picked.kind==='cartridge'&&!picked.spec;
+      let link='';
+      try{link=shareUrl({origin:location.origin,chain:chainId,map:picked.id,digest:hex(picked.digest)});}catch{}
+      $('share-url').value=link;
+      $('share-url').hidden=true;
+      $('copy-link').dataset.url=link;
+      $('copy-link').disabled=!link;
     }
     $('back').disabled=!!match||client.wanted;
     $('actions').hidden=!!match||!!observing;
@@ -493,7 +572,7 @@ async function mount() {
     requestAnimationFrame(draw);
   }
   requestAnimationFrame(draw);
-  if(hash.has('auto')){
+  if(autoplay){
     let walked=false;
     setInterval(()=>{
       if(!client.shadow)return flow(()=>client.join(hash.get('auto')));

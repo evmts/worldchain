@@ -8,15 +8,8 @@ import { Engine, makeGenesis, parseGenesis, same } from '../web/world.mjs';
 
 const here = (f) => fileURLToPath(new URL(f, import.meta.url));
 
-/** Two spawns, eight gems and mirrored walls, so neither corner has an advantage. */
-export const DEFAULT_MAP = (() => {
-  const rows = ['2..4....', '.1..1.4.', '...4..1.', '4....1..', '..1....4', '.1..4...', '.4.1..1.', '....4..3'];
-  const tile = { '.': 0, 1: 1, 2: 2, 3: 3, 4: 4 };
-  return new Uint8Array([...Buffer.from('GEM1'), ...rows.join('').split('').map((c) => tile[c])]);
-})();
-
-/** Block interval of a new network. Limits counted in blocks last four times as long as at 500 ms. */
-export const DEFAULT_EPOCH_MS = 2000;
+import { DEFAULT_MAP, DEFAULT_EPOCH_MS } from './defaults.mjs';
+export { DEFAULT_MAP, DEFAULT_EPOCH_MS };
 
 /**
  * Writes keys, genesis and configs into `dir`, or reuses what is there. `epochMs` applies only to
