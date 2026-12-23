@@ -1,0 +1,992 @@
+/// Deterministic fixed-point (Q16.16) 2D physics, broad-phase spatial grid, triggers and
+/// grid pathfinding. Uses only fixed-width integers (no floats) so native and WASM targets
+/// produce bit-identical trajectories, contacts, triggers and paths.
+namespace world.physics
+
+pub const SCALE: i32 = 65536
+pub const HALF: i32 = 32768
+pub const FX_MAX: i32 = 2_147_483_647
+pub const FX_MIN: i32 = -2_147_483_647
+
+pub const MAX_BODIES: u64 = 512
+pub const MAX_SUBSTEPS: u32 = 16
+pub const MAX_GRID_SIDE: u32 = 64
+
+/// Clamps an `i64` into the symmetric Q16.16 range `[FX_MIN, FX_MAX]` so negation never traps.
+pub fn clamp_i64(v: i64) -> i32 {
+    if v > FX_MAX.to_i64() { FX_MAX }
+    else if v < FX_MIN.to_i64() { FX_MIN }
+    else { v.to_i32() }
+}
+
+pub fn fx_from_int(n: i32) -> i32 { clamp_i64(n.to_i64() << 16) }
+pub fn fx_to_int(x: i32) -> i32 { x >> 16 }
+pub fn fx_round(x: i32) -> i32 { fx_add(x, HALF) >> 16 }
+
+pub fn fx_from_ratio(num: i32, den: i32) -> i32 {
+    if den == 0 { 0 } else { clamp_i64((num.to_i64() << 16) / den.to_i64()) }
+}
+
+pub fn fx_add(a: i32, b: i32) -> i32 { clamp_i64(a.to_i64() + b.to_i64()) }
+pub fn fx_sub(a: i32, b: i32) -> i32 { clamp_i64(a.to_i64() - b.to_i64()) }
+pub fn fx_neg(a: i32) -> i32 { clamp_i64(-a.to_i64()) }
+pub fn fx_mul(a: i32, b: i32) -> i32 { clamp_i64((a.to_i64() * b.to_i64()) >> 16) }
+
+pub fn fx_div(a: i32, b: i32) -> i32 {
+    if b == 0 { 0 } else { clamp_i64((a.to_i64() << 16) / b.to_i64()) }
+}
+
+pub fn fx_abs(x: i32) -> i32 { if x < 0 { clamp_i64(-x.to_i64()) } else { x } }
+pub fn fx_min(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+pub fn fx_max(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+pub fn fx_clamp(x: i32, lo: i32, hi: i32) -> i32 { fx_min(fx_max(x, lo), hi) }
+
+/// Exact integer floor square root over all `u64` inputs.
+pub fn isqrt_u64(n: u64) -> u64 {
+    let rem = n
+    let res: u64 = 0
+    let bit: u64 = 1u64 << 62
+    while bit > rem { bit >>= 2 }
+    while bit != 0 {
+        if rem >= res + bit {
+            rem -= res + bit
+            res = (res >> 1) + bit
+        } else {
+            res >>= 1
+        }
+        bit >>= 2
+    }
+    res
+}
+
+/// Exact Q16.16 floor square root; returns 0 for non-positive inputs.
+pub fn fx_sqrt(x: i32) -> i32 {
+    if x <= 0 { 0 } else { isqrt_u64(x.to_u64() << 16).to_i32() }
+}
+
+priv fn abs_i64(v: i64) -> i64 { if v < 0 { -v } else { v } }
+
+priv fn sq_u64(v: i64) -> u64 {
+    let a = abs_i64(v).to_u64()
+    a * a
+}
+
+priv fn clamp_range_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@derive(Copy, Eq)
+pub struct Vec2 { pub x: i32, pub y: i32 }
+
+pub fn Vec2.zero() -> Vec2 { Vec2 { x: 0, y: 0 } }
+pub fn Vec2.new(x: i32, y: i32) -> Vec2 { Vec2 { x, y } }
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: fx_add(a.x, b.x), y: fx_add(a.y, b.y) } }
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: fx_sub(a.x, b.x), y: fx_sub(a.y, b.y) } }
+pub fn Vec2.scale(v: Vec2, s: i32) -> Vec2 { Vec2 { x: fx_mul(v.x, s), y: fx_mul(v.y, s) } }
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> i32 { fx_add(fx_mul(a.x, b.x), fx_mul(a.y, b.y)) }
+
+pub fn Vec2.len_sq_u64(v: Vec2) -> u64 { sq_u64(v.x.to_i64()) + sq_u64(v.y.to_i64()) }
+
+pub fn Vec2.len(v: Vec2) -> i32 {
+    let s = isqrt_u64(v.len_sq_u64())
+    if s > FX_MAX.to_u64() { FX_MAX } else { s.to_i32() }
+}
+
+pub fn Vec2.normalize_or_zero(v: Vec2) -> Vec2 {
+    let l = v.len()
+    if l == 0 { Vec2.zero() } else { Vec2 { x: fx_div(v.x, l), y: fx_div(v.y, l) } }
+}
+
+@derive(Copy, Eq)
+pub struct Aabb {
+    pub min_x: i32
+    pub min_y: i32
+    pub max_x: i32
+    pub max_y: i32
+}
+
+pub fn Aabb.overlaps(a: Aabb, b: Aabb) -> bool {
+    a.min_x < b.max_x && a.max_x > b.min_x && a.min_y < b.max_y && a.max_y > b.min_y
+}
+
+@derive(Copy, Eq)
+pub enum BodyKind { Static, Kinematic, Dynamic, Trigger }
+
+@derive(Copy, Eq)
+pub enum ShapeKind { Box, Circle }
+
+@derive(Copy, Eq)
+pub enum TriggerPhase { Enter, Stay, Exit }
+
+@derive(Copy, Eq)
+pub struct Body {
+    pub entity: u32
+    pub kind: BodyKind
+    pub shape: ShapeKind
+    pub pos: Vec2
+    pub vel: Vec2
+    /// Half-width for `Box`, or radius for `Circle`.
+    pub hx: i32
+    /// Half-height for `Box`, or radius for `Circle`.
+    pub hy: i32
+    /// Q16.16 bounciness (`0` inelastic .. `SCALE` elastic).
+    pub restitution: i32
+    /// Q16.16 tangential damping (`0` frictionless .. `SCALE` high friction).
+    pub friction: i32
+    /// Bitmask of layers this body occupies.
+    pub layer: u16
+    /// Bitmask of layers this body collides or overlaps with.
+    pub mask: u16
+    /// Q16.16 multiplier on world gravity.
+    pub gravity_scale: i32
+    /// Set during `PhysicsWorld.step` when resolved upward against a floor normal.
+    pub grounded: bool
+}
+
+pub fn Body.aabb(b: Body) -> Aabb {
+    let rx = fx_abs(b.hx)
+    let ry = if b.shape == .Circle { rx } else { fx_abs(b.hy) }
+    Aabb {
+        min_x: fx_sub(b.pos.x, rx)
+        min_y: fx_sub(b.pos.y, ry)
+        max_x: fx_add(b.pos.x, rx)
+        max_y: fx_add(b.pos.y, ry)
+    }
+}
+
+pub fn Body.layers_match(a: Body, b: Body) -> bool {
+    (a.layer & b.mask) != 0 && (b.layer & a.mask) != 0
+}
+
+@derive(Copy, Eq)
+pub struct Contact {
+    pub a: u32
+    pub b: u32
+    /// Unit normal in Q16.16 pointing from `a` toward `b`.
+    pub nx: i32
+    pub ny: i32
+    /// Penetration depth in Q16.16 (`> 0`).
+    pub depth: i32
+    pub is_trigger: bool
+}
+
+@derive(Copy, Eq)
+pub struct TriggerEvent {
+    pub a: u32
+    pub b: u32
+    pub phase: TriggerPhase
+}
+
+@derive(Copy, Eq)
+pub struct PairKey { pub a: u32, pub b: u32 }
+
+/// Uniform broad-phase spatial grid over a bounded arena. Returns deduplicated,
+/// entity-sorted query results and canonical `(a < b)` candidate pairs.
+pub struct SpatialGrid {
+    pub origin_x: i32
+    pub origin_y: i32
+    pub cell_size: i32
+    pub cols: u32
+    pub rows: u32
+    pub cells: Vec<Vec<u64>>
+}
+
+pub fn SpatialGrid.new(origin_x: i32, origin_y: i32, cell_size: i32, cols: u32, rows: u32) -> SpatialGrid {
+    let safe_cell = if cell_size > 0 { cell_size } else { fx_from_int(64) }
+    let safe_cols = if cols > 0 && cols <= MAX_GRID_SIDE { cols } else { 16 }
+    let safe_rows = if rows > 0 && rows <= MAX_GRID_SIDE { rows } else { 12 }
+    let total = (safe_cols * safe_rows).to_u64()
+    let cells: Vec<Vec<u64>> = Vec.with_capacity(total)
+    for _ in 0..total { cells.push([]) }
+    SpatialGrid { origin_x, origin_y, cell_size: safe_cell, cols: safe_cols, rows: safe_rows, cells: move cells }
+}
+
+priv fn cell_coord(val: i32, origin: i32, cell_size: i32, limit: u32) -> u32 {
+    let rel = val.to_i64() - origin.to_i64()
+    let sz = cell_size.to_i64()
+    if rel <= 0 { return 0 }
+    let idx = rel / sz
+    if idx >= limit.to_i64() { limit - 1 } else { idx.to_u32() }
+}
+
+pub fn SpatialGrid.insert(mut g: SpatialGrid, body_idx: u64, box_aabb: Aabb) {
+    let c0 = cell_coord(box_aabb.min_x, g.origin_x, g.cell_size, g.cols)
+    let c1 = cell_coord(box_aabb.max_x, g.origin_x, g.cell_size, g.cols)
+    let r0 = cell_coord(box_aabb.min_y, g.origin_y, g.cell_size, g.rows)
+    let r1 = cell_coord(box_aabb.max_y, g.origin_y, g.cell_size, g.rows)
+    for r in r0..=r1 {
+        for c in c0..=c1 {
+            let ci = (r * g.cols + c).to_u64()
+            g.cells[ci].push(body_idx)
+        }
+    }
+}
+
+pub fn SpatialGrid.build(origin_x: i32, origin_y: i32, cell_size: i32, cols: u32, rows: u32, bodies: [Body]) -> SpatialGrid {
+    let g = SpatialGrid.new(origin_x, origin_y, cell_size, cols, rows)
+    for i in 0..bodies.len() { g.insert(i, bodies[i].aabb()) }
+    g
+}
+
+/// Returns ascending, deduplicated entity IDs whose AABB overlaps `area`.
+pub fn SpatialGrid.query_aabb(g: SpatialGrid, bodies: [Body], area: Aabb) -> Vec<u32> {
+    let c0 = cell_coord(area.min_x, g.origin_x, g.cell_size, g.cols)
+    let c1 = cell_coord(area.max_x, g.origin_x, g.cell_size, g.cols)
+    let r0 = cell_coord(area.min_y, g.origin_y, g.cell_size, g.rows)
+    let r1 = cell_coord(area.max_y, g.origin_y, g.cell_size, g.rows)
+    let hits: Vec<u32> = []
+    for r in r0..=r1 {
+        for c in c0..=c1 {
+            let ci = (r * g.cols + c).to_u64()
+            for idx in g.cells[ci] {
+                if bodies[idx].aabb().overlaps(area) { hits.push(bodies[idx].entity) }
+            }
+        }
+    }
+    hits.sort()
+    dedup_u32(hits)
+}
+
+@derive(Copy, Eq)
+priv struct IdxPair { lo: u64, hi: u64, ea: u32, eb: u32 }
+
+priv fn dedup_u32(xs: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in xs {
+        if out.is_empty() || out[out.len() - 1] != x { out.push(x) }
+    }
+    out
+}
+
+priv fn cmp_idx_pair(x: IdxPair, y: IdxPair) -> Ordering {
+    if x.ea < y.ea { .Less }
+    else if x.ea > y.ea { .Greater }
+    else if x.eb < y.eb { .Less }
+    else if x.eb > y.eb { .Greater }
+    else { .Equal }
+}
+
+/// Returns deduplicated candidate body-index pairs sorted canonically by `(entity_a, entity_b)`
+/// with `entity_a < entity_b`, filtered by static-static exclusion, layers/masks and AABB overlap.
+pub fn SpatialGrid.candidate_pairs(g: SpatialGrid, bodies: [Body]) -> Vec<(u64, u64)> {
+    let raw: Vec<IdxPair> = []
+    for cell in g.cells {
+        let n = cell.len()
+        if n < 2 { continue }
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let ia = cell[i]
+                let ib = cell[j]
+                if ia == ib { continue }
+                let lo = if bodies[ia].entity < bodies[ib].entity { ia } else { ib }
+                let hi = if bodies[ia].entity < bodies[ib].entity { ib } else { ia }
+                let a = bodies[lo]
+                let b = bodies[hi]
+                if a.kind == .Static && b.kind == .Static { continue }
+                if !a.layers_match(b) { continue }
+                if !a.aabb().overlaps(b.aabb()) { continue }
+                raw.push(IdxPair { lo, hi, ea: a.entity, eb: b.entity })
+            }
+        }
+    }
+    raw.sort_by { x, y => cmp_idx_pair(x, y) }
+    let out: Vec<(u64, u64)> = []
+    let prev_a: u32 = 0
+    let prev_b: u32 = 0
+    let have_prev = false
+    for p in raw {
+        if have_prev && p.ea == prev_a && p.eb == prev_b { continue }
+        out.push((p.lo, p.hi))
+        prev_a = p.ea
+        prev_b = p.eb
+        have_prev = true
+    }
+    out
+}
+
+/// Narrow-phase collision test between `a` and `b` (`a.entity < b.entity`).
+/// Normal `(nx, ny)` points from `a` toward `b`.
+pub fn test_pair(a: Body, b: Body) -> Option<Contact> {
+    let is_trigger = a.kind == .Trigger || b.kind == .Trigger
+    match a.shape {
+        .Box => match b.shape {
+            .Box => box_vs_box(a, b, is_trigger)
+            .Circle => {
+                let .Some(c) = circle_vs_box(b, a, is_trigger) else { return .None }
+                .Some(Contact { a: a.entity, b: b.entity, nx: fx_neg(c.nx), ny: fx_neg(c.ny), depth: c.depth, is_trigger })
+            }
+        }
+        .Circle => match b.shape {
+            .Circle => circle_vs_circle(a, b, is_trigger)
+            .Box => circle_vs_box(a, b, is_trigger)
+        }
+    }
+}
+
+priv fn box_vs_box(a: Body, b: Body, is_trigger: bool) -> Option<Contact> {
+    let dx = b.pos.x.to_i64() - a.pos.x.to_i64()
+    let dy = b.pos.y.to_i64() - a.pos.y.to_i64()
+    let ox = fx_abs(a.hx).to_i64() + fx_abs(b.hx).to_i64() - abs_i64(dx)
+    let oy = fx_abs(a.hy).to_i64() + fx_abs(b.hy).to_i64() - abs_i64(dy)
+    if ox <= 0 || oy <= 0 { return .None }
+    if ox < oy {
+        let nx = if dx >= 0 { SCALE } else { -SCALE }
+        .Some(Contact { a: a.entity, b: b.entity, nx, ny: 0, depth: clamp_i64(ox), is_trigger })
+    } else {
+        let ny = if dy >= 0 { SCALE } else { -SCALE }
+        .Some(Contact { a: a.entity, b: b.entity, nx: 0, ny, depth: clamp_i64(oy), is_trigger })
+    }
+}
+
+priv fn circle_vs_circle(a: Body, b: Body, is_trigger: bool) -> Option<Contact> {
+    let dx = b.pos.x.to_i64() - a.pos.x.to_i64()
+    let dy = b.pos.y.to_i64() - a.pos.y.to_i64()
+    let r_sum = fx_abs(a.hx).to_i64() + fx_abs(b.hx).to_i64()
+    if r_sum <= 0 { return .None }
+    let dist_sq = sq_u64(dx) + sq_u64(dy)
+    let r_sq = sq_u64(r_sum)
+    if dist_sq >= r_sq { return .None }
+    let dist = isqrt_u64(dist_sq).to_i64()
+    if dist == 0 {
+        return .Some(Contact { a: a.entity, b: b.entity, nx: SCALE, ny: 0, depth: clamp_i64(r_sum), is_trigger })
+    }
+    let nx = clamp_i64((dx << 16) / dist)
+    let ny = clamp_i64((dy << 16) / dist)
+    .Some(Contact { a: a.entity, b: b.entity, nx, ny, depth: clamp_i64(r_sum - dist), is_trigger })
+}
+
+priv fn circle_vs_box(c: Body, bx: Body, is_trigger: bool) -> Option<Contact> {
+    let cx = c.pos.x.to_i64()
+    let cy = c.pos.y.to_i64()
+    let r = fx_abs(c.hx).to_i64()
+    if r <= 0 { return .None }
+    let hx = fx_abs(bx.hx).to_i64()
+    let hy = fx_abs(bx.hy).to_i64()
+    let min_x = bx.pos.x.to_i64() - hx
+    let max_x = bx.pos.x.to_i64() + hx
+    let min_y = bx.pos.y.to_i64() - hy
+    let max_y = bx.pos.y.to_i64() + hy
+    let qx = clamp_range_i64(cx, min_x, max_x)
+    let qy = clamp_range_i64(cy, min_y, max_y)
+    let dx = qx - cx
+    let dy = qy - cy
+    if dx != 0 || dy != 0 {
+        let dist_sq = sq_u64(dx) + sq_u64(dy)
+        let r_sq = sq_u64(r)
+        if dist_sq >= r_sq { return .None }
+        let dist = isqrt_u64(dist_sq).to_i64()
+        let nx = clamp_i64((dx << 16) / dist)
+        let ny = clamp_i64((dy << 16) / dist)
+        return .Some(Contact { a: c.entity, b: bx.entity, nx, ny, depth: clamp_i64(r - dist), is_trigger })
+    }
+    // Circle center lies inside the box: exit through the nearest face.
+    let d_left = cx - min_x
+    let d_right = max_x - cx
+    let d_top = cy - min_y
+    let d_bot = max_y - cy
+    let best = d_left
+    let nx = SCALE
+    let ny: i32 = 0
+    if d_right < best { best = d_right; nx = -SCALE; ny = 0 }
+    if d_top < best { best = d_top; nx = 0; ny = SCALE }
+    if d_bot < best { best = d_bot; nx = 0; ny = -SCALE }
+    .Some(Contact { a: c.entity, b: bx.entity, nx, ny, depth: clamp_i64(best + r), is_trigger })
+}
+
+pub struct StepResult {
+    pub contacts: Vec<Contact>
+    pub triggers: Vec<TriggerEvent>
+}
+
+/// Self-contained deterministic 2D physics world with broad-phase grid and trigger state.
+pub struct PhysicsWorld {
+    pub gravity: Vec2
+    pub origin_x: i32
+    pub origin_y: i32
+    pub cell_size: i32
+    pub cols: u32
+    pub rows: u32
+    /// Bodies kept sorted ascending by `entity`.
+    pub bodies: Vec<Body>
+    /// Active trigger pairs from the previous step, kept sorted ascending by `(a, b)`.
+    pub active_triggers: Vec<PairKey>
+}
+
+pub fn PhysicsWorld.new(gravity: Vec2, origin_x: i32, origin_y: i32, cell_size: i32, cols: u32, rows: u32) -> PhysicsWorld {
+    PhysicsWorld {
+        gravity
+        origin_x
+        origin_y
+        cell_size: if cell_size > 0 { cell_size } else { fx_from_int(64) }
+        cols: if cols > 0 && cols <= MAX_GRID_SIDE { cols } else { 16 }
+        rows: if rows > 0 && rows <= MAX_GRID_SIDE { rows } else { 12 }
+        bodies: []
+        active_triggers: []
+    }
+}
+
+pub fn PhysicsWorld.upsert(mut w: PhysicsWorld, body: Body) fails { world.codec.Reject } {
+    for i in 0..w.bodies.len() {
+        if w.bodies[i].entity == body.entity {
+            w.bodies[i] = body
+            return
+        }
+        if w.bodies[i].entity > body.entity {
+            if w.bodies.len() >= MAX_BODIES { fail world.codec.Reject { why: .Full } }
+            w.bodies.insert(i, body) ?? fail world.codec.Reject { why: .Full }
+            return
+        }
+    }
+    if w.bodies.len() >= MAX_BODIES { fail world.codec.Reject { why: .Full } }
+    w.bodies.push(body)
+}
+
+pub fn PhysicsWorld.find(w: PhysicsWorld, entity: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = w.bodies.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if w.bodies[mid].entity < entity { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < w.bodies.len() && w.bodies[lo].entity == entity { .Some(lo) } else { .None }
+}
+
+pub fn PhysicsWorld.query_aabb(w: PhysicsWorld, area: Aabb) -> Vec<u32> {
+    let grid = SpatialGrid.build(w.origin_x, w.origin_y, w.cell_size, w.cols, w.rows, w.bodies.view_of())
+    grid.query_aabb(w.bodies.view_of(), area)
+}
+
+priv fn cmp_pair_key(x: PairKey, y: PairKey) -> Ordering {
+    if x.a < y.a { .Less }
+    else if x.a > y.a { .Greater }
+    else if x.b < y.b { .Less }
+    else if x.b > y.b { .Greater }
+    else { .Equal }
+}
+
+priv fn cmp_contact(x: Contact, y: Contact) -> Ordering {
+    if x.a < y.a { .Less }
+    else if x.a > y.a { .Greater }
+    else if x.b < y.b { .Less }
+    else if x.b > y.b { .Greater }
+    else { .Equal }
+}
+
+priv fn resolve_solid(mut bodies: [Body], ia: u64, ib: u64, c: Contact) {
+    let a = bodies[ia]
+    let b = bodies[ib]
+    let a_dyn = a.kind == .Dynamic
+    let b_dyn = b.kind == .Dynamic
+    if !a_dyn && !b_dyn { return }
+
+    // Positional separation along contact normal (pointing from `a` to `b`).
+    if a_dyn && b_dyn {
+        let half = c.depth / 2
+        let rest = c.depth - half
+        a.pos.x = fx_sub(a.pos.x, fx_mul(c.nx, half))
+        a.pos.y = fx_sub(a.pos.y, fx_mul(c.ny, half))
+        b.pos.x = fx_add(b.pos.x, fx_mul(c.nx, rest))
+        b.pos.y = fx_add(b.pos.y, fx_mul(c.ny, rest))
+    } else if a_dyn {
+        a.pos.x = fx_sub(a.pos.x, fx_mul(c.nx, c.depth))
+        a.pos.y = fx_sub(a.pos.y, fx_mul(c.ny, c.depth))
+    } else {
+        b.pos.x = fx_add(b.pos.x, fx_mul(c.nx, c.depth))
+        b.pos.y = fx_add(b.pos.y, fx_mul(c.ny, c.depth))
+    }
+
+    // Grounded detection (screen space: +Y is down, so supporting floor pushes body toward -Y).
+    if a_dyn && c.ny > HALF { a.grounded = true }
+    if b_dyn && c.ny < -HALF { b.grounded = true }
+
+    // Normal restitution impulse.
+    let rvx = fx_sub(b.vel.x, a.vel.x)
+    let rvy = fx_sub(b.vel.y, a.vel.y)
+    let vn = fx_add(fx_mul(rvx, c.nx), fx_mul(rvy, c.ny))
+    if vn < 0 {
+        let e = fx_mul(fx_clamp(a.restitution, 0, SCALE), fx_clamp(b.restitution, 0, SCALE))
+        let j_full = fx_neg(fx_mul(fx_add(SCALE, e), vn))
+        if a_dyn && b_dyn {
+            let j = j_full / 2
+            a.vel.x = fx_sub(a.vel.x, fx_mul(c.nx, j))
+            a.vel.y = fx_sub(a.vel.y, fx_mul(c.ny, j))
+            b.vel.x = fx_add(b.vel.x, fx_mul(c.nx, j))
+            b.vel.y = fx_add(b.vel.y, fx_mul(c.ny, j))
+        } else if a_dyn {
+            a.vel.x = fx_sub(a.vel.x, fx_mul(c.nx, j_full))
+            a.vel.y = fx_sub(a.vel.y, fx_mul(c.ny, j_full))
+        } else {
+            b.vel.x = fx_add(b.vel.x, fx_mul(c.nx, j_full))
+            b.vel.y = fx_add(b.vel.y, fx_mul(c.ny, j_full))
+        }
+
+        // Tangential friction damping.
+        let mu = fx_mul(fx_clamp(a.friction, 0, SCALE), fx_clamp(b.friction, 0, SCALE))
+        if mu > 0 {
+            let tx = fx_neg(c.ny)
+            let ty = c.nx
+            let vt = fx_add(fx_mul(rvx, tx), fx_mul(rvy, ty))
+            let jt = fx_mul(vt, mu)
+            if a_dyn && b_dyn {
+                let h = jt / 2
+                a.vel.x = fx_add(a.vel.x, fx_mul(tx, h))
+                a.vel.y = fx_add(a.vel.y, fx_mul(ty, h))
+                b.vel.x = fx_sub(b.vel.x, fx_mul(tx, h))
+                b.vel.y = fx_sub(b.vel.y, fx_mul(ty, h))
+            } else if a_dyn {
+                a.vel.x = fx_add(a.vel.x, fx_mul(tx, jt))
+                a.vel.y = fx_add(a.vel.y, fx_mul(ty, jt))
+            } else {
+                b.vel.x = fx_sub(b.vel.x, fx_mul(tx, jt))
+                b.vel.y = fx_sub(b.vel.y, fx_mul(ty, jt))
+            }
+        }
+    }
+
+    bodies[ia] = a
+    bodies[ib] = b
+}
+
+/// Advances the physics world by `dt` (in Q16.16 ticks/seconds) across `substeps` iterations.
+pub fn PhysicsWorld.step(mut w: PhysicsWorld, dt: i32, substeps: u32) -> StepResult fails { world.codec.Reject } {
+    if dt < 0 || substeps == 0 || substeps > MAX_SUBSTEPS {
+        fail world.codec.Reject { why: .BadInput }
+    }
+    let sub_dt = fx_div(dt, fx_from_int(substeps.to_i32()))
+    for b in mut w.bodies { b.grounded = false }
+
+    let step_contacts: Vec<Contact> = []
+    let current_triggers: Vec<PairKey> = []
+
+    for _ in 0..substeps {
+        // 1. Gravity + integration.
+        for b in mut w.bodies {
+            if b.kind == .Dynamic {
+                let gx = fx_mul(w.gravity.x, b.gravity_scale)
+                let gy = fx_mul(w.gravity.y, b.gravity_scale)
+                b.vel.x = fx_add(b.vel.x, fx_mul(gx, sub_dt))
+                b.vel.y = fx_add(b.vel.y, fx_mul(gy, sub_dt))
+            }
+            if b.kind == .Dynamic || b.kind == .Kinematic {
+                b.pos.x = fx_add(b.pos.x, fx_mul(b.vel.x, sub_dt))
+                b.pos.y = fx_add(b.pos.y, fx_mul(b.vel.y, sub_dt))
+            }
+        }
+
+        // 2. Broad-phase grid + narrow-phase contacts + resolution.
+        let grid = SpatialGrid.build(w.origin_x, w.origin_y, w.cell_size, w.cols, w.rows, w.bodies.view_of())
+        let pairs = grid.candidate_pairs(w.bodies.view_of())
+        for pair in pairs {
+            let ia = pair.0
+            let ib = pair.1
+            let .Some(c) = test_pair(w.bodies[ia], w.bodies[ib]) else { continue }
+            if c.is_trigger {
+                current_triggers.push(PairKey { a: c.a, b: c.b })
+            } else {
+                resolve_solid(mut w.bodies.view_of_mut(), ia, ib, c)
+                step_contacts.push(c)
+            }
+        }
+    }
+
+    // Deduplicate solid contacts per pair (keep latest contact in canonical order).
+    step_contacts.sort_by { x, y => cmp_contact(x, y) }
+    let contacts: Vec<Contact> = []
+    for c in step_contacts {
+        if !contacts.is_empty() && contacts[contacts.len() - 1].a == c.a && contacts[contacts.len() - 1].b == c.b {
+            contacts[contacts.len() - 1] = c
+        } else {
+            contacts.push(c)
+        }
+    }
+
+    // Deduplicate current triggers and compute Enter / Stay / Exit against previous step.
+    current_triggers.sort_by { x, y => cmp_pair_key(x, y) }
+    let next_active: Vec<PairKey> = []
+    for pk in current_triggers {
+        if next_active.is_empty() || next_active[next_active.len() - 1] != pk { next_active.push(pk) }
+    }
+
+    let triggers: Vec<TriggerEvent> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < w.active_triggers.len() && j < next_active.len() {
+        let prev = w.active_triggers[i]
+        let curr = next_active[j]
+        match cmp_pair_key(prev, curr) {
+            .Equal => {
+                triggers.push(TriggerEvent { a: curr.a, b: curr.b, phase: .Stay })
+                i += 1
+                j += 1
+            }
+            .Less => {
+                triggers.push(TriggerEvent { a: prev.a, b: prev.b, phase: .Exit })
+                i += 1
+            }
+            .Greater => {
+                triggers.push(TriggerEvent { a: curr.a, b: curr.b, phase: .Enter })
+                j += 1
+            }
+        }
+    }
+    while i < w.active_triggers.len() {
+        let prev = w.active_triggers[i]
+        triggers.push(TriggerEvent { a: prev.a, b: prev.b, phase: .Exit })
+        i += 1
+    }
+    while j < next_active.len() {
+        let curr = next_active[j]
+        triggers.push(TriggerEvent { a: curr.a, b: curr.b, phase: .Enter })
+        j += 1
+    }
+    w.active_triggers = move next_active
+    StepResult { contacts: move contacts, triggers: move triggers }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical binary codecs for PhysicsWorld, Contact and TriggerEvent
+// ---------------------------------------------------------------------------
+
+priv fn body_kind_tag(k: BodyKind) -> u8 {
+    match k { .Static => 0, .Kinematic => 1, .Dynamic => 2, .Trigger => 3 }
+}
+
+priv fn body_kind_of(t: u8) -> BodyKind fails { world.codec.Reject } {
+    match t {
+        0 => .Static
+        1 => .Kinematic
+        2 => .Dynamic
+        3 => .Trigger
+        _ => fail world.codec.Reject { why: .BadTag }
+    }
+}
+
+priv fn shape_kind_tag(s: ShapeKind) -> u8 {
+    match s { .Box => 0, .Circle => 1 }
+}
+
+priv fn shape_kind_of(t: u8) -> ShapeKind fails { world.codec.Reject } {
+    match t {
+        0 => .Box
+        1 => .Circle
+        _ => fail world.codec.Reject { why: .BadTag }
+    }
+}
+
+pub fn trigger_phase_tag(p: TriggerPhase) -> u8 {
+    match p { .Enter => 0, .Stay => 1, .Exit => 2 }
+}
+
+pub fn put_i32(mut w: std.bytes.Writer, v: i32) { w.push_u32_le(v.to_u32()) }
+
+pub fn read_i32(mut r: std.bytes.Reader) -> i32 fails { world.codec.Reject } {
+    world.codec.u32(mut r)?.to_i32()
+}
+
+pub fn Body.encode(b: Body, mut w: std.bytes.Writer) {
+    w.push_u32_le(b.entity)
+    w.push_u8(body_kind_tag(b.kind))
+    w.push_u8(shape_kind_tag(b.shape))
+    put_i32(mut w, b.pos.x)
+    put_i32(mut w, b.pos.y)
+    put_i32(mut w, b.vel.x)
+    put_i32(mut w, b.vel.y)
+    put_i32(mut w, b.hx)
+    put_i32(mut w, b.hy)
+    put_i32(mut w, b.restitution)
+    put_i32(mut w, b.friction)
+    w.push_u16_le(b.layer)
+    w.push_u16_le(b.mask)
+    put_i32(mut w, b.gravity_scale)
+    w.push_u8(if b.grounded { 1 } else { 0 })
+}
+
+pub fn Body.read(mut r: std.bytes.Reader) -> Body fails { world.codec.Reject } {
+    let entity = world.codec.u32(mut r)?
+    let kind = body_kind_of(world.codec.u8(mut r)?)?
+    let shape = shape_kind_of(world.codec.u8(mut r)?)?
+    let px = read_i32(mut r)?
+    let py = read_i32(mut r)?
+    let vx = read_i32(mut r)?
+    let vy = read_i32(mut r)?
+    let hx = read_i32(mut r)?
+    let hy = read_i32(mut r)?
+    let restitution = read_i32(mut r)?
+    let friction = read_i32(mut r)?
+    let layer = world.codec.u16(mut r)?
+    let mask = world.codec.u16(mut r)?
+    let gravity_scale = read_i32(mut r)?
+    let g = world.codec.u8(mut r)?
+    if g > 1 { fail world.codec.Reject { why: .BadTag } }
+    Body {
+        entity, kind, shape, pos: Vec2 { x: px, y: py }, vel: Vec2 { x: vx, y: vy },
+        hx, hy, restitution, friction, layer, mask, gravity_scale, grounded: g == 1
+    }
+}
+
+pub fn PhysicsWorld.encode(pw: PhysicsWorld) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    put_i32(mut w, pw.gravity.x)
+    put_i32(mut w, pw.gravity.y)
+    put_i32(mut w, pw.origin_x)
+    put_i32(mut w, pw.origin_y)
+    put_i32(mut w, pw.cell_size)
+    w.push_u32_le(pw.cols)
+    w.push_u32_le(pw.rows)
+    w.push_u32_le(pw.bodies.len().to_u32())
+    for b in pw.bodies { b.encode(mut w) }
+    w.push_u32_le(pw.active_triggers.len().to_u32())
+    for pk in pw.active_triggers {
+        w.push_u32_le(pk.a)
+        w.push_u32_le(pk.b)
+    }
+    w.into_vec()
+}
+
+pub fn PhysicsWorld.decode(data: [u8]) -> PhysicsWorld fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(data)
+    let gx = read_i32(mut r)?
+    let gy = read_i32(mut r)?
+    let origin_x = read_i32(mut r)?
+    let origin_y = read_i32(mut r)?
+    let cell_size = read_i32(mut r)?
+    let cols = world.codec.u32(mut r)?
+    let rows = world.codec.u32(mut r)?
+    if cell_size <= 0 || cols == 0 || cols > MAX_GRID_SIDE || rows == 0 || rows > MAX_GRID_SIDE {
+        fail world.codec.Reject { why: .BadInput }
+    }
+    let nb = world.codec.count(mut r, MAX_BODIES)?
+    let bodies: Vec<Body> = Vec.with_capacity(nb)
+    let prev_ent: Option<u32> = .None
+    for _ in 0..nb {
+        let b = Body.read(mut r)?
+        if prev_ent is .Some(p) {
+            if b.entity <= p { fail world.codec.Reject { why: .Unsorted } }
+        }
+        prev_ent = .Some(b.entity)
+        bodies.push(b)
+    }
+    // Every unordered pair may be active, including triggers sharing a cell.
+    let nt = world.codec.count(mut r, MAX_BODIES * (MAX_BODIES - 1) / 2)?
+    let active: Vec<PairKey> = Vec.with_capacity(nt)
+    let prev_pk: Option<PairKey> = .None
+    for _ in 0..nt {
+        let a = world.codec.u32(mut r)?
+        let b = world.codec.u32(mut r)?
+        if a >= b { fail world.codec.Reject { why: .Unsorted } }
+        let pk = PairKey { a, b }
+        if prev_pk is .Some(p) {
+            if !(cmp_pair_key(p, pk) is .Less) { fail world.codec.Reject { why: .Unsorted } }
+        }
+        prev_pk = .Some(pk)
+        active.push(pk)
+    }
+    world.codec.done(r)?
+    PhysicsWorld { gravity: Vec2 { x: gx, y: gy }, origin_x, origin_y, cell_size, cols, rows, bodies: move bodies, active_triggers: move active }
+}
+
+pub fn Contact.encode(c: Contact, mut w: std.bytes.Writer) {
+    w.push_u32_le(c.a)
+    w.push_u32_le(c.b)
+    put_i32(mut w, c.nx)
+    put_i32(mut w, c.ny)
+    put_i32(mut w, c.depth)
+    w.push_u8(if c.is_trigger { 1 } else { 0 })
+}
+
+pub fn TriggerEvent.encode(t: TriggerEvent, mut w: std.bytes.Writer) {
+    w.push_u32_le(t.a)
+    w.push_u32_le(t.b)
+    w.push_u8(trigger_phase_tag(t.phase))
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic 2D grid pathfinding (A* with canonical tie-breaking + Bresenham LOS)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct GridPos { pub x: u32, pub y: u32 }
+
+pub struct GridMap {
+    pub width: u32
+    pub height: u32
+    /// `0` is walkable; any non-zero byte is blocked.
+    pub cells: Vec<u8>
+}
+
+pub fn GridMap.check(m: GridMap) fails { world.codec.Reject } {
+    if m.width == 0 || m.height == 0 || m.width > MAX_GRID_SIDE || m.height > MAX_GRID_SIDE {
+        fail world.codec.Reject { why: .BadMap }
+    }
+    if m.cells.len() != (m.width * m.height).to_u64() {
+        fail world.codec.Reject { why: .BadMap }
+    }
+}
+
+pub fn GridMap.blocked(m: GridMap, x: u32, y: u32) -> bool {
+    if x >= m.width || y >= m.height { return true }
+    m.cells[(y * m.width + x).to_u64()] != 0
+}
+
+priv fn manhattan(ax: u32, ay: u32, bx: u32, by: u32) -> u32 {
+    let dx = if ax > bx { ax - bx } else { bx - ax }
+    let dy = if ay > by { ay - by } else { by - ay }
+    dx + dy
+}
+
+@derive(Copy, Eq)
+priv struct HeapNode { f: u32, h: u32, idx: u32 }
+
+priv fn heap_less(a: HeapNode, b: HeapNode) -> bool {
+    if a.f != b.f { a.f < b.f }
+    else if a.h != b.h { a.h < b.h }
+    else { a.idx < b.idx }
+}
+
+priv fn heap_push(mut h: Vec<HeapNode>, node: HeapNode) {
+    h.push(node)
+    let i = h.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if !heap_less(h[i], h[p]) { break }
+        let tmp = h[i]
+        h[i] = h[p]
+        h[p] = tmp
+        i = p
+    }
+}
+
+priv fn heap_pop(mut h: Vec<HeapNode>) -> Option<HeapNode> {
+    if h.is_empty() { return .None }
+    let top = h[0]
+    let last = h.len() - 1
+    if last == 0 {
+        h.truncate(0)
+        return .Some(top)
+    }
+    h[0] = h[last]
+    h.truncate(last)
+    let n = h.len()
+    let i: u64 = 0
+    while true {
+        let l = i * 2 + 1
+        let r = l + 1
+        let best = i
+        if l < n && heap_less(h[l], h[best]) { best = l }
+        if r < n && heap_less(h[r], h[best]) { best = r }
+        if best == i { break }
+        let tmp = h[i]
+        h[i] = h[best]
+        h[best] = tmp
+        i = best
+    }
+    .Some(top)
+}
+
+/// Deterministic 4-way A* shortest path from `start` to `goal` (inclusive).
+/// Returns an empty `Vec` if no path exists.
+pub fn find_path(m: GridMap, start: GridPos, goal: GridPos) -> Vec<GridPos> fails { world.codec.Reject } {
+    m.check()?
+    if start.x >= m.width || start.y >= m.height || goal.x >= m.width || goal.y >= m.height {
+        fail world.codec.Reject { why: .OutOfBounds }
+    }
+    if m.blocked(start.x, start.y) || m.blocked(goal.x, goal.y) { return [] }
+    if start == goal { return [start] }
+
+    let total = (m.width * m.height).to_u64()
+    let inf: u32 = 0x3fff_ffff
+    let no_parent: u32 = 0xffff_ffff
+    let g_score: Vec<u32> = Vec.with_capacity(total)
+    let parent: Vec<u32> = Vec.with_capacity(total)
+    let closed: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0..total {
+        g_score.push(inf)
+        parent.push(no_parent)
+        closed.push(0)
+    }
+
+    let start_idx = start.y * m.width + start.x
+    let goal_idx = goal.y * m.width + goal.x
+    let h0 = manhattan(start.x, start.y, goal.x, goal.y)
+    g_score[start_idx.to_u64()] = 0
+    let open: Vec<HeapNode> = []
+    heap_push(mut open, HeapNode { f: h0, h: h0, idx: start_idx })
+
+    let found = false
+    while heap_pop(mut open) is .Some(cur) {
+        let u = cur.idx
+        let ui = u.to_u64()
+        if closed[ui] != 0 { continue }
+        closed[ui] = 1
+        if u == goal_idx { found = true; break }
+
+        let ux = u % m.width
+        let uy = u / m.width
+        let next_g = g_score[ui] + 1
+
+        // Fixed neighbor exploration order: Up, Down, Left, Right.
+        for dir in 0..4u32 {
+            let nx: u32 = ux
+            let ny: u32 = uy
+            if dir == 0 {
+                if uy == 0 { continue }
+                ny = uy - 1
+            } else if dir == 1 {
+                if uy + 1 >= m.height { continue }
+                ny = uy + 1
+            } else if dir == 2 {
+                if ux == 0 { continue }
+                nx = ux - 1
+            } else {
+                if ux + 1 >= m.width { continue }
+                nx = ux + 1
+            }
+            if m.blocked(nx, ny) { continue }
+            let v = ny * m.width + nx
+            let vi = v.to_u64()
+            if closed[vi] != 0 { continue }
+            if next_g < g_score[vi] {
+                g_score[vi] = next_g
+                parent[vi] = u
+                let hv = manhattan(nx, ny, goal.x, goal.y)
+                heap_push(mut open, HeapNode { f: next_g + hv, h: hv, idx: v })
+            }
+        }
+    }
+
+    if !found { return [] }
+    let rev: Vec<GridPos> = []
+    let at = goal_idx
+    while at != no_parent {
+        rev.push(GridPos { x: at % m.width, y: at / m.width })
+        if at == start_idx { break }
+        at = parent[at.to_u64()]
+    }
+    rev.reverse()
+    rev
+}
+
+/// Deterministic integer Bresenham line-of-sight check on a `GridMap`.
+pub fn line_of_sight(m: GridMap, a: GridPos, b: GridPos) -> bool fails { world.codec.Reject } {
+    m.check()?
+    if a.x >= m.width || a.y >= m.height || b.x >= m.width || b.y >= m.height {
+        fail world.codec.Reject { why: .OutOfBounds }
+    }
+    let x0 = a.x.to_i32()
+    let y0 = a.y.to_i32()
+    let x1 = b.x.to_i32()
+    let y1 = b.y.to_i32()
+    let dx = fx_abs(x1 - x0)
+    let dy = fx_abs(y1 - y0)
+    let sx: i32 = if x0 < x1 { 1 } else { -1 }
+    let sy: i32 = if y0 < y1 { 1 } else { -1 }
+    let err = dx - dy
+    while true {
+        if m.blocked(x0.to_u32(), y0.to_u32()) { return false }
+        if x0 == x1 && y0 == y1 { return true }
+        let e2 = err * 2
+        if e2 > -dy { err -= dy; x0 += sx }
+        if e2 < dx { err += dx; y0 += sy }
+    }
+    true
+}

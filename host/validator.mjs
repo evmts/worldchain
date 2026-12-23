@@ -16,7 +16,7 @@ await serve({
   routes: async (req, res, url) => {
     if (url.pathname !== '/view') return null;
     const v = node.view();
-    return { index, height: v.height, tipHeight: v.tipHeight, epoch: v.epoch, pool: v.pool, hash: hex(v.hash), state: hex(engine.roots(v.final).state), journal: node.journal.certs.length };
+    return { index, height: v.height, tipHeight: v.tipHeight, view: v.view, epoch: v.view, pool: v.pool, pendingViews: v.pendingViews, roundCapacity: v.roundCapacity, atCapacity: v.pendingViews >= v.roundCapacity, treeSize: v.treeSize, hash: hex(v.hash), state: hex(engine.roots(v.final).state), journal: node.journal.certs.length };
   },
 });
 runtime.start();

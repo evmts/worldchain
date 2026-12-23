@@ -2,8 +2,8 @@
 // holds can reach consensus except through `Client`.
 //
 // `#chain=<hex>` pins the expected chain id. `#auto=<name>` joins, walks and plays by itself.
-import { Engine, hex, cat, NO_SEED } from './world.mjs';
-import { Client, greedy } from './client.mjs';
+import { Engine, hex, cat, NO_SEED, parseGenesis, LIVE, unhex, Reader, unb64 } from './world.mjs';
+import { Client, bot } from './client.mjs';
 
 const $ = (id) => document.getElementById(id);
 const hash = new URLSearchParams(location.hash.slice(1));
@@ -56,80 +56,378 @@ async function boot(onChange) {
   if (hex(engine.nodeView(engine.nodeNew(genesis)).chain) !== chainId) throw Error('Invalid genesis.');
   if (!hash.has('chain') && await pins.once('genesis', chainId) !== chainId) throw Error('Chain changed during setup.');
   const info = await (await fetch('/info')).json();
-  const store = new IdbStore(`worldchain-${chainId}`);
-  const seed = await store.once('seed', crypto.getRandomValues(new Uint8Array(NO_SEED.length)));
-  return { engine, chainId, client: new Client({ engine, genesis, seed, hub: location.origin, validators: info.peers, store, onChange }) };
+  if (info.chain !== chainId) throw Error('Wrong hub.');
+  const chain = unhex(chainId);
+  const testKey='wc-auto-'+chainId;
+  const auto=hash.has('auto')||sessionStorage.getItem(testKey);
+
+  let wallet, seed, store;
+  if(auto) {
+    if(!sessionStorage.getItem(testKey))sessionStorage.setItem(testKey,hex(crypto.getRandomValues(new Uint8Array(NO_SEED.length))));
+    seed=unhex(sessionStorage.getItem(testKey));
+    store=new IdbStore('worldchain-auto-'+chainId+'-'+hex(engine.public(seed)));
+  } else {
+    store=new IdbStore('worldchain-v2-'+chainId);
+    wallet=new Wallet({engine,chain,epochMs:parseGenesis(genesis).epochMs,store});
+    await wallet.load();
+  }
+  const client=new Client({ engine, genesis, seed, signer:wallet, hub:location.origin, validators:info.peers,
+    store, onChange, rollback:{tickMs:info.tickMs} });
+  return { engine, chainId, client, wallet, info, store };
 }
 
-try {
-  await mount();
-} catch (error) {
-  document.body.dataset.phase = 'unavailable';
-  $('status').textContent = error.message;
+import { Wallet } from './wallet.mjs';
+import { account } from './account.mjs';
+import { Arcade, deploy, published, watch, playback } from './catalog.mjs';
+import { editor, element, button } from './arcade.mjs';
+import { practice, suggest, describe } from './studio.mjs';
+import { cover, arena, court, platform } from './view.mjs';
+import { pong, Practice, platformer } from './pong.mjs';
+
+let timeout;
+function notify(message) {
+  clearTimeout(timeout);
+  $('notice').textContent=message;
+  timeout=setTimeout(()=>$('notice').textContent='',5200);
+}
+
+try { await mount(); }
+catch(e) {
+  document.body.dataset.phase='unavailable';
+  $('notice').textContent=$('status').textContent=e.why??e.message;
+  console.error('Boot failed',e.why??e.message);
 }
 
 async function mount() {
-  const {engine, chainId, client} = await boot(paint);
-  const local = { seen: new Map(), sprites: new Map(), error: '' };
-  await client.start();
-  paint();
-
-  function attempt(f) {
-    try { local.error = ''; f(); } catch (e) { local.error = `Refused: ${e.why ?? e.message}`; }
-    paint();
+  const {engine,chainId,client,wallet,info,store}=await boot(paint);
+  if(navigator.serviceWorker && wallet && navigator.onLine){
+    navigator.serviceWorker.register('/offline.mjs?'+info.shell,{type:'module'})
+      .catch(()=>notify('Offline installation unavailable'));
   }
+  const app=new Arcade(engine);
+  const local={seen:new Map(),sprites:new Map()};
+  const catalog=new Map(), loading=new Set();
+  let workspace, profile, pending, solo, observing, history, paused, selected, ready=false;
+  let activeSet='', activeId='', intent=0, input=0;
+  const board=$('board'),ctx=board.getContext('2d');
+  addEventListener('online',paint);addEventListener('offline',paint);
+  const classic=()=>catalog.get(info.defaultGame)??Array.from(catalog.values()).find(g=>g.kind==='classic');
+  const matchGame=()=>client.final.leases.find(l=>l.entity===client.match?.lease)?.map;
+  const flow=async f=>{
+    try{return await f();}
+    catch(e){notify(e.why==='Seated'?'Leave the queue or finish the match first.':e.why??e.message);}
+    finally{paint();}
+  };
 
-  $('join').onsubmit = (e) => { e.preventDefault(); attempt(() => client.join($('name').value)); };
-  $('play').onclick = () => client.queue().then(paint);
-  $('face').onclick = () => client.setAvatar(crypto.getRandomValues(new Uint8Array(32))).catch((e) => { local.error = e.message; paint(); });
-
-  const KEYS = { ArrowUp: 1, ArrowDown: 2, ArrowLeft: 3, ArrowRight: 4, w: 1, s: 2, a: 3, d: 4 };
-  addEventListener('keydown', (e) => {
-    const move = KEYS[e.key];
-    if (!move || e.target.tagName === 'INPUT') return;
+  function renderPage(){
+    const section=['library','create','network','wallet','table','table','table'][app.page];
+    for(const s of document.querySelectorAll('main>section'))s.hidden=s.id!==section;
+    for(const b of document.querySelectorAll('nav [data-page]'))b.classList.toggle('active',Number(b.dataset.page)===app.page);
+    if(section!=='table'){solo=null;observing=null;paused=null;input=0;}
+    if(app.page!==5)solo=null;
+    if(!(app.flags&8))observing=null;
+    scrollTo(0,0);
+  }
+  function go(page,id){
+    app.dispatch(page,id);
+    renderPage();paint();
+  }
+  for(const b of document.querySelectorAll('[data-page]'))b.onclick=()=>flow(()=>go(Number(b.dataset.page)));
+  $('back').onclick=()=>flow(()=>go(0));
+  $('origin').textContent=location.origin;
+  $('genesis').textContent=chainId;
+  $('connect').onsubmit=e=>{
     e.preventDefault();
-    movePlayer(move);
+    flow(()=>{
+      const url=new URL($('url').value);
+      if(!(url.protocol==='https:'||url.protocol==='http:'&&['localhost','127.0.0.1'].includes(url.hostname))||url.username||url.password)throw Error('Choose a trusted HTTPS or loopback hub.');
+      window.open(url.origin+'/#chain='+$('pin').value,'_blank','noopener,noreferrer');
+    });
+  };
+  $('apply').onclick=()=>flow(()=>{
+    client.configureRollback({delayMs:$('delay').valueAsNumber,dropEvery:$('drop').valueAsNumber});
+    notify('Simulator settings applied');
   });
-  function movePlayer(move) {
-    if (client.match) client.act(move); else if (client.shadow) attempt(() => client.walk(move));
+  function lobby(id){
+    selected=id;paused=null;
+    if(id)go(10,id);else go(4);
   }
-  for (const button of document.querySelectorAll('[data-move]')) button.onclick = () => movePlayer(Number(button.dataset.move));
+  $('lobby').onclick=()=>flow(()=>lobby(classic()?.id));
+  $('practice-map').onclick=()=>flow(()=>practiceGame(catalog.get(selected).bytes));
+  $('remix').onclick=()=>flow(()=>{go(1);workspace.load(catalog.get(selected).bytes);});
+  $('featured').onclick=()=>flow(()=>lobby(classic().id));
+  $('solo').onclick=()=>flow(()=>practiceGame(classic().bytes));
+  $('play').onclick=()=>flow(async()=>{
+    if(wallet && (wallet.status!=='open'||!wallet.grants(client.final).some(g=>g.current&&g.expires>client.height&&g.actions>0))){
+      intent=4;go(3);notify('Unlock or renew your access key before playing.');return;
+    }
+    if(!selected)throw Error('Waiting for game publication.');
+    app.dispatch(11,selected);paint();
+    try { await client.queue(selected,info.hub??undefined); }
+    catch(e){if(!client.match)app.dispatch(12);throw e;}
+  });
+  $('leave').onclick=()=>flow(async()=>{app.dispatch(12);await client.leaveQueue();});
+  $('face').onclick=()=>flow(()=>client.setAvatar(crypto.getRandomValues(new Uint8Array(32))));
+  $('join').onsubmit=e=>{
+    e.preventDefault();
+    flow(()=>{if(wallet){intent=4;go(3);$('wallet-name').value=$('name').value;}else return client.join($('name').value);});
+  };
 
-  function rows(id, data) {
-    $(id).replaceChildren(...data.map((cells, i) => {
-      const tr = document.createElement('tr');
-      tr.append(...cells.map((c) => Object.assign(document.createElement(i === 0 && id === 'players' ? 'th' : 'td'), { textContent: c })));
+  const releases=await store.get('releases')??new Map();
+  function saveReleases(){
+    store.put('releases',new Map(releases)).catch(()=>notify('Could not save pending releases.'));
+  }
+  $('dismiss').onclick=()=>{
+    app.dispatch(16);pending=null;
+    $('receipt').textContent='Still checking for late finality. You can retry this build.';
+    paint();
+  };
+  async function publish(bytes) {
+    return flow(async()=>{
+      if(!client.me||wallet?.status==='locked'){intent=1;go(3);return;}
+      app.dispatch(15);$('receipt').textContent='Awaiting approval';paint();
+      try {
+        await store.put('game-'+hex(engine.contentDigest(bytes)),bytes);
+        const release=await deploy(client,bytes);
+        pending=hex(release.digest);
+        releases.set(pending,release);saveReleases();
+        $('receipt').textContent='Waiting for finality';
+      }catch(e){app.dispatch(16);$('receipt').textContent='Deployment stopped';throw e;}
+    });
+  }
+  await client.start();
+  workspace=await editor(engine,store,{play:bytes=>flow(()=>practiceGame(bytes)),publish,notify});
+  if(wallet)profile=await account({client,wallet,flow,notify});
+  else $('keys').textContent='Test player in this tab';
+  $('notice').textContent='';
+  ready=true;
+  if(hash.has('auto')||client.shadow)app.dispatch(4);
+  if(hash.has('game')&&!client.match){
+    const encoded=hash.get('game');
+    if(encoded.length>684)throw Error('Game too large');
+    const bytes=unb64(encoded);
+    describe(engine,bytes);
+    app.dispatch(1);
+    const load=button('Import shared game',()=>{
+      workspace.load(bytes);
+      load.remove();
+      window.history.replaceState(null,'','/#chain='+chainId);
+    });
+    load.className='primary';
+    $('create').querySelector('.line').append(load);
+  }
+  renderPage();paint();
+
+  function card(title,detail,draw,action){
+    const canvas=element('canvas','',{width:640,height:342});
+    draw(canvas);
+    const c=button('',()=>flow(action));c.className='card';
+    c.append(canvas,element('strong',title),element('span',detail));return c;
+  }
+  function games(){
+    const children=Array.from(catalog.values()).sort((a,b)=>b.id-a.id).map(game=>
+      card(game.name,'Online · #'+game.id+' · '+game.publisher,c=>cover(c,game.tiles,game.id),()=>lobby(game.id)));
+    children.push(card('Pong','Practice · vs CPU',c=>court(c,pong(engine,[]),true),()=>practiceGame(null)));
+    children.push(card('Sky Steps','Practice · platformer',c=>platform(c,platformer(engine,[])),()=>practiceGame(null,true)));
+    for(const bytes of workspace.library){
+      const g=describe(engine,bytes);
+      if(g.name===classic()?.name)continue;
+      children.push(card(g.name,'Practice · '+g.spec.motion,c=>cover(c,g.tiles,children.length),()=>practiceGame(bytes)));
+    }
+    $('games').replaceChildren(...children);
+    if(classic())cover($('art'),classic().tiles);
+    $('featured').disabled=$('solo').disabled=!classic();
+  }
+  async function cachedContent(row){
+    const key='game-'+hex(row.slice(8));
+    try{
+      const bytes=await store.get(key);
+      if(bytes){engine.checkContent(row,bytes);return bytes;}
+    }catch{ /* Fetch a verified replacement if local storage is unavailable or corrupt. */ }
+    const bytes=await client.content(row);
+    if(bytes)await store.put(key,bytes).catch(()=>notify('Game available online only'));
+    return bytes;
+  }
+  function refreshCatalog(){
+    for(const {entity:id,row} of client.final.maps){
+      if(catalog.has(id)||loading.has(id))continue;
+      loading.add(id);
+      cachedContent(row).then(bytes=>{
+        if(!bytes){setTimeout(()=>{loading.delete(id);refreshCatalog();},3000);return;}
+        try{
+          const owner=new Reader(row.slice(4)).u32();
+          const publisher=client.final.players.find(p=>p.entity===owner)?.name??'#'+owner;
+          catalog.set(id,{...describe(engine,bytes),id,bytes,publisher});
+          loading.delete(id);games();
+        }catch(e){notify('Cannot display game #'+id+' · '+(e.why??e.message));}
+      });
+    }
+    const live=client.final.leases.filter(l=>l.status===LIVE);
+    const ids=live.map(l=>l.entity).join(',');
+    if(ids!==activeSet){
+      activeSet=ids;
+      $('spectate').hidden=!live.length;
+      $('matches').replaceChildren(...live.map(l=>button('Watch match #'+l.entity,()=>flow(async()=>{
+        const log=await watch(client,l);
+        const view=await log.read();
+        app.dispatch(18,l.map);
+        observing={...log,lease:l.entity,view};
+        paused=null;renderPage();
+      }))));
+    }
+  }
+  games();
+  function practiceGame(bytes,steps=false){
+    app.dispatch(5);
+    const sim=bytes?null:new Practice(engine,steps);
+    solo={bytes,inputs:[],steps,sim,name:bytes?describe(engine,bytes).name:steps?'Sky Steps':'Pong',
+      view:bytes?practice(engine,bytes,[]):sim.view};
+    held.clear();
+    input=0;paused=null;renderPage();paint();
+  }
+  $('again').onclick=()=>flow(()=>practiceGame(solo.bytes,solo.steps));
+  $('tick').oninput=()=>flow(()=>{
+    const n=$('tick').valueAsNumber;
+    if(solo)paused=solo.bytes?practice(engine,solo.bytes,solo.inputs.slice(0,n)):solo.sim.at(n);
+    else if(client.match)paused=client.scrub(n);
+    else { const log=observing??history;paused=playback(engine,log.start,log.ticks.slice(0,n)); }
+  });
+  $('resume').onclick=()=>{paused=null;paint();};
+  setInterval(async()=>{
+    const log=observing;
+    if(!log||log.busy||log.done)return;
+    log.busy=true;
+    try{
+      log.view=await log.read();
+      log.done=log.view.finished;
+      if(!log.done&&!client.final.leases.some(l=>l.entity===log.lease&&l.status===LIVE)){
+        log.done=true;log.incomplete=true;
+      }
+      paint();
+    }catch(e){log.done=true;log.incomplete=true;notify(e.message);}
+    finally{log.busy=false;}
+  },300);
+
+  const held=new Set();
+  const keys={ArrowUp:1,ArrowDown:2,ArrowLeft:3,ArrowRight:4,w:1,s:2,a:3,d:4};
+  function move(direction){
+    if($('table').hidden||observing||paused)return;
+    if(solo){input=direction;if(!solo.bytes)held.add(direction);}
+    else if(client.match)flow(()=>client.act(direction));
+    else if(client.shadow)flow(()=>client.walk(direction));
+  }
+  const dialog=$('commands'), search=dialog.querySelector('input');
+  function results(){
+    const items=[...document.querySelectorAll('.tabs button,#account,#games button')];
+    dialog.querySelector('div').replaceChildren(...items.filter(b=>b.textContent.toLowerCase().includes(search.value.toLowerCase())).map(b=>button(b.querySelector('strong')?.textContent??b.textContent,()=>{dialog.close();b.click();})));
+  }
+  $('search').onclick=()=>{search.value='';results();dialog.showModal();search.focus();};
+  search.oninput=results;
+  search.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();dialog.querySelector('button')?.click();}};
+  addEventListener('keydown',e=>{
+    if((e.metaKey||e.ctrlKey)&&e.key==='k'){e.preventDefault();$('search').click();return;}
+    if(dialog.open||$('table').hidden||!Object.hasOwn(keys,e.key)||e.target.matches('input,select'))return;
+    e.preventDefault();move(keys[e.key]);
+  });
+  function release(direction){
+    held.delete(direction);
+    if(direction===input&&solo&&!solo.bytes)input=Array.from(held).at(-1)??0;
+  }
+  addEventListener('keyup',e=>release(keys[e.key]));
+  addEventListener('blur',()=>{input=0;held.clear();});
+  for(const b of document.querySelectorAll('[data-move]')){
+    b.onclick=()=>{if(!solo||solo.bytes)move(+b.dataset.move);};
+    b.onpointerdown=e=>{if(solo&&!solo.bytes){b.setPointerCapture(e.pointerId);move(+b.dataset.move);}};
+    b.onlostpointercapture=()=>release(+b.dataset.move);
+  }
+
+  function rows(id,data){
+    $(id).replaceChildren(...data.map((cells,i)=>{
+      const tr=document.createElement('tr');
+      tr.append(...cells.map(c=>element(i===0&&id==='players'?'th':'td',c)));
       return tr;
     }));
   }
-
-  function paint() {
-    const { final, shadow, match, last } = client;
-    if (!final) return;
-    $('mode').textContent = match ? 'Gem Rush' : 'Lobby';
-    $('height').textContent = 'Block ' + client.height;
-    $('pad').hidden = !client.me;
-    $('actions').hidden = Boolean(match);
-    $('face').disabled = Boolean(match);
-    $('join').hidden = Boolean(shadow);
-    $('controls').hidden = !client.me;
-    $('play').disabled = Boolean(match) || client.wanted;
-    const text = match
-      ? match.frozen ? `Match stopped: ${match.frozen}. ${client.accused ? 'Evidence sent to the chain.' : 'Seats unlock at the deadline.'}`
-        : `Tick ${match.view.tick} of 64. You ${match.view.pawns[match.seat].gems}, opponent ${match.view.pawns[1 - match.seat].gems}.`
-      : client.wanted ? 'Waiting for an opponent.'
-        : last ? `Last match ${last.outcome}: you ${last.gems[last.seat]}, opponent ${last.gems[1 - last.seat]}.`
-          : client.me ? 'Arrow keys walk in the lobby.' : shadow ? 'Joining.' : 'Choose a name to join the lobby.';
-    const status = [text, local.error].filter(Boolean).join(' ');
-    if ($('status').textContent !== status) $('status').textContent = status;
-    document.body.dataset.phase = match ? 'match' : client.wanted ? 'queue' : last ? last.outcome : client.me ? 'lobby' : 'new';
-    rows('players', [['Name', 'Points', 'Wins', 'Games'], ...final.players.filter((p) => !p.hub).map((p) => [p.name, p.points, p.wins, p.games])]);
-    rows('hub', final.players.filter((p) => p.hub).flatMap((p) => [['Bond', p.hub.bond], ['Settled', p.hub.settled], ['Expired', p.hub.expired], ['Faults', p.hub.faults]]));
-    const stateRoot = hex(engine.roots(client.raw.final).state);
-    rows('chain', [['Final height', client.height], ['Tip height', client.raw.tipHeight], ['Pending', client.raw.pool], ['Chain', chainId.slice(0, 16)], ['State', stateRoot.slice(0, 16)]]);
-    document.body.dataset.state = stateRoot;
+  function paint(){
+    if(!ready||!client.final)return;
+    const {final,match,last,shadow,me}=client;
+    if(match&&match.id!==activeId&&matchGame()){
+      activeId=match.id;selected=matchGame();paused=null;
+      app.dispatch(13,selected);renderPage();
+    }
+    if(match)history=match;
+    if(!match&&activeId){
+      activeId='';app.dispatch(14);paused=null;
+    }
+    for(const [digest,release] of releases){
+      const id=published(client,release.publisher,release.digest);
+      if(!id)continue;
+      if(digest===pending){
+        if(app.flags&4){app.dispatch(17,id);renderPage();}
+        pending=null;$('receipt').textContent='Published as game #'+id;
+      }
+      releases.delete(digest);saveReleases();
+      notify('Game #'+id+' finalized');
+    }
+    $('dismiss').hidden=!pending||!(app.flags&4);
+    if(intent&&client.me&&wallet?.status==='open'&&wallet.grants(client.final).some(g=>g.current&&g.expires>client.height&&g.actions>0)&&app.page===3&&!match){
+      app.dispatch(intent);intent=0;renderPage();
+    }
+    refreshCatalog();
+    profile?.refresh();
+    const connected=client.connected??(navigator.onLine&&!info.offline);
+    $('height').textContent=(connected?'':'Offline · ')+'Block '+client.height;
+    $('deploy').disabled=!connected||!!(app.flags&4)||$('digest').textContent==='Build unavailable';
+    $('account').textContent=me?.name??'Wallet';
+    $('pad').hidden=!(me||solo)||!!observing;
+    const picked=catalog.get(selected);
+    $('release').hidden=!!match||!!observing||!!solo||!picked||client.wanted;
+    if(picked && $('release').dataset.id!==String(selected)){
+      $('release').dataset.id=selected;
+      $('game-name').textContent=picked.name+' · v'+picked.version;
+      $('game-rules').textContent=picked.kind==='cartridge'&&!picked.spec?'Custom code · rules unavailable':picked.rules.join(' ');
+      $('game-hash').textContent=hex(picked.digest);
+      $('publisher').textContent='Game #'+picked.id+' · '+picked.publisher;
+      $('remix').hidden=picked.kind==='cartridge'&&!picked.spec;
+    }
+    $('back').disabled=!!match||client.wanted;
+    $('actions').hidden=!!match||!!observing;
+    $('join').hidden=!!shadow||!!solo;
+    $('controls').hidden=!me||!!solo;
+    $('play').disabled=!connected||client.wanted||!selected;
+    $('face').disabled=client.wanted;
+    $('leave').hidden=!client.wanted;
+    $('again').hidden=!solo;
+    $('roster').hidden=!!solo;
+    const log=observing??(match||history), snapshot=match?.rollback??last?.rollback;
+    const tick=solo?.view.tick??match?.shown.tick??log?.ticks.length;
+    $('inspector').hidden=tick===undefined;
+    $('tick').min=solo?.sim?.first??0;
+    $('tick').max=tick??0;
+    $('tick').value=paused?.tick??tick??0;
+    $('moment').textContent=(paused?'Paused · ':'')+'Tick '+$('tick').value+' / '+(tick??0);
+    rows('metrics',solo||observing||!snapshot?[]:[['Confirmed',snapshot.confirmed],['Predicted',snapshot.predicted],
+      ['Rollbacks',snapshot.rollbacks],['Replayed ticks',snapshot.replayed],['Max depth',snapshot.maxDepth],['Dropped packets',snapshot.networkDropped]]);
+    const v=paused??solo?.view??observing?.view;
+    const score=v?.player?[v.score,v.totalCoins]:v?.scores??v?.pawns?.map(p=>p.gems);
+    $('mode').textContent=solo?.name??(observing?'Spectating':match?describe(engine,match.map).name:catalog.get(selected)?.name??'Lobby');
+    const text=solo||observing
+      ? (solo?'Practice':observing.incomplete?'Incomplete replay':'Spectating')+' · '+(v.player?score.join('/')+' coins':score.join(' – '))+(v.finished?' · Finished':'')
+      :match
+        ?match.frozen?'Match stopped · '+match.frozen:
+        `Tick ${match.view.tick} of 64. You ${match.view.pawns[match.seat].gems}, opponent ${match.view.pawns[1-match.seat].gems}.`
+      :client.wanted?client.refused?'Opening refused · '+client.refused:'Waiting for an opponent.'
+      :last?`Last match ${last.outcome}. You ${last.gems[last.seat]}, opponent ${last.gems[1-last.seat]}.`
+      :me?'Use arrow keys or WASD to move.':shadow?'Joining…':'Choose a name to join the lobby.';
+    const status=match&&client.refused?text+' · Input refused · '+client.refused:text;
+    if($('status').textContent!==status)$('status').textContent=status;
+    document.body.dataset.phase=solo?'practice':observing?'watch':match?'match':client.wanted?'queue':last?last.outcome:me?'lobby':'new';
+    rows('players',[['Name','Points','Wins','Games'],...final.players.filter(p=>!p.hub).map(p=>[p.name,p.points,p.wins,p.games])]);
+    rows('hub',final.players.filter(p=>p.hub).flatMap(p=>[['Operator',p.name],['Bond',p.hub.bond],['Settled',p.hub.settled],['Expired',p.hub.expired],['Faults',p.hub.faults]]));
+    const stateRoot=hex(engine.roots(client.raw.final).state);
+    rows('chain',[['Final height',client.height],['Tip height',client.raw.tipHeight],['Pending',client.raw.pool],['State',stateRoot.slice(0,16)]]);
+    document.body.dataset.state=stateRoot;
   }
-
   /** An avatar is 32 bytes, one bit per pixel of a mirrored 8x8 face in one color. */
   function sprite(player) {
     if (!player.avatar) return null;
@@ -139,7 +437,7 @@ async function mount() {
   }
 
   const color = (key) => `hsl(${(key[0] * 256 + key[1]) % 360} 65% 60%)`;
-  const ctx = $('board').getContext('2d');
+
 
   /** Eases toward the latest state, so 10 ticks a second look smooth. */
   function ease(id, to) {
@@ -147,12 +445,6 @@ async function mount() {
     p.x += (to.x - p.x) * 0.3; p.y += (to.y - p.y) * 0.3;
     local.seen.set(id, p);
     return p;
-  }
-
-  function draw() {
-    ctx.clearRect(0, 0, 640, 640);
-    if (client.match) drawMatch(client.match); else drawLobby();
-    requestAnimationFrame(draw);
   }
 
   function drawLobby() {
@@ -172,33 +464,40 @@ async function mount() {
     }
   }
 
-  function drawMatch(m) {
-    const size = 80, v = m.shown;
-    v.tiles.forEach((t, i) => { ctx.fillStyle = t === 1 ? '#4a5570' : (i + (i >> 3)) % 2 ? '#1a202c' : '#1f2735'; ctx.fillRect((i % 8) * size, (i >> 3) * size, size, size); });
-    for (const g of v.gems) {
-      ctx.save(); ctx.translate((g.x+.5)*size,(g.y+.5)*size); ctx.rotate(Math.PI/4);
-      ctx.fillStyle='#ffb53d'; ctx.fillRect(-12,-12,24,24);
-      ctx.fillStyle='#ffe9a2'; ctx.fillRect(-10,-10,12,12); ctx.restore();
+  let next=0;
+  function draw(now){
+    if(!$('table').hidden){
+      if(solo&&!paused&&!solo.view.finished&&now>=next){
+        next=now+(solo.bytes?150:1000/60);
+        if(solo.bytes){
+          solo.inputs.push([input,suggest(engine,solo.bytes,solo.inputs,1)]);input=0;
+          solo.view=practice(engine,solo.bytes,solo.inputs);
+        }else if(solo.steps){
+          const action=held.has(1)&&held.has(3)?5:held.has(1)&&held.has(4)?6:input;
+          solo.view=solo.sim.step(action);
+        }else{
+          solo.view=solo.sim.step(input);
+        }
+        if(solo.bytes||solo.view.tick%4===0||solo.view.finished)paint();
+      }
+      const m=client.match;
+      const view=paused??solo?.view??observing?.view??m?.shown;
+      if(view?.player)platform(board,view);
+      else if(view?.paddles)court(board,view);
+      else if(view)arena(board,view,m?.seat??history?.seat??0,paused||!m?undefined:(i,p)=>ease(m.id+i,p));
+      else drawLobby();
     }
-    v.pawns.forEach((p, seat) => {
-      const { x, y } = ease(`${m.id}${seat}`, p);
-      ctx.fillStyle = seat === m.seat ? '#7aa2f7' : '#e0787f';
-      ctx.beginPath(); ctx.roundRect(x*size+12,y*size+12,56,56,14); ctx.fill();
-      ctx.fillStyle='#192438';
-      for(const dx of [27,45]) ctx.fillRect(x*size+dx,y*size+30,7,13);
-    });
+    requestAnimationFrame(draw);
   }
-  draw();
-
-  if (hash.has('auto')) {
-    const name = hash.get('auto');
-    let walked = false;
-    setInterval(() => {
-      if (!client.shadow) return attempt(() => client.join(name));
-      if (!client.me) return;
-      if (client.match) { const m = client.match; const a = greedy(m.view, m.seat); if (a) client.act(a); return; }
-      if (!walked) { walked = true; attempt(() => client.walk(client.shadow.x ? 3 : 4)); $('face').click(); return; }
-      if (!client.wanted && !client.last) client.queue();
-    }, 60);
+  requestAnimationFrame(draw);
+  if(hash.has('auto')){
+    let walked=false;
+    setInterval(()=>{
+      if(!client.shadow)return flow(()=>client.join(hash.get('auto')));
+      if(!client.me)return;
+      if(client.match)return bot(client);
+      if(!walked){walked=true;flow(()=>client.walk(client.shadow.x?3:4));$('face').click();return;}
+      if(!client.wanted&&!client.last&&client.final.maps.length)flow(()=>client.queue());
+    },60);
   }
 }

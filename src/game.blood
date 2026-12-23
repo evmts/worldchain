@@ -1,0 +1,212 @@
+/// Games as content. A map row holds either a classic `GEM1` board or a cartridge: a WebAssembly
+/// file of at most 512 bytes that carries a board and one function computing a tick.
+///
+/// Both run in the same match tables under the same systems, so channels, settlement, evidence
+/// and clients do not know which one they have.
+namespace world.game
+
+pub const TICKS: u32 = 64
+/// No game may award a seat more.
+pub const MAX_SCORE: u32 = 999
+/// Shorter content is a `GEM1` map or nothing.
+const MIN_LEN: u64 = 80
+
+/// step(tick, a, b, p, q, s, t, walls, marks, rnd) -> (p, q, s, t, marks)
+///
+/// `a` and `b` are the actions, `p` and `q` the pawns' cells, `s` and `t` the scores. A cell is
+/// `y * 8 + x`. A board is an i64 with bit `cell` set. `rnd` is 64 fresh bits per tick.
+pub const PARAMS: [u8; 10] = [0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7e, 0x7e]
+pub const RESULTS: [u8; 5] = [0x7f, 0x7f, 0x7f, 0x7f, 0x7e]
+
+/// Lengths a map row may have. The chain checks this before it ever sees the bytes.
+pub fn good_len(n: u64) -> bool { n == world.rules.MAP_LEN || n >= MIN_LEN && n <= world.wasm.MAX_LEN }
+
+/// Everything a tick reads and writes.
+@derive(Copy, Eq)
+pub struct Board { pub tick: u32, pub p: u32, pub q: u32, pub s: u32, pub t: u32, pub marks: u64 }
+
+pub struct Cart {
+    pub version: u16
+    pub name: Vec<u8>
+    pub walls: u64
+    pub marks: u64
+    pub starts: [u32; 2]
+    /// The choices the studio compiled, or `None` for a cartridge written another way.
+    pub options: Option<world.spec.Options>
+    pub module: world.wasm.Module
+}
+
+pub fn has(board: u64, cell: u32) -> bool { board >> (cell & 63) & 1 == 1 }
+priv fn bit(cell: u32) -> u64 { 1u64 << (cell & 63) }
+
+fn bad() -> world.codec.Reject { world.codec.Reject { why: .BadMap } }
+
+/// The custom section: version, name, walls, marks, both starts, then the packed options if
+/// a spec produced the file. Two boards and two cells leave no way to write a missing start.
+pub fn put_note(mut w: std.bytes.Writer, s: world.spec.Spec) {
+    w.push_u16_le(s.version)
+    w.push_u8(s.name.len().to_u8())
+    w.push_bytes(s.name)
+    let walls: u64 = 0
+    let marks: u64 = 0
+    let starts = [0u8, 0u8]
+    for i in 0..64u32 {
+        let t = s.tiles[i.to_u64()]
+        if t == 1 { walls = walls | bit(i) }
+        if t == 4 { marks = marks | bit(i) }
+        if t == 2 { starts[0] = i.to_u8() }
+        if t == 3 { starts[1] = i.to_u8() }
+    }
+    w.push_u64_le(walls)
+    w.push_u64_le(marks)
+    w.push_bytes(starts)
+    w.push_bytes(s.options.pack())
+}
+
+/// Admits a cartridge or refuses it with `BadMap`. An admitted one cannot trap, loop or run past
+/// `world.wasm.MAX_COST`, and if it names the studio's options its code is what they compile to.
+pub fn Cart.decode(d: [u8]) -> Cart fails { world.codec.Reject } {
+    let c = read(d) catch { world.codec.Reject { .. } => fail bad() }
+    if c.options is .Some(_) {
+        let s = c.spec() ?? fail bad()
+        if !s.faults().is_empty() || !std.slice.eq(s.compile(), d) { fail bad() }
+    }
+    c
+}
+
+priv fn read(d: [u8]) -> Cart fails { world.codec.Reject } {
+    let module = world.wasm.Module.decode(d, "step", PARAMS, RESULTS)?
+    let r = std.bytes.Reader.new(module.note)
+    let version = world.codec.u16(mut r)?
+    let .Some(name) = r.take(world.codec.u8(mut r)?.to_u64()) else { fail bad() }
+    let name = std.slice.to_vec(name)
+    let walls = world.codec.u64(mut r)?
+    let marks = world.codec.u64(mut r)?
+    let p = world.codec.u8(mut r)?.to_u32()
+    let q = world.codec.u8(mut r)?.to_u32()
+    let options: Option<world.spec.Options> = .None
+    if r.remaining() > 0 {
+        let x = [0u8; 4]
+        for i in 0..4u64 { x[i] = world.codec.u8(mut r)? }
+        options = .Some(world.spec.Options.unpack(x))
+    }
+    world.codec.done(r)?
+    if version == 0 || !world.spec.good_name(name) { fail bad() }
+    if p > 63 || q > 63 || p == q || walls & marks != 0 || marks.popcount() > world.spec.MAX_MARKS.to_u64() { fail bad() }
+    if (walls | marks) & (bit(p) | bit(q)) != 0 { fail bad() }
+    Cart { version, name: move name, walls, marks, starts: [p, q], options, module: move module }
+}
+
+pub fn Cart.tiles(c: Cart) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64)
+    for i in 0..64u32 {
+        let t: u8 = if has(c.walls, i) { 1 } else if has(c.marks, i) { 4 } else if i == c.starts[0] { 2 } else if i == c.starts[1] { 3 } else { 0 }
+        out.push(t)
+    }
+    out
+}
+
+/// The spec behind a cartridge that names its options.
+pub fn Cart.spec(c: Cart) -> Option<world.spec.Spec> {
+    let .Some(options) = c.options else { return .None }
+    .Some(world.spec.Spec { version: c.version, name: c.name.clone(), tiles: c.tiles(), options })
+}
+
+pub fn Cart.start(c: Cart) -> Board { Board { tick: 0, p: c.starts[0], q: c.starts[1], s: 0, t: 0, marks: c.marks } }
+
+/// The cartridge's own result, before anything here interprets it.
+pub fn Cart.raw(c: Cart, b: Board, x: u8, y: u8, rnd: u64) -> Vec<u64> {
+    c.module.run([b.tick.to_u64(), x.to_u64(), y.to_u64(), b.p.to_u64(), b.q.to_u64(), b.s.to_u64(), b.t.to_u64(), c.walls, b.marks, rnd])
+}
+
+/// One tick. Every result becomes a legal board: cells wrap to 0..63, scores stop at `MAX_SCORE`
+/// and walls hold no marks. A cartridge therefore has no way to stop a match.
+pub fn Cart.step(c: Cart, b: Board, x: u8, y: u8, rnd: u64) -> Board {
+    let r = c.raw(b, x, y, rnd)
+    Board {
+        tick: b.tick + 1
+        p: (r[0] & 63).to_u32()
+        q: (r[1] & 63).to_u32()
+        s: cap(r[2])
+        t: cap(r[3])
+        marks: r[4] & ~c.walls
+    }
+}
+
+fn cap(x: u64) -> u32 { if x > MAX_SCORE.to_u64() { MAX_SCORE } else { x.to_u32() } }
+
+/// The random bits of one tick. The channel id seeds them, so every party can predict them.
+pub fn random(seed: [u8], tick: u32) -> u64 {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(seed)
+    w.push_u32_le(tick)
+    let h = world.codec.hash("wc/cart", w.view_of())
+    let x: u64 = 0
+    for i in 0..8u64 { x = x | h.b[i].to_u64() << i * 8 }
+    x
+}
+
+/// The rules of one match. `cart` is `None` for a `GEM1` map.
+pub struct Game { pub cart: Option<Cart> }
+
+pub fn load(map: [u8]) -> Game fails { world.codec.Reject } {
+    if map.len() == world.rules.MAP_LEN {
+        world.rules.check_map(map)?
+        return Game { cart: .None }
+    }
+    Game { cart: .Some(Cart.decode(map)?) }
+}
+
+/// Fails unless `map` is content a match can run on.
+pub fn check(map: [u8]) fails { world.codec.Reject } { let _ = load(map)? }
+
+/// The match world before its first tick. `map` must be the bytes `g` was loaded from.
+pub fn Game.begin(g: Game, seed: world.codec.Digest, map: [u8]) -> world.ecs.World fails { world.codec.Reject } {
+    let .Some(c) = g.cart else { return world.rules.begin(seed, map)? }
+    world.rules.setup(seed, c.tiles())?
+}
+
+/// Reads a board out of the match tables.
+pub fn board_of(w: world.ecs.World) -> Board fails { world.codec.Reject } {
+    let marks: u64 = 0
+    for e in w.each(world.schema.GEM) { marks = marks | bit(cell_of(w, world.schema.GEM, e)?) }
+    Board {
+        tick: world.rules.tick(w)?
+        p: cell_of(w, world.schema.PAWN, 1)?
+        q: cell_of(w, world.schema.PAWN, 2)?
+        s: world.rules.gems(w, 0)?
+        t: world.rules.gems(w, 1)?
+        marks
+    }
+}
+
+/// One tick of whichever rules this match uses.
+pub fn Game.step(g: Game, mut w: world.ecs.World, a: u8, b: u8) fails { world.codec.Reject } {
+    let .Some(c) = g.cart else { return world.rules.step(mut w, a, b)? }
+    if a > world.rules.RIGHT || b > world.rules.RIGHT { fail world.codec.Reject { why: .BadInput } }
+    if world.rules.finished(w)? { fail world.codec.Reject { why: .BadTick } }
+    let old = board_of(w)?
+    let new = c.step(old, a, b, random(w.row(world.schema.SEED, 0)?, old.tick))
+    w.events.clear()
+    w.enter(world.schema.S_STEER)
+    if new.p != old.p { w.put_words(world.schema.PAWN, 1, [new.p % 8, new.p / 8, 0])? }
+    if new.q != old.q { w.put_words(world.schema.PAWN, 2, [new.q % 8, new.q / 8, 1])? }
+    w.enter(world.schema.S_COLLECT)
+    if new.s != old.s { w.put_words(world.schema.PURSE, 1, [new.s])? }
+    if new.t != old.t { w.put_words(world.schema.PURSE, 2, [new.t])? }
+    for e in w.each(world.schema.GEM) {
+        if !has(new.marks, cell_of(w, world.schema.GEM, e)?) { w.despawn(e)? }
+    }
+    w.enter(world.schema.S_RESPAWN)
+    for i in 0..64u32 {
+        if !has(new.marks & ~old.marks, i) { continue }
+        let e = w.spawn()?
+        w.put_words(world.schema.GEM, e, [i % 8, i / 8])?
+    }
+    w.enter(world.schema.S_TICK)
+    w.put_words(world.schema.TICK, 0, [new.tick])?
+}
+
+fn cell_of(w: world.ecs.World, id: u16, e: u32) -> u32 fails { world.codec.Reject } {
+    w.word(id, e, 1)? * 8 + w.word(id, e, 0)?
+}

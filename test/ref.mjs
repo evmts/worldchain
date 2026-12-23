@@ -30,12 +30,14 @@ const EXPECTED_TYPES = [
   { id: 12, name: 'position', kind: 'component', placement: 'shared', size: 8 },
   { id: 13, name: 'score', kind: 'component', placement: 'shared', size: 12 },
   { id: 14, name: 'wallet', kind: 'component', placement: 'shared', size: 4 },
-  { id: 15, name: 'seat', kind: 'component', placement: 'shared', size: 4 },
+  { id: 15, name: 'seat', kind: 'component', placement: 'shared', size: 36 },
   { id: 16, name: 'bond', kind: 'component', placement: 'shared', size: 4 },
   { id: 17, name: 'record', kind: 'component', placement: 'shared', size: 12 },
+  { id: 18, name: 'access', kind: 'component', placement: 'shared', size: 60 },
   { id: 20, name: 'map', kind: 'content', placement: 'committed', size: 40 },
   { id: 21, name: 'avatar', kind: 'content', placement: 'committed', size: 40 },
   { id: 30, name: 'lease', kind: 'lease', placement: 'shared', size: 56 },
+  { id: 31, name: 'room', kind: 'lease', placement: 'shared', size: 448 },
   { id: 40, name: 'tick', kind: 'resource', placement: 'channel', size: 4 },
   { id: 41, name: 'quota', kind: 'resource', placement: 'channel', size: 4 },
   { id: 42, name: 'seed', kind: 'resource', placement: 'channel', size: 32 },
@@ -52,6 +54,7 @@ const EXPECTED_CHAIN_SYSTEMS = [
   { id: 1, name: 'found', spawns: true, writes: [2, 10, 11, 12, 13, 14] },
   { id: 2, name: 'clock', spawns: false, writes: [1] },
   { id: 3, name: 'expire', spawns: true, writes: [30, 15, 17] },
+  { id: 24, name: 'lapse', spawns: true, writes: [31] },
   { id: 4, name: 'auth', spawns: false, writes: [11] },
   { id: 5, name: 'join', spawns: true, writes: [10, 11, 12, 13, 14] },
   { id: 6, name: 'walk', spawns: false, writes: [12] },
@@ -60,6 +63,10 @@ const EXPECTED_CHAIN_SYSTEMS = [
   { id: 9, name: 'open', spawns: true, writes: [30, 15, 13] },
   { id: 10, name: 'settle', spawns: false, writes: [30, 15, 13, 17] },
   { id: 11, name: 'fault', spawns: false, writes: [30, 15, 16, 14, 17] },
+  { id: 20, name: 'access', spawns: false, writes: [18] },
+  { id: 21, name: 'grant', spawns: true, writes: [18] },
+  { id: 22, name: 'convene', spawns: true, writes: [31] },
+  { id: 23, name: 'checkpoint', spawns: false, writes: [31] },
 ];
 
 const EXPECTED_MATCH_SYSTEMS = [
@@ -116,7 +123,9 @@ export { u16, EXPECTED_TYPES, EXPECTED_CHAIN_SYSTEMS, EXPECTED_MATCH_SYSTEMS, SY
 export const roots = (bytes, realm) => decodeWorldIndependent(bytes, realm).roots;
 
 export const blockHash = (block) => h('wc/block', block.header, h('wc/txs', block.bytes.slice(block.header.length)));
-export const voteDigest = (chain, epoch, hash) => h('wc/vote', chain, u32(epoch), hash);
+/** A `nullify` covers only the view. The others also name a proposal: parent view and block hash. */
+export const voteDigest = (chain, kind, view, parent = 0, hash = null) =>
+  h(`wc/simplex/${['notarize', 'nullify', 'finalize'][kind]}`, chain, u32(view), ...(kind === 1 ? [] : [u32(parent), hash]));
 export const inputDigest = (id, base, head, action) => h('wc/input', id, u32(base), head, u8(action));
 export const tickDigest = (id, n, head, a, b, root) => h('wc/tick', id, u32(n), head, u8(a), u8(b), root);
 

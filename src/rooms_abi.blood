@@ -1,0 +1,195 @@
+/// Operations 110 to 125: rooms. `web/rooms.mjs` binds them.
+namespace world.room_abi
+
+const MAX: u64 = 16_777_216
+
+priv fn world_in(mut r: std.bytes.Reader) -> world.ecs.World fails { world.codec.Reject } {
+    let d = world.codec.blob(mut r, MAX)?
+    let b = std.bytes.Reader.new(d)
+    let w = world.ecs.World.decode(.Chain, world.schema.chain(), mut b)?
+    world.codec.done(b)?
+    w
+}
+
+priv fn terms_in(mut r: std.bytes.Reader) -> world.rooms.Terms fails { world.codec.Reject } {
+    let d = world.codec.blob(mut r, MAX)?
+    let b = std.bytes.Reader.new(d)
+    let t = world.rooms.Terms.read(mut b)?
+    world.codec.done(b)?
+    t
+}
+
+priv fn session_in(mut r: std.bytes.Reader) -> world.room_play.Session fails { world.codec.Reject } {
+    world.room_play.Session.decode(world.codec.blob(mut r, MAX)?)?
+}
+
+priv fn put_offer(mut w: std.bytes.Writer, o: world.room_play.Offer) {
+    world.codec.put_blob(mut w, o.terms.encode())
+    world.codec.put_blob(mut w, o.state)
+}
+
+priv fn put_draft(mut w: std.bytes.Writer, d: world.room_play.Draft) {
+    world.codec.put_blob(mut w, d.message)
+    w.push_bytes(d.digest.b)
+}
+
+priv fn put_consent(mut w: std.bytes.Writer, c: world.room_play.Consent) {
+    w.push_u32_le(c.index)
+    w.push_u32_le(c.serial)
+    w.push_bytes(c.digest.b)
+    w.push_u8(if c.fresh { 1 } else { 0 })
+}
+
+pub fn dispatch(op: u32, mut r: std.bytes.Reader, mut w: std.bytes.Writer) fails { world.codec.Reject } {
+    match op {
+        // room_draft(chain, world, parent, operator, members, content, salt, term, given) -> terms, state
+        110 => {
+            let chain = world.codec.digest(mut r)?
+            let x = world_in(mut r)?
+            let parent = world.codec.u32(mut r)?
+            let operator = world.codec.u32(mut r)?
+            let members = world.rooms.read_members(mut r)?
+            let content = world.codec.blob(mut r, MAX)?
+            let salt = world.codec.digest(mut r)?
+            let term = world.codec.u32(mut r)?
+            put_offer(mut w, world.room_play.draft(x, chain, parent, operator, members, content, salt, term, world.codec.blob(mut r, MAX)?)?)
+        }
+        // room_consent(chain, world, terms, content, salt, state, key) -> index, serial, digest, fresh
+        111 => {
+            let chain = world.codec.digest(mut r)?
+            let x = world_in(mut r)?
+            let t = terms_in(mut r)?
+            let content = world.codec.blob(mut r, MAX)?
+            let salt = world.codec.digest(mut r)?
+            let state = world.codec.blob(mut r, MAX)?
+            put_consent(mut w, world.room_play.consent(x, chain, t, content, salt, state, world.codec.digest(mut r)?)?)
+        }
+        // room_terms_tx(terms, one serial and signature per signer) -> tx
+        112 => {
+            let t = terms_in(mut r)?
+            let serials: Vec<u32> = []
+            let sigs: Vec<world.codec.Sig> = []
+            for _ in 0..world.codec.count(mut r, world.rooms.MAX_MEMBERS * 2 + 1)? {
+                serials.push(world.codec.u32(mut r)?)
+                sigs.push(world.codec.sig(mut r)?)
+            }
+            w.push_bytes(world.rooms.terms_tx(t, serials, sigs)?)
+        }
+        // room_start(world, room, content, salt, state) -> session
+        113 => {
+            let x = world_in(mut r)?
+            let room = world.codec.u32(mut r)?
+            let content = world.codec.blob(mut r, MAX)?
+            let salt = world.codec.digest(mut r)?
+            w.push_bytes(world.room_play.start(x, room, content, salt, world.codec.blob(mut r, MAX)?)?.encode())
+        }
+        // room_sync(final world, session) -> session
+        114 => {
+            let x = world_in(mut r)?
+            let s = session_in(mut r)?
+            s.sync(x)?
+            w.push_bytes(s.encode())
+        }
+        // room_input(session, key, input) -> message, digest to sign
+        115 => {
+            let s = session_in(mut r)?
+            let key = world.codec.digest(mut r)?
+            put_draft(mut w, s.input(key, world.codec.blob(mut r, MAX)?)?)
+        }
+        // room_step(session, operator key, given state) -> message, digest to sign
+        116 => {
+            let s = session_in(mut r)?
+            let key = world.codec.digest(mut r)?
+            put_draft(mut w, s.step(key, world.codec.blob(mut r, MAX)?)?)
+        }
+        // room_ack(session, key, last) -> message, digest to sign
+        117 => {
+            let s = session_in(mut r)?
+            let key = world.codec.digest(mut r)?
+            let last = world.codec.u8(mut r)?
+            if last > 1 { fail world.codec.Reject { why: .BadTag } }
+            put_draft(mut w, s.ack(key, last == 1)?)
+        }
+        // room_receive(session, signed message, given state) -> session
+        118 => {
+            let s = session_in(mut r)?
+            let message = world.codec.blob(mut r, MAX)?
+            s.receive(message, world.codec.blob(mut r, MAX)?)?
+            w.push_bytes(s.encode())
+        }
+        // room_proof(session) -> signed message
+        119 => w.push_bytes(session_in(mut r)?.proof_message()?)
+        // room_check_tx(session) -> tx
+        120 => w.push_bytes(session_in(mut r)?.check_tx()?)
+        // room_turn(chain, world, session, operator, members, salt, term, given) -> terms, state
+        121 => {
+            let chain = world.codec.digest(mut r)?
+            let x = world_in(mut r)?
+            let s = session_in(mut r)?
+            let operator = world.codec.u32(mut r)?
+            let members = world.rooms.read_members(mut r)?
+            let salt = world.codec.digest(mut r)?
+            let term = world.codec.u32(mut r)?
+            put_offer(mut w, s.turn(x, chain, operator, members, salt, term, world.codec.blob(mut r, MAX)?)?)
+        }
+        // room_turn_consent(chain, world, session, terms, salt, state, key, given) -> session, index, serial, digest, fresh
+        122 => {
+            let chain = world.codec.digest(mut r)?
+            let x = world_in(mut r)?
+            let s = session_in(mut r)?
+            let t = terms_in(mut r)?
+            let salt = world.codec.digest(mut r)?
+            let state = world.codec.blob(mut r, MAX)?
+            let key = world.codec.digest(mut r)?
+            let c = s.consent(x, chain, t, salt, state, key, world.codec.blob(mut r, MAX)?)?
+            world.codec.put_blob(mut w, s.encode())
+            put_consent(mut w, c)
+        }
+        // room_view(session) -> room, row, seq, commitment, agreed, closing, hold, bits of seats that
+        //   signed this state, newest proven seq, whether that proof closes, state, content,
+        //   (seat, input) per waiting input
+        123 => {
+            let s = session_in(mut r)?
+            w.push_u32_le(s.room)
+            world.codec.put_blob(mut w, s.row.encode())
+            w.push_u32_le(s.seq)
+            w.push_bytes(s.head().b)
+            w.push_u8(if s.agreed() { 1 } else { 0 })
+            w.push_u8(if s.closing() { 1 } else { 0 })
+            w.push_u32_le(s.hold)
+            let acked: u8 = 0
+            for a in s.acks {
+                if !a.last { acked = acked | 1u8 << a.seat }
+            }
+            w.push_u8(acked)
+            let proven: u32 = 0
+            let closed = false
+            if s.proof is .Some(p) {
+                proven = p.seq
+                closed = p.last
+            }
+            w.push_u32_le(proven)
+            w.push_u8(if closed { 1 } else { 0 })
+            world.codec.put_blob(mut w, s.state)
+            world.codec.put_blob(mut w, s.content)
+            let (_, agreed_state) = s.base()?
+            world.codec.put_blob(mut w, agreed_state)
+            w.push_u32_le(s.queue.len().to_u32())
+            for q in s.queue {
+                w.push_u8(q.seat)
+                world.codec.put_blob(mut w, q.data)
+            }
+        }
+        // room_find(world, terms) -> room
+        124 => {
+            let x = world_in(mut r)?
+            let t = terms_in(mut r)?
+            let id = if t.room == 0 { t.digest() } else { t.id }
+            let .Some(e) = world.rooms.find(x, id) else { fail world.codec.Reject { why: .NoChannel } }
+            w.push_u32_le(e)
+        }
+        // room_content(bytes). Refuses content no room can run on.
+        125 => world.room_play.check_content(world.codec.blob(mut r, MAX)?)?
+        _ => fail world.codec.Reject { why: .UnknownOp }
+    }
+}

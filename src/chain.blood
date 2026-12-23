@@ -28,17 +28,28 @@ pub const POST_BOND: u8 = 4
 pub const OPEN: u8 = 5
 pub const SETTLE: u8 = 6
 pub const FAULT: u8 = 7
+// Signed by an account's root key only. See `world.wallet`.
+pub const AUTHORIZE: u8 = 16
+pub const REVOKE: u8 = 17
+// Rooms. Like openings, these carry their own proof. See `world.rooms`.
+pub const ROOM_TERMS: u8 = 32
+pub const ROOM_CHECK: u8 = 33
+/// Added to a kind when an access key signed. On `OPEN` and `ROOM_TERMS` it marks a body that
+/// names access keys.
+pub const DELEGATED: u8 = 128
 
 pub struct Grant { pub key: world.codec.Digest, pub name: Vec<u8>, pub credits: u32 }
 
 /// Everything that identifies a network. Its hash is the chain id, so a different artifact,
-/// registry or validator set is a different chain.
+/// registry, consensus or validator set is a different chain.
 pub struct Genesis {
     pub name: Vec<u8>
     /// SHA-256 of `world.wasm`. Hosts check it before running the module, because code cannot
     /// check its own digest.
     pub artifact: world.codec.Digest
     pub registry: world.codec.Digest
+    /// `world.consensus.VERSION`. Blocks and votes of another version have no meaning here.
+    pub consensus: u32 = world.consensus.VERSION
     pub epoch_ms: u32
     pub validators: Vec<world.codec.Digest>
     pub grants: Vec<Grant>
@@ -49,6 +60,7 @@ pub fn Genesis.decode(d: [u8]) -> Genesis fails { world.codec.Reject } {
     let name = world.codec.blob(mut r, 32)?
     let artifact = world.codec.digest(mut r)?
     let registry = world.codec.digest(mut r)?
+    let consensus = world.codec.u32(mut r)?
     let epoch_ms = world.codec.u32(mut r)?
     let validators: Vec<world.codec.Digest> = []
     for _ in 0..world.codec.count(mut r, 32)? {
@@ -64,8 +76,8 @@ pub fn Genesis.decode(d: [u8]) -> Genesis fails { world.codec.Reject } {
     }
     world.codec.done(r)?
     if validators.is_empty() || epoch_ms == 0 { fail world.codec.Reject { why: .BadGenesis } }
-    if registry != world.schema.registry() { fail world.codec.Reject { why: .BadGenesis } }
-    Genesis { name: move name, artifact, registry, epoch_ms, validators: move validators, grants: move grants }
+    if registry != world.schema.registry() || consensus != world.consensus.VERSION { fail world.codec.Reject { why: .BadGenesis } }
+    Genesis { name: move name, artifact, registry, consensus, epoch_ms, validators: move validators, grants: move grants }
 }
 
 pub fn chain_id(genesis: [u8]) -> world.codec.Digest { world.codec.hash("wc/genesis", genesis) }
@@ -104,7 +116,7 @@ fn name16(mut r: std.bytes.Reader) -> Vec<u8> fails { world.codec.Reject } {
 
 /// Creates a player in the lobby. The active system must be `found` or `join`.
 fn found(mut w: world.ecs.World, key: world.codec.Digest, name: Vec<u8>, credits: u32) fails { world.codec.Reject } {
-    if find(w, key) is .Some(_) { fail world.codec.Reject { why: .Taken } }
+    if find(w, key) is .Some(_) || world.wallet.by_key(w, key) is .Some(_) { fail world.codec.Reject { why: .Taken } }
     if w.each(world.schema.IDENTITY).len() >= MAX_PLAYERS { fail world.codec.Reject { why: .Full } }
     let e = w.spawn()?
     let id: Vec<u8> = std.slice.to_vec(key.b[..])
@@ -126,6 +138,16 @@ pub fn find(w: world.ecs.World, key: world.codec.Digest) -> Option<u32> {
 pub fn key_of(w: world.ecs.World, e: u32) -> world.codec.Digest fails { world.codec.Reject } {
     let r = std.bytes.Reader.new(w.row(world.schema.IDENTITY, e)?)
     world.codec.digest(mut r)?
+}
+
+/// The key that plays for a locked seat. Opening pins it, so revoking or outliving an access key
+/// cannot undo the moves it signed.
+pub fn seat_key(w: world.ecs.World, e: u32) -> world.codec.Digest fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(w.row(world.schema.SEAT, e)?)
+    let _ = world.codec.u32(mut r)?
+    let key = world.codec.digest(mut r)?
+    world.codec.done(r)?
+    key
 }
 
 /// The digest in a content row.
@@ -246,10 +268,13 @@ pub fn check_bond_coverage(w: world.ecs.World) fails { world.codec.Reject } {
     }
 }
 
-/// Enforces chain-wide credit conservation and lease bond coverage after a transition.
+/// Enforces chain-wide credit conservation, lease bond coverage, owned access keys and
+/// well-formed rooms after a transition.
 pub fn check_invariants(w: world.ecs.World) fails { world.codec.Reject } {
     check_conservation(w)?
     check_bond_coverage(w)?
+    world.wallet.check(w)?
+    world.rooms.check(w)?
 }
 
 fn has_u16(xs: [u16], x: u16) -> bool {
@@ -374,26 +399,38 @@ fn frame_systems(parent: world.ecs.World, h: u32, txs: Vec<Vec<u8>>) -> Vec<u16>
             break
         }
     }
+    if world.rooms.any_due(parent, h)? { out.push(world.schema.S_LAPSE) }
     for t in txs {
         if t.is_empty() { fail world.codec.Reject { why: .Truncated } }
-        let kind = t[0]
+        let delegated = t[0] >= DELEGATED
+        let kind = t[0] & 127
+        let gate = if delegated { world.schema.S_ACCESS } else { world.schema.S_AUTH }
         if kind == JOIN {
             push_unique_u16(mut out, world.schema.S_JOIN)
         } else if kind == WALK {
-            push_unique_u16(mut out, world.schema.S_AUTH)
+            push_unique_u16(mut out, gate)
             push_unique_u16(mut out, world.schema.S_WALK)
         } else if kind == PUBLISH {
-            push_unique_u16(mut out, world.schema.S_AUTH)
+            push_unique_u16(mut out, gate)
             push_unique_u16(mut out, world.schema.S_PUBLISH)
         } else if kind == POST_BOND {
-            push_unique_u16(mut out, world.schema.S_AUTH)
+            push_unique_u16(mut out, gate)
             push_unique_u16(mut out, world.schema.S_BOND)
+        } else if kind == AUTHORIZE || kind == REVOKE {
+            push_unique_u16(mut out, world.schema.S_AUTH)
+            push_unique_u16(mut out, world.schema.S_GRANT)
         } else if kind == OPEN {
+            if delegated { push_unique_u16(mut out, world.schema.S_ACCESS) }
             push_unique_u16(mut out, world.schema.S_OPEN)
         } else if kind == SETTLE {
             push_unique_u16(mut out, world.schema.S_SETTLE)
         } else if kind == FAULT {
             push_unique_u16(mut out, world.schema.S_FAULT)
+        } else if kind == ROOM_TERMS {
+            if delegated { push_unique_u16(mut out, world.schema.S_ACCESS) }
+            push_unique_u16(mut out, world.schema.S_CONVENE)
+        } else if kind == ROOM_CHECK {
+            push_unique_u16(mut out, world.schema.S_CHECKPOINT)
         } else {
             fail world.codec.Reject { why: .BadTag }
         }
@@ -401,7 +438,7 @@ fn frame_systems(parent: world.ecs.World, h: u32, txs: Vec<Vec<u8>>) -> Vec<u16>
     out
 }
 
-/// Runs a frame: clock, expiry, then each transaction's system in block order. A refused
+/// Runs a frame: clock, expiry of leases and rooms, then each transaction's system in block order. A refused
 /// transaction fails the frame, so a block holds only transactions that apply.
 pub fn frame(mut w: world.ecs.World, chain: world.codec.Digest, height: u32, txs: Vec<Vec<u8>>) fails { world.codec.Reject } {
     if txs.len() > MAX_TXS { fail world.codec.Reject { why: .TooLong } }
@@ -433,12 +470,14 @@ pub fn begin_frame(mut w: world.ecs.World, height: u32) fails { world.codec.Reje
         }
         w.despawn(e)?
     }
-    w.enter(0)
-    if expired_any {
-        check_events(w, 0, [world.schema.S_CLOCK, world.schema.S_EXPIRE])?
-    } else {
-        check_events(w, 0, [world.schema.S_CLOCK])?
+    let ran: Vec<u16> = [world.schema.S_CLOCK]
+    if expired_any { ran.push(world.schema.S_EXPIRE) }
+    if world.rooms.any_due(w, height)? {
+        world.rooms.lapse(mut w, height)?
+        ran.push(world.schema.S_LAPSE)
     }
+    w.enter(0)
+    check_events(w, 0, ran.view_of())?
     check_invariants(w)?
 }
 
@@ -478,18 +517,32 @@ pub fn witness_tx(kind: u8, body: [u8]) -> Vec<u8> {
 pub fn apply(mut w: world.ecs.World, chain: world.codec.Digest, tx: [u8]) fails { world.codec.Reject } {
     if tx.len() > MAX_TX { fail world.codec.Reject { why: .TooLong } }
     let r = std.bytes.Reader.new(tx)
-    let kind = world.codec.u8(mut r)?
+    let tag = world.codec.u8(mut r)?
     let key = world.codec.digest(mut r)?
     let nonce = world.codec.u32(mut r)?
     let body = world.codec.blob(mut r, MAX_TX)?
     let sig = world.codec.sig(mut r)?
     world.codec.done(r)?
-    if kind == 0 || kind > FAULT { fail world.codec.Reject { why: .BadTag } }
-    let ev_start = w.events.len()
-    if kind >= OPEN {
+    let delegated = tag >= DELEGATED
+    let kind = tag & 127
+    if kind == ROOM_TERMS || kind == ROOM_CHECK {
         if key != world.codec.Digest.zero() || nonce != 0 || sig != world.codec.Sig.zero() { fail world.codec.Reject { why: .BadTag } }
+        return room(mut w, chain, kind, body, delegated)?
+    }
+    if kind == 0 || kind > FAULT && kind != AUTHORIZE && kind != REVOKE { fail world.codec.Reject { why: .BadTag } }
+    let ev_start = w.events.len()
+    if kind >= OPEN && kind <= FAULT {
+        if key != world.codec.Digest.zero() || nonce != 0 || sig != world.codec.Sig.zero() { fail world.codec.Reject { why: .BadTag } }
+        if delegated {
+            if kind != OPEN { fail world.codec.Reject { why: .BadTag } }
+            open(mut w, chain, body, true)?
+            w.enter(0)
+            check_events(w, ev_start, [world.schema.S_ACCESS, world.schema.S_OPEN])?
+            check_invariants(w)?
+            return
+        }
         let sys: u16 = if kind == OPEN {
-            open(mut w, chain, body)?
+            open(mut w, chain, body, false)?
             world.schema.S_OPEN
         } else if kind == SETTLE {
             settle(mut w, body)?
@@ -503,8 +556,17 @@ pub fn apply(mut w: world.ecs.World, chain: world.codec.Digest, tx: [u8]) fails 
         check_invariants(w)?
         return
     }
-    if !world.codec.verify(key, tx_digest(chain, kind, key, nonce, body), sig) { fail world.codec.Reject { why: .BadSignature } }
     let b = std.bytes.Reader.new(body)
+    if delegated {
+        let account = world.wallet.admit(mut w, chain, kind, key, nonce, body, sig)?
+        let sys = act(mut w, chain, account, kind, nonce, mut b)?
+        world.codec.done(b)?
+        w.enter(0)
+        check_events(w, ev_start, [world.schema.S_ACCESS, sys])?
+        check_invariants(w)?
+        return
+    }
+    if !world.codec.verify(key, tx_digest(chain, kind, key, nonce, body), sig) { fail world.codec.Reject { why: .BadSignature } }
     if kind == JOIN {
         if nonce != 0 { fail world.codec.Reject { why: .WrongNonce } }
         w.enter(world.schema.S_JOIN)
@@ -521,20 +583,52 @@ pub fn apply(mut w: world.ecs.World, chain: world.codec.Digest, tx: [u8]) fails 
     let next_nonce = nonce.checked_add(1) ?? fail world.codec.Reject { why: .WrongNonce }
     w.enter(world.schema.S_AUTH)
     w.put_words(world.schema.NONCE, e, [next_nonce])?
-    let sys: u16 = if kind == WALK {
+    let sys = act(mut w, chain, e, kind, nonce, mut b)?
+    world.codec.done(b)?
+    w.enter(0)
+    check_events(w, ev_start, [world.schema.S_AUTH, sys])?
+    check_invariants(w)?
+}
+
+/// Runs a room transaction. Its body holds every signature it needs.
+fn room(mut w: world.ecs.World, chain: world.codec.Digest, kind: u8, body: [u8], delegated: bool) fails { world.codec.Reject } {
+    let start = w.events.len()
+    let ran: Vec<u16> = []
+    if kind == ROOM_TERMS {
+        world.rooms.convene(mut w, chain, body, delegated)?
+        ran.push(world.schema.S_CONVENE)
+        if delegated { ran.push(world.schema.S_ACCESS) }
+    } else {
+        if delegated { fail world.codec.Reject { why: .BadTag } }
+        world.rooms.record(mut w, body)?
+        ran.push(world.schema.S_CHECKPOINT)
+    }
+    w.enter(0)
+    check_events(w, start, ran.view_of())?
+    check_invariants(w)?
+}
+
+/// Runs an account's transaction and returns the system it ran in. The caller has checked who
+/// signed. `world.wallet.admit` refuses the kinds that only a root may sign.
+fn act(mut w: world.ecs.World, chain: world.codec.Digest, e: u32, kind: u8, nonce: u32, mut b: std.bytes.Reader) -> u16 fails { world.codec.Reject } {
+    if kind == WALK {
         walk(mut w, e, mut b)?
         world.schema.S_WALK
     } else if kind == PUBLISH {
         publish(mut w, e, mut b)?
         world.schema.S_PUBLISH
-    } else {
+    } else if kind == POST_BOND {
         post_bond(mut w, e, mut b)?
         world.schema.S_BOND
+    } else if kind == AUTHORIZE {
+        world.wallet.authorize(mut w, chain, e, nonce, mut b)?
+        world.schema.S_GRANT
+    } else if kind == REVOKE {
+        world.wallet.revoke(mut w, e, mut b)?
+        world.schema.S_GRANT
+    } else {
+        fail world.codec.Reject { why: .BadTag }
     }
-    world.codec.done(b)?
-    w.enter(0)
-    check_events(w, ev_start, [world.schema.S_AUTH, sys])?
-    check_invariants(w)?
 }
 
 /// One step in the lobby. Body: direction, as in a match.
@@ -573,7 +667,7 @@ fn publish(mut w: world.ecs.World, e: u32, mut b: std.bytes.Reader) fails { worl
     if kind == 1 {
         w.put(world.schema.AVATAR, e, move row)?
     } else {
-        if len.to_u64() != world.rules.MAP_LEN { fail world.codec.Reject { why: .BadMap } }
+        if !world.game.good_len(len.to_u64()) { fail world.codec.Reject { why: .BadMap } }
         if w.each(world.schema.MAP).len() >= MAX_MAPS { fail world.codec.Reject { why: .Full } }
         let m = w.spawn()?
         w.put(world.schema.MAP, m, move row)?
@@ -608,7 +702,7 @@ pub fn check_open(w: world.ecs.World, chain: world.codec.Digest, o: world.channe
         let _ = o.games[i].checked_add(1) ?? fail world.codec.Reject { why: .OutOfBounds }
     }
     if !w.has(world.schema.MAP, o.map)
-        || w.word(world.schema.MAP, o.map, 0)? != world.rules.MAP_LEN.to_u32()
+        || !world.game.good_len(w.word(world.schema.MAP, o.map, 0)?.to_u64())
         || content_of(w, world.schema.MAP, o.map)? != o.map_digest {
         fail world.codec.Reject { why: .BadMap }
     }
@@ -626,23 +720,36 @@ pub fn check_open(w: world.ecs.World, chain: world.codec.Digest, o: world.channe
 }
 
 /// Locks both seats at once. Body: the opening, then signatures by seat 0, seat 1 and the hub.
-fn open(mut w: world.ecs.World, chain: world.codec.Digest, body: [u8]) fails { world.codec.Reject } {
+/// If an access key signed for a seat, two grant serials precede the signatures, 0 for a root.
+/// The hub signs with its root.
+fn open(mut w: world.ecs.World, chain: world.codec.Digest, body: [u8], delegated: bool) fails { world.codec.Reject } {
     let r = std.bytes.Reader.new(body)
     let o = world.channel.Open.read(mut r)?
     let id = o.id()
-    check_open(w, chain, o)?
-    for e in [o.seats[0], o.seats[1], o.hub] {
-        if !world.codec.verify(key_of(w, e)?, id, world.codec.sig(mut r)?) { fail world.codec.Reject { why: .BadSignature } }
+    let serials: [u32; 2] = [0, 0]
+    if delegated {
+        for i in 0..2u64 { serials[i] = world.codec.u32(mut r)? }
+        if serials[0] == 0 && serials[1] == 0 { fail world.codec.Reject { why: .BadTag } }
     }
+    check_open(w, chain, o)?
+    let keys = [world.codec.Digest.zero(), world.codec.Digest.zero()]
+    for i in 0..2u64 { keys[i] = world.wallet.seat_signer(w, id, o.seats[i], serials[i], world.codec.sig(mut r)?)? }
+    if !world.codec.verify(key_of(w, o.hub)?, id, world.codec.sig(mut r)?) { fail world.codec.Reject { why: .BadSignature } }
     world.codec.done(r)?
     let deadline = height(w)?.checked_add(LEASE_BLOCKS) ?? fail world.codec.Reject { why: .OutOfBounds }
+    for i in 0..2u64 {
+        if serials[i] != 0 { world.wallet.charge_open(mut w, o.seats[i], serials[i])? }
+    }
     w.enter(world.schema.S_OPEN)
     let e = w.spawn()?
     put_lease(mut w, e, Lease { id, hub: o.hub, seats: o.seats, map: o.map, deadline, status: LIVE })?
     for i in 0..2u64 {
         let s = o.seats[i]
         let next_games = o.games[i].checked_add(1) ?? fail world.codec.Reject { why: .OutOfBounds }
-        w.put_words(world.schema.SEAT, s, [e])?
+        let seat: Vec<u8> = []
+        seat.push_u32_le(e)
+        seat.push_bytes(keys[i].b)
+        w.put(world.schema.SEAT, s, move seat)?
         w.put_words(world.schema.SCORE, s, [w.word(world.schema.SCORE, s, 0)?, w.word(world.schema.SCORE, s, 1)?, next_games])?
     }
 }
@@ -654,7 +761,7 @@ fn settle(mut w: world.ecs.World, body: [u8]) fails { world.codec.Reject } {
     let l = lease_of(w, s.lease)?
     if l.status != LIVE || height(w)? >= l.deadline { fail world.codec.Reject { why: .NoChannel } }
     check_content(w.row(world.schema.MAP, l.map)?, s.map)?
-    let run = world.channel.judge(l.id, key_of(w, l.hub)?, [key_of(w, l.seats[0])?, key_of(w, l.seats[1])?], s)?
+    let run = world.channel.judge(l.id, key_of(w, l.hub)?, [seat_key(w, l.seats[0])?, seat_key(w, l.seats[1])?], s)?
     let got = [world.rules.gems(run.world, 0)?, world.rules.gems(run.world, 1)?]
     w.enter(world.schema.S_SETTLE)
     for i in 0..2u64 {
@@ -696,6 +803,7 @@ fn fault(mut w: world.ecs.World, body: [u8]) fails { world.codec.Reject } {
 pub struct Block {
     pub chain: world.codec.Digest
     pub height: u32
+    /// The consensus view it was proposed in.
     pub epoch: u32
     pub parent: world.codec.Digest
     pub proposer: u8

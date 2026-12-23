@@ -1,0 +1,214 @@
+/// Player-local prediction. The first checkpoint is always the last verified
+/// world. No predicted state or action is an input to channel certification.
+namespace world.rollback
+
+pub const MAX_LEAD: u32 = world.channel.LAG + 1
+
+struct Frame {
+    actions: [u8; 2]
+    world: world.ecs.World
+}
+
+struct State {
+    map: Vec<u8>
+    head: world.codec.Digest
+    seat: u8
+    window: u32
+    confirmed: u32
+    remote: u8
+    frames: Vec<Frame>
+    // Pending offers have signatures on real heads. Drafts do not.
+    pending: Vec<world.channel.Offer>
+    drafts: Vec<u8>
+    sampled: u8
+    closed: bool
+    rollbacks: u32
+    replayed: u32
+    max_depth: u32
+    last_depth: u32
+    dropped: u32
+    stalls: u32
+    packets: u32
+    network_dropped: u32
+}
+
+fn check_window(window: u32) fails { world.codec.Reject } {
+    if window == 0 || window > MAX_LEAD { fail world.codec.Reject { why: .OutOfBounds } }
+}
+
+fn State.new(s: world.channel.Session, seat: u8, window: u32) -> State fails { world.codec.Reject } {
+    check_window(window)?
+    if seat > 1 { fail world.codec.Reject { why: .BadInput } }
+    let n = s.run.n()
+    let remote = if n == 0 { 0u8 } else { s.run.log[s.run.log.len() - 1 - seat.to_u64()] & 7 }
+    State {
+        map: s.map.clone(), head: s.run.head(), seat, window, confirmed: n, remote
+        frames: [Frame { actions: [0, 0], world: s.run.world.clone() }]
+        pending: [], drafts: [], sampled: 0, closed: n == world.rules.TICKS
+        rollbacks: 0, replayed: 0, max_depth: 0, last_depth: 0
+        dropped: 0, stalls: 0, packets: 0, network_dropped: 0
+    }
+}
+
+fn State.lead(p: State) -> u32 { (p.frames.len() - 1).to_u32() }
+
+fn State.length(p: State) -> u32 { (p.pending.len() + p.drafts.len()).to_u32() }
+
+fn State.limit(p: State) -> u32 {
+    let left = world.rules.TICKS - p.confirmed
+    if left < p.window { left } else { p.window }
+}
+
+fn State.require_session(p: State, s: world.channel.Session) fails { world.codec.Reject } {
+    if !std.slice.eq(p.map, s.map) || s.run.n() != p.confirmed || s.run.head() != p.head { fail world.codec.Reject { why: .BadLog } }
+}
+
+fn State.forecast(p: State, offset: u64) -> [u8; 2] {
+    // Assume the peer repeats its last confirmed input. Consume local inputs
+    // only once, in wire order, then predict neutral input for the local seat.
+    let local = if offset < p.pending.len() {
+        p.pending[offset].action
+    } else if offset < p.length().to_u64() {
+        p.drafts[offset - p.pending.len()]
+    } else { 0u8 }
+    if p.seat == 0 { [local, p.remote] } else { [p.remote, local] }
+}
+
+fn State.append(mut p: State, actions: [u8; 2]) fails { world.codec.Reject } {
+    let w = p.frames[p.frames.len() - 1].world.clone()
+    world.game.load(p.map)?.step(mut w, actions[0], actions[1])?
+    p.frames.push(Frame { actions, world: move w })
+}
+
+fn State.trim(mut p: State, depth: u32) fails { world.codec.Reject } {
+    while p.lead() > depth {
+        let _ = p.frames.remove(p.frames.len() - 1) ?? fail world.codec.Reject { why: .BadLog }
+    }
+}
+
+/// Keep the matching prefix and replay the suffix from its last checkpoint.
+/// A freshly sampled action can replace a previously predicted idle frame.
+fn State.project(mut p: State, previous: u32) fails { world.codec.Reject } {
+    let target = if previous > p.length() { previous } else { p.length() }
+    if target > p.limit() { target = p.limit() }
+    p.trim(target)?
+    for i in 0..p.lead().to_u64() {
+        if p.frames[i + 1].actions != p.forecast(i) {
+            p.trim(i.to_u32())?
+            break
+        }
+    }
+    while p.lead() < target { p.append(p.forecast(p.lead().to_u64()))? }
+}
+
+fn State.advance(mut p: State) fails { world.codec.Reject } {
+    if p.closed { return }
+    p.sampled = 0
+    if p.lead() >= p.limit() {
+        p.stalls += 1
+        return
+    }
+    p.append(p.forecast(p.lead().to_u64()))?
+}
+
+/// Ask the wallet for only the first unbound draft. A promise may resolve
+/// after the hub has moved on, so completion carries its original base.
+fn State.request(p: State) -> u8 {
+    if p.closed || p.drafts.is_empty() || p.pending.view_of().any({ o => o.base == p.confirmed }) { return 0 }
+    p.drafts[0]
+}
+
+fn State.input(mut p: State, action: u8) fails { world.codec.Reject } {
+    if p.closed { return }
+    if action == 0 || action > world.rules.RIGHT { fail world.codec.Reject { why: .BadInput } }
+    // Repeated keydown events within a sample are a single input.
+    if p.sampled == action { return }
+    p.sampled = action
+    if p.length() >= p.limit() {
+        p.dropped += 1
+        return
+    }
+    p.drafts.push(action)
+    p.project(p.lead())?
+}
+
+/// Admit a wallet response under the same signature and lag checks as the
+/// receiving hub. A late signature is never rebound to a more recent head.
+fn State.signed(mut p: State, mut s: world.channel.Session, base: u32, action: u8, sig: world.codec.Sig) -> bool fails { world.codec.Reject } {
+    p.require_session(s)?
+    if p.closed { return false }
+    if action == 0 || action != p.request() || base > p.confirmed || p.pending.view_of().any({ o => o.base >= base }) {
+        fail world.codec.Reject { why: .BadInput }
+    }
+    if p.confirmed - base > world.channel.LAG || base < s.run.floor[p.seat.to_u64()] {
+        let _ = p.drafts.remove(0) ?? fail world.codec.Reject { why: .BadInput }
+        p.dropped += 1
+        p.project(p.lead())?
+        return false
+    }
+    s.offer(p.seat, base, action, sig)?
+    let _ = p.drafts.remove(0) ?? fail world.codec.Reject { why: .BadInput }
+    p.pending.push(world.channel.Offer { base, action, sig })
+    true
+}
+
+fn State.cancel_drafts(mut p: State) fails { world.codec.Reject } {
+    p.dropped += p.drafts.len().to_u32()
+    p.drafts.clear()
+    p.sampled = 0
+    p.project(p.lead())?
+}
+
+fn State.close(mut p: State) fails { world.codec.Reject } {
+    p.closed = true
+    p.dropped += p.length()
+    p.pending.clear()
+    p.drafts.clear()
+    p.trim(0)?
+}
+
+/// The session has already committed the signed tick and checked every
+/// signature and state root. Bind the correction to this exact prior head.
+fn State.confirm(mut p: State, s: world.channel.Session) fails { world.codec.Reject } {
+    if !std.slice.eq(p.map, s.map) || p.closed || s.run.n() != p.confirmed + 1 || s.run.heads[p.confirmed.to_u64()] != p.head {
+        fail world.codec.Reject { why: .BadTick }
+    }
+    let at = p.confirmed.to_u64() * 2
+    let pair = [s.run.log[at] & 7, s.run.log[at + 1] & 7]
+    let depth = p.lead()
+    if depth == 0 {
+        p.frames[0] = Frame { actions: pair, world: s.run.world.clone() }
+    } else {
+        if p.frames[1].actions != pair {
+            // Restore the world immediately before the mismatch. Replay the
+            // authoritative inputs even when a collision hid the difference.
+            p.trim(0)?
+            p.append(pair)?
+            p.rollbacks += 1
+            p.last_depth = depth
+            if depth > p.max_depth { p.max_depth = depth }
+            p.replayed += depth
+        }
+        let _ = p.frames.remove(0) ?? fail world.codec.Reject { why: .BadLog }
+        if p.frames[0].world.root() != s.run.world.root() { fail world.codec.Reject { why: .Diverged } }
+    }
+    let seat = p.seat.to_u64()
+    p.remote = pair[1 - seat]
+    p.confirmed = s.run.n()
+    p.head = s.run.head()
+    p.sampled = 0
+    let code = s.run.log[at + seat]
+    let floor = s.run.floor[seat]
+    let old = std.mem.take(mut p.pending)
+    for o in old {
+        if code != 0 && o.base == floor - 1 && o.action == pair[seat] { continue }
+        if o.base < floor || p.confirmed - o.base > world.channel.LAG {
+            p.dropped += 1
+        } else { p.pending.push(o.clone()) }
+    }
+    if p.confirmed == world.rules.TICKS {
+        p.close()?
+        return
+    }
+    p.project(if depth == 0 { 0 } else { depth - 1 })?
+}

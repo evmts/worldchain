@@ -1,0 +1,48 @@
+namespace world.studio
+
+test "every template builds, warns of nothing and survives the editor unchanged" {
+    let all = templates()
+    assert all.len() == 6
+    for s in all {
+        assert problems(s).is_empty()
+        let bytes = s.compile()
+        let d = Draft.open(bytes)?
+        assert d.now.compile() == bytes
+        assert Draft.decode(d.encode())?.encode() == d.encode()
+        d.edit([5])?
+        assert d.undo.is_empty()
+    }
+}
+
+test "undo and redo walk the same steps, and undo keeps the newest 64" {
+    let d = Draft.open(templates()[0].compile())?
+    for i in 1..=70u8 { d.edit([4, i, 1])? }
+    assert d.undo.len() == UNDO && d.now.version == 256 + 70
+    for _ in 0..80u64 { d.edit([6])? }
+    assert d.now.version == 256 + 6 && d.redo.len() == UNDO
+    for _ in 0..80u64 { d.edit([7])? }
+    assert d.now.version == 256 + 70 && d.redo.is_empty()
+}
+
+test "a malformed command changes nothing and names its fault" {
+    let d = Draft.open(templates()[0].compile())?
+    let before = d.encode()
+    for bad in [[0u8, 0, 0], [9, 0, 0], [6, 0, 0], [2, 9, 0], [5, 1, 1]] {
+        let refused = try { d.edit(bad)?; false } catch { world.codec.Reject { .. } => true }
+        assert refused && d.encode() == before
+    }
+}
+
+test "the opponent only makes legal moves and never changes its mind" (seed: u64) {
+    let x = seed * 104729 + 1
+    for s in templates() {
+        let c = world.game.Cart.decode(s.compile())?
+        let b = c.start()
+        for _ in 0..world.game.TICKS {
+            x = (x * 48271) % 2147483647
+            let a = suggest(c, b, 0)
+            assert a <= 4 && suggest(c, b, 0) == a
+            b = c.step(b, a, (x % 5).to_u8(), x)
+        }
+    }
+}

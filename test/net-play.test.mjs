@@ -39,6 +39,6 @@ test('lobby, match, settlement, and an audit from genesis', { timeout: 45_000 },
   const certs = new Journal(path.join(net.dir, 'validator-0', 'journal.bin')).certs;
   const replay = audit(net.engine, net.genesis, certs);
   const last = parseCertified(certs.at(-1));
-  assert.equal(replay.tipHeight, last.height);
-  assert.deepEqual(ref.roots(replay.tip).state, last.state);
+  assert.equal(replay.height, last.height);
+  assert.deepEqual(ref.roots(replay.final).state, last.state);
 }));

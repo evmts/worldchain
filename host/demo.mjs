@@ -31,6 +31,6 @@ try {
 }
 if (!stopping) {
   console.log(`\nartifact ${hex(parseGenesis(net.genesis).artifact)}\nchain    ${hex(net.engine.nodeView(net.engine.nodeNew(net.genesis)).chain)}`);
-  console.log(`\nOpen ${net.hub} in two browser profiles, join in each, then choose Find match in both.`);
+  console.log(`\nOpen ${net.hub.replace('127.0.0.1','localhost')} to play or create a game with a passkey.`);
   console.log(`Or let them play themselves: ${net.hub}/#auto=ann and ${net.hub}/#auto=bob`);
 }

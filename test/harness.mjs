@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { hex } from '../web/world.mjs';
-import { Client, greedy } from '../web/client.mjs';
+import { Client, bot } from '../web/client.mjs';
 import { kill, launch, prepare } from '../host/network.mjs';
 
 export const EPOCH = 100, TICK = 25;
@@ -44,7 +44,10 @@ export async function boot(port, f, { epochMs = EPOCH, tickMs = TICK } = {}) {
   }
 }
 
-export const play = (...cs) => { const t = setInterval(() => cs.forEach((c) => { const m = c.match; if (m) { const a = greedy(m.view, m.seat); if (a) c.act(a); } }), 8); return () => clearInterval(t); };
+export const play = (...cs) => {
+  const timer = setInterval(()=>cs.forEach(bot),8);
+  return ()=>clearInterval(timer);
+};
 export const matched = async (a, b) => { await until('the map', () => a.final.maps.length && b.final.maps.length); await Promise.all([a.queue(), b.queue()]); await until('a match', () => a.match && b.match); };
 export const settledState = async (net, view, c) => {
   // Every replica that is up reports the same root at the same final height.

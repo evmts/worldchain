@@ -14,7 +14,7 @@
 
 [Optimistic rollups](https://ethereum.org/developers/docs/scaling/optimistic-rollups/) and [validity rollups](https://ethereum.org/developers/docs/scaling/zk-rollups/) commit batches to another chain. Their approaches to verifying execution differ. Worldchain has its own lobby and no parent network. There is no imported Ethereum finality. [Data availability](https://ethereum.org/developers/docs/data-availability/) is a separate issue in every design. A correct hash authenticates bytes someone supplies. If a game needs those bytes to settle, it needs a delivery and recovery rule as well.
 
-[CometBFT's consensus assumptions](https://github.com/cometbft/cometbft/blob/main/spec/abci/abci%2B%2B_comet_expected_behavior.md) and [deterministic application requirements](https://github.com/cometbft/cometbft/blob/main/spec/abci/abci%2B%2B_app_requirements.md) illustrate the distinction between agreeing on order and verifying the resulting state. Counting signatures alone does not solve coordination across rounds.
+[CometBFT's consensus assumptions](https://github.com/cometbft/cometbft/blob/main/spec/abci/abci%2B%2B_comet_expected_behavior.md) and [deterministic application requirements](https://github.com/cometbft/cometbft/blob/main/spec/abci/abci%2B%2B_app_requirements.md) illustrate the distinction between agreeing on order and verifying the resulting state. Counting signatures alone does not solve coordination across rounds. [Commonware Simplex](https://github.com/commonwarexyz/monorepo/tree/6266975a3acf92e903269e1ec4e3ffbfaff6669a/consensus/src/simplex) does it with one leader per view and two kinds of quorum, one that finalizes and one that gives up. Worldchain [ports its state machine](simplex.md).
 
 ## Earlier work in evmts
 

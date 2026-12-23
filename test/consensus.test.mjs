@@ -1,14 +1,35 @@
 // The Blood node under a hostile network. Time is virtual and every run is seeded.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Msg, Refused, Tx, cat, hex, u8, u32, makeGenesis, name16, parseBlock, parseCertified, txMessage } from '../web/world.mjs';
+import { Msg, Reader, Refused, Tx, Vote, cat, hex, list, u8, u32, makeGenesis, name16, parseBlock, parseCertified, txMessage } from '../web/world.mjs';
 import * as ref from './ref.mjs';
 import { artifact, engine } from './solo.mjs';
 
+const { NOTARIZE, NULLIFY, FINALIZE } = Vote;
 const seeds = [0, 1, 2, 3].map((i) => ref.seedOf(`v${i}`));
 const genesis = makeGenesis({ name: 'sim', artifact, registry: ref.h('wc/registry', engine.call(1)), epochMs: 500, validators: seeds.map(ref.publicKey), grants: [] });
 const chain = ref.h('wc/genesis', genesis);
 const join = (name) => engine.signTx(ref.seedOf(name), chain, Tx.JOIN, 0, name16(name));
+const nothing = new Uint8Array();
+const others = (i) => [0, 1, 2, 3].filter((j) => j !== i);
+
+const NONE = { parent: 0, hash: new Uint8Array(32) };
+const sig = (i, kind, view, p) => ref.sign(seeds[i], ref.voteDigest(chain, kind, view, p.parent, p.hash));
+const vote = (i, kind, view, p = NONE) => cat(u8(Msg.VOTE), u8(kind), u32(view), u32(p.parent), p.hash, u8(i), sig(i, kind, view, p));
+const certificate = (voters, kind, view, p = NONE) =>
+  cat(u8(Msg.CERTIFICATE), u8(kind), u32(view), u32(p.parent), p.hash, list(voters.map((i) => cat(u8(i), sig(i, kind, view, p)))));
+
+/** What a message says: its view, and for votes and certificates the kind and the proposal. */
+function read(m) {
+  const tag = m[0];
+  if (tag === Msg.PROPOSAL) {
+    const b = parseBlock(m.subarray(1));
+    return { tag, kind: NOTARIZE, view: b.epoch, voter: b.proposer, p: { parent: b.rest.u32(), hash: ref.blockHash(b) } };
+  }
+  if (tag !== Msg.VOTE && tag !== Msg.CERTIFICATE) return { tag };
+  const r = new Reader(m.subarray(1));
+  return { tag, kind: r.u8(), view: r.u32(), p: { parent: r.u32(), hash: r.take(32) }, voter: tag === Msg.VOTE ? r.u8() : null };
+}
 
 class Conflict extends Error {}
 
@@ -19,129 +40,180 @@ function agree(logs) {
   }
 }
 
+/** Every vote an honest validator let out, across all its crashes. */
+class Ledger {
+  constructor() { this.cast = new Map(); }
+  add(i, { kind, view, p }) {
+    const key = `${i}/${view}`, mine = this.cast.get(key) ?? {}, name = hex(p.hash) + p.parent;
+    if (kind in mine) assert.equal(mine[kind], name, `validator ${i} signed two votes of kind ${kind} in view ${view}`);
+    else {
+      if (kind === NOTARIZE) assert.ok(!(NULLIFY in mine), `validator ${i} notarized view ${view} after nullifying it`);
+      if (kind === FINALIZE) assert.ok(!(NULLIFY in mine), `validator ${i} finalized view ${view} after nullifying it`);
+      if (kind === NULLIFY) assert.ok(!(FINALIZE in mine), `validator ${i} nullified view ${view} after finalizing it`);
+    }
+    this.cast.set(key, { ...mine, [kind]: name });
+  }
+}
+
 class Sim {
-  /** `link(from, to, epoch)` decides whether two nodes can talk. */
-  constructor({ seed, loss = 0, crash = 0, byzantine = [], link = () => true }) {
-    Object.assign(this, { r: ref.rng(seed), loss, crash, byzantine, link, epoch: 1, queue: [], crashes: 0, equivocations: 0 });
-    this.nodes = seeds.map((_, i) => ({ state: engine.nodeNew(genesis, i), final: [] }));
-    this.honest = this.nodes.filter((_, i) => !byzantine.includes(i));
+  /**
+   * `link(from, to, tick)` decides whether two nodes can talk and `drop(message)` loses what it
+   * matches. Validators in `twins` run as two copies of one identity that share a key.
+   */
+  constructor({ seed, loss = 0, crash = 0, twins = [], link = () => true, drop = () => false }) {
+    Object.assign(this, { r: ref.rng(seed), loss, crash, twins, link, drop, now: 1, queue: [], crashes: 0, equivocations: 0, ledger: new Ledger(), ended: new Map(), proposals: new Map() });
+    this.nodes = seeds.map((_, i) => this.fresh(i));
+    this.shadows = seeds.map((_, i) => (twins.includes(i) ? this.fresh(i) : null));
+    this.honest = this.nodes.filter((_, i) => !twins.includes(i));
   }
 
-  handle(i, msg) {
-    const n = this.nodes[i];
+  fresh(i) {
+    const state = engine.nodeNew(genesis, i);
+    return { state, saved: state, final: [], certs: [] };
+  }
+
+  /** Runs one step of `n`, which is validator `i` or its second copy. */
+  handle(i, msg, n = this.nodes[i]) {
     let r;
-    try { r = engine.nodeStep(n.state, this.epoch, msg, seeds[i]); } catch (e) {
-      if (e instanceof Refused) return;
+    try { r = engine.nodeStep(n.state, this.now, msg, seeds[i]); } catch (e) {
+      if (e instanceof Refused && e.why !== 'Trap') return;
       throw e;
     }
-    // A crash hits one of three places: before the write, after it, or not at all.
+    const persist = r.actions[0]?.kind === 'persist';
+    assert.equal(r.actions.filter((a) => a.kind === 'persist').length, persist ? 1 : 0);
+    if (!persist) assert.ok(r.actions.every((a) => a.kind !== 'final'));
+    // A crash comes before the write, or after it and before any message leaves.
     const roll = this.crash && this.r(100) < this.crash ? 1 + this.r(2) : 0;
     if (roll) this.crashes++;
-    if (roll === 1) return;
+    if (roll === 1 || roll === 2 && !persist) { n.state = n.saved; return; }
     n.state = r.node;
-    for (const a of r.actions) if (a.kind === 'final') { assert.equal(a.height, n.final.length + 1); n.final.push(hex(ref.blockHash(parseCertified(a.cert)))); n.certs = [...(n.certs ?? []), a.cert]; }
+    if (persist) n.saved = r.node;
+    for (const a of r.actions) if (a.kind === 'final') {
+      assert.equal(a.height, n.final.length + 1);
+      n.final.push(hex(ref.blockHash(parseCertified(a.cert))));
+      n.certs.push(a.cert);
+    }
     if (roll === 2) return;
     for (const a of r.actions) {
-      if (a.kind === 'broadcast') seeds.forEach((_, j) => { if (j !== i) this.send(i, j, a.bytes); });
-      if (a.kind === 'reply' && msg.from !== undefined) this.send(i, msg.from, a.bytes);
-      if (a.kind === 'replay' && msg.from !== undefined) n.certs.slice(a.from, a.to).forEach((c) => this.send(i, msg.from, c));
+      if (a.kind === 'broadcast') { this.record(i, a.bytes); others(i).forEach((j) => this.send(i, j, a.bytes, n)); }
+      if (msg.from === undefined) continue;
+      if (a.kind === 'reply') this.send(i, msg.from, a.bytes, n);
+      if (a.kind === 'replay') n.certs.slice(a.from, a.to).forEach((c) => this.send(i, msg.from, c, n));
     }
-    if (roll === 0) agree(this.honest.map((n) => n.final));
+    agree(this.honest.map((n) => n.final));
   }
 
-  send(from, to, bytes) {
-    if (!this.link(from, to, this.epoch) || this.r(100) < this.loss) return;
+  /** Checks what leaves: honest votes obey the rules, and no view both ends and survives. */
+  record(i, bytes) {
+    const m = read(bytes);
+    if (m.kind === undefined) return;
+    if (m.tag === Msg.CERTIFICATE) {
+      if (m.kind === NOTARIZE || this.twins.length > 1) return;
+      const ends = this.ended.get(m.view) ?? m.kind;
+      assert.equal(ends, m.kind, `view ${m.view} was both nullified and finalized`);
+      this.ended.set(m.view, m.kind);
+      return;
+    }
+    if (!this.twins.includes(i)) return this.ledger.add(i, m);
+    if (m.tag !== Msg.PROPOSAL) return;
+    const name = hex(m.p.hash), seen = this.proposals.get(m.view) ?? name;
+    if (seen !== name) this.equivocations++;
+    this.proposals.set(m.view, name);
+  }
+
+  /** Each tick puts every honest node in the view of one copy of a twin. */
+  facing(i, j, n) { return !this.twins.includes(i) || this.twins.includes(j) || (this.sides >> j & 1) === (n === this.shadows[i] ? 1 : 0); }
+
+  send(from, to, bytes, n) {
+    if (!this.link(from, to, this.now) || !this.facing(from, to, n) || this.drop(bytes, from, to) || this.r(100) < this.loss) return;
     const m = bytes.slice();
     m.from = from;
     this.queue.push({ to, m });
     if (this.loss && this.r(10) === 0) this.queue.push({ to, m }); // duplicates
   }
 
-  run(epochs) {
-    while (epochs--) {
-      this.epoch++;
-      for (let i = 0; i < 4; i++) {
-        if (this.byzantine.includes(i)) this.equivocate(i); else this.handle(i, new Uint8Array());
+  run(ticks) {
+    while (ticks--) {
+      this.now++;
+      this.sides = this.r(16);
+      for (const i of [0, 1, 2, 3]) {
+        this.handle(i, nothing);
+        if (this.shadows[i]) {
+          // The copies want different blocks.
+          for (const [n, name] of [[this.nodes[i], `x${this.now}`], [this.shadows[i], `y${this.now}`]]) if (this.poison) this.handle(i, txMessage(join(name)), n);
+          this.handle(i, nothing, this.shadows[i]);
+        }
       }
       for (let k = 0; this.queue.length && k < 5000; k++) {
         const { to, m } = this.queue.splice(this.r(this.queue.length), 1)[0]; // any order
-        if (this.byzantine.includes(to)) this.voteForAnything(to, m); else this.handle(to, m);
+        if (!this.twins.includes(to)) { this.handle(to, m); continue; }
+        this.handle(to, m, (this.sides >> m.from & 1) ? this.shadows[to] : this.nodes[to]);
+        if (this.poison && m[0] === Msg.PROPOSAL) this.signAnything(to, read(m));
       }
     }
   }
 
-  /** As leader, signs two different blocks and shows each to a different half. */
-  equivocate(i) {
-    if (this.epoch % 4 !== i) return;
-    const base = this.honest[this.r(this.honest.length)].state.slice();
-    base[164] = i; // `me`
-    base.set(u32(this.epoch - 1), 165); // `epoch`
-    base.set(u32(0), 169); // `voted`
-    [`x${this.epoch}`, `y${this.epoch}`].forEach((name, half) => {
-      try {
-        const a = engine.nodeStep(base, this.epoch - 1, txMessage(join(name)));
-        const b = engine.nodeStep(a.node, this.epoch, new Uint8Array(), seeds[i]);
-        for (const x of b.actions) {
-          if (x.kind !== 'broadcast' || x.bytes[0] !== Msg.PROPOSAL) continue;
-          this.equivocations++;
-          [0, 1, 2, 3].filter((j) => j !== i && j % 2 === half).forEach((j) => this.send(i, j, x.bytes));
-        }
-      } catch (e) { if (!(e instanceof Refused)) throw e; }
-    });
+  /** Votes for, against and to finalize the same proposal, each to a random part of the network. */
+  signAnything(i, { view, p }) {
+    for (const [kind, on] of [[NOTARIZE, p], [NULLIFY, NONE], [FINALIZE, p]]) {
+      const to = this.r(16);
+      for (const j of others(i)) if (to >> j & 1) { const m = vote(i, kind, view, on); m.from = i; this.queue.push({ to: j, m }); }
+    }
   }
 
-  voteForAnything(i, m) {
-    if (m[0] !== Msg.PROPOSAL) return;
-    const b = parseBlock(m.subarray(1));
-    const hash = ref.blockHash(b);
-    const vote = cat(u8(Msg.VOTE), u32(b.epoch), hash, u8(i), ref.sign(seeds[i], ref.voteDigest(chain, b.epoch, hash)));
-    [0, 1, 2, 3].forEach((j) => { if (j !== i) this.send(i, j, vote); });
-  }
+  everyone(msg) { this.nodes.forEach((n, i) => { if (!this.twins.includes(i)) this.handle(i, msg); }); }
 }
 
-const settle = (sim, players) => {
-  sim.loss = 0; sim.crash = 0; sim.link = () => true;
-  sim.run(14);
+/** Repairs the network, then requires one state and every named player. */
+const heal = (sim, players, ticks = 60) => {
+  Object.assign(sim, { loss: 0, crash: 0, poison: false, link: () => true, drop: () => false });
+  sim.run(ticks);
   const views = sim.honest.map((n) => engine.nodeView(n.state));
   for (const v of views) assert.deepEqual(engine.roots(v.final).state, engine.roots(views[0].final).state);
   const names = engine.lobby(views[0].final).players.map((p) => p.name);
   for (const p of players) assert.ok(names.includes(p), `${p} missing after healing: ${names}`);
+  return views;
 };
 
 for (const part of [0, 1, 2]) {
-  test(`loss, duplication, reordering and crashes keep agreement, then heal (seeds ${part * 5 + 1}-${part * 5 + 5})`, { concurrency: true }, () => {
+  test(`loss, duplication, reordering and crashes keep agreement, then heal (seeds ${part * 5 + 1}-${part * 5 + 5})`, () => {
     for (let seed = part * 5 + 1; seed <= part * 5 + 5; seed++) {
       const sim = new Sim({ seed, loss: 15, crash: 6 });
-      ['ann', 'bob', 'cat'].forEach((n) => sim.nodes.forEach((_, i) => sim.handle(i, txMessage(join(n)))));
+      ['ann', 'bob', 'cat'].forEach((n) => sim.everyone(txMessage(join(n))));
       sim.run(25);
       assert.ok(sim.crashes > 5);
-      settle(sim, []);
-      sim.nodes.forEach((_, i) => sim.handle(i, txMessage(join('dan'))));
-      settle(sim, ['dan']);
+      heal(sim, []);
+      sim.everyone(txMessage(join('dan')));
+      heal(sim, ['dan'], 20);
     }
   });
 }
 
 test('a partition that moves around never splits the chain, and healing finalizes', () => {
-  for (let seed = 1; seed <= 6; seed++) {
+  for (let seed = 1; seed <= 8; seed++) {
     const cut = ref.rng(seed + 100);
     const sides = Array.from({ length: 60 }, () => cut(16));
-    const sim = new Sim({ seed, link: (a, b, e) => (sides[e % 60] >> a & 1) === (sides[e % 60] >> b & 1) });
-    sim.nodes.forEach((_, i) => sim.handle(i, txMessage(join('ann'))));
-    sim.run(24);
-    settle(sim, ['ann']);
+    const sim = new Sim({ seed, link: (a, b, t) => (sides[t % 60] >> a & 1) === (sides[t % 60] >> b & 1) });
+    sim.everyone(txMessage(join('ann')));
+    sim.run(40);
+    heal(sim, ['ann']);
   }
 });
 
-test('one equivocating validator cannot split the chain or stop it', () => {
-  for (let seed = 1; seed <= 8; seed++) {
-    const sim = new Sim({ seed, loss: seed % 2 ? 10 : 0, byzantine: [seed % 4] });
-    sim.nodes.forEach((_, i) => { if (i !== seed % 4) sim.handle(i, txMessage(join('ann'))); });
-    sim.run(24);
-    assert.ok(sim.equivocations >= 4, `only ${sim.equivocations} equivocations`);
-    settle(sim, ['ann']);
-  }
-});
+for (const twin of [0, 1, 2, 3]) {
+  test(`one equivocating validator cannot split the chain or stop it (validator ${twin})`, () => {
+    let equivocations = 0;
+    for (const seed of [4, 8, 12].map((s) => s + twin)) {
+      const sim = new Sim({ seed, loss: seed % 2 ? 10 : 0, twins: [twin] });
+      sim.poison = true;
+      sim.everyone(txMessage(join('ann')));
+      sim.run(30);
+      equivocations += sim.equivocations;
+      heal(sim, ['ann'], 80);
+    }
+    assert.ok(equivocations >= 6, `only ${equivocations} equivocations`);
+  });
+}
 
 test('control: two equivocating validators do split the chain, and the checker sees it', () => {
   // Validators 2 and 3 run twice, once with validator 0 and once with validator 1.
@@ -158,7 +230,7 @@ test('control: two equivocating validators do split the chain, and the checker s
 test('two stopped validators halt finality; one does not', () => {
   const height = (dead) => {
     const sim = new Sim({ seed: 3, link: (a, b) => !dead.includes(a) && !dead.includes(b) });
-    sim.nodes.forEach((_, i) => sim.handle(i, txMessage(join('ann'))));
+    sim.everyone(txMessage(join('ann')));
     sim.run(16);
     return sim.nodes[0].final.length;
   };
@@ -166,83 +238,131 @@ test('two stopped validators halt finality; one does not', () => {
   assert.equal(height([2, 3]), 0);
 });
 
-test('a buffered vote belongs to one epoch, including when the same signer corrects it', () => {
-  const leader = engine.nodeStep(engine.nodeNew(genesis, 2), 1, txMessage(join('early')), seeds[2]);
-  const proposal = engine.nodeStep(leader.node, 2, undefined, seeds[2]).actions.find(a => a.bytes?.[0] === Msg.PROPOSAL).bytes;
-  const hash = ref.blockHash(parseBlock(proposal.subarray(1)));
-  const vote = (i, epoch) => cat(u8(Msg.VOTE), u32(epoch), hash, u8(i), ref.sign(seeds[i], ref.voteDigest(chain, epoch, hash)));
-  const early = (messages) => {
-    let node = engine.nodeNew(genesis);
-    for (const msg of messages) node = engine.nodeStep(node, 2, msg).node;
-    return node;
-  };
-  const wrong = vote(1, 3), right = vote(1, 2), another = vote(3, 2);
-  assert.equal(engine.nodeView(early([wrong, another, proposal])).tipHeight, 0);
-  assert.throws(() => early([proposal, another, wrong]), (e) => e instanceof Refused && e.why === 'BadTag');
-  for (const order of [[wrong, right, another, proposal], [wrong, proposal, another, right], [proposal, right, right, another]]) {
-    const v = engine.nodeView(early(order));
-    assert.equal(v.tipHeight, 1);
-    assert.deepEqual(v.tipHash, hash);
-  }
+test('a chain with nothing to do sends only statuses and enters no view', () => {
+  const sim = new Sim({ seed: 5 });
+  sim.everyone(txMessage(join('ann')));
+  heal(sim, ['ann'], 5);
+  const before = sim.nodes.map((n) => engine.nodeView(n.state));
+  sim.drop = (m) => { assert.equal(m[0], Msg.STATUS); return false; };
+  const { send } = Sim.prototype;
+  sim.send = function (from, to, bytes, n) { this.drop(bytes); send.call(this, from, to, bytes, n); };
+  sim.run(200);
+  sim.nodes.forEach((n, i) => {
+    const v = engine.nodeView(n.state);
+    assert.deepEqual([v.view, v.height, v.hash], [before[i].view, before[i].height, before[i].hash]);
+  });
 });
 
-test('a long sequence of notarizations without finality remains readable and heals', () => {
-  // A single validator makes every proposal a real certificate. Skipped epochs
-  // prevent a three-chain. Advancing time normally must drain the backlog.
-  const g = makeGenesis({ name: 'stall', artifact, registry: ref.h('wc/registry', engine.call(1)), epochMs: 500, validators: [ref.publicKey(seeds[0])], grants: [] });
-  const id = ref.h('wc/genesis', g);
-  const tx = engine.signTx(ref.seedOf('a'), id, Tx.JOIN, 0, name16('ann'));
-  let node = engine.nodeStep(engine.nodeNew(g, 0), 0, txMessage(tx), seeds[0]).node;
-  let follower = engine.nodeNew(g);
-  let height = 0;
-  for (let i = 1; i <= 74; i++) {
-    const epoch = i <= 72 ? i * 2 : 144 + i - 72;
-    const step = engine.nodeStep(node, epoch, undefined, seeds[0]);
-    node = step.node;
-    for (const a of step.actions) {
-      if (a.kind === 'notarized') follower = engine.nodeStep(follower, epoch, a.cert).node;
-      if (a.kind === 'final') assert.equal(a.height, ++height);
+test('a validator that never receives a proposal still finalizes every block', () => {
+  const sim = new Sim({ seed: 6, drop: (m, _, to) => to === 0 && m[0] === Msg.PROPOSAL });
+  for (const name of ['ann', 'bob', 'cat', 'dan', 'eve']) { sim.everyone(txMessage(join(name))); sim.run(4); }
+  sim.run(4);
+  assert.ok(sim.nodes[1].final.length >= 5);
+  assert.deepEqual(sim.nodes[0].final, sim.nodes[1].final);
+});
+
+test('a long run of nullified views stays readable, heals and is then forgotten', () => {
+  const sim = new Sim({ seed: 7, drop: (m) => m[0] === Msg.PROPOSAL });
+  sim.everyone(txMessage(join('ann')));
+  sim.run(400);
+  const views = sim.nodes.map((n) => engine.nodeView(n.state));
+  assert.ok(views.every((v) => v.height === 0 && v.view > 12), `views ${views.map((v) => v.view)}`);
+  const long = sim.nodes[0].state.length;
+  // An observer that starts now needs one status to see where the chain is.
+  let late = engine.nodeNew(genesis);
+  const ask = (now) => engine.nodeStep(late, now).actions.findLast((a) => a.kind === 'broadcast').bytes;
+  for (const a of engine.nodeStep(sim.nodes[1].state, sim.now, ask(sim.now), seeds[1]).actions) if (a.kind === 'reply') late = engine.nodeStep(late, sim.now, a.bytes).node;
+  assert.equal(engine.nodeView(late).view, views[1].view);
+  heal(sim, ['ann'], 5);
+  assert.ok(sim.nodes[0].state.length < long / 2);
+});
+
+test('a follower from genesis catches up through a validator, whatever it missed', () => {
+  const sim = new Sim({ seed: 8, loss: 10 });
+  for (const name of ['ann', 'bob', 'cat', 'dan', 'eve', 'fay']) { sim.everyone(txMessage(join(name))); sim.run(6); }
+  heal(sim, []);
+  const [n] = sim.nodes;
+  let state = engine.nodeNew(genesis);
+  for (let now = sim.now; now < sim.now + 3; now++) {
+    const status = engine.nodeStep(state, now).actions.findLast((a) => a.kind === 'broadcast').bytes;
+    for (const a of engine.nodeStep(n.state, now, status, seeds[0]).actions) {
+      for (const m of a.kind === 'replay' ? n.certs.slice(a.from, a.to) : a.kind === 'reply' ? [a.bytes] : []) state = engine.nodeStep(state, now, m).node;
     }
-    const v = engine.nodeView(node);
-    assert.equal(v.tipHeight, i);
-    assert.equal(v.height, i < 74 ? 0 : 73);
-    assert.deepEqual(engine.nodeView(follower).hash, v.hash);
   }
-  assert.equal(height, 73);
+  const a = engine.nodeView(state), b = engine.nodeView(n.state);
+  assert.ok(b.height > 2);
+  assert.deepEqual([a.height, a.hash, a.view, a.final], [b.height, b.hash, b.view, b.final]);
 });
 
-test('a full certified backlog reserves two slots for a three-chain and otherwise stops signing', () => {
-  const g = makeGenesis({ name: 'capacity', artifact, registry: ref.h('wc/registry', engine.call(1)), epochMs: 500, validators: [ref.publicKey(seeds[0])], grants: [] });
-  const tx = engine.signTx(ref.seedOf('a'), ref.h('wc/genesis', g), Tx.JOIN, 0, name16('ann'));
-  let node = engine.nodeStep(engine.nodeNew(g, 0), 0, txMessage(tx), seeds[0]).node;
-  let follower = engine.nodeNew(g);
-  for (let i = 1; i <= 254; i++) {
-    const step = engine.nodeStep(node, i * 2, undefined, seeds[0]);
-    node = step.node;
-    follower = engine.nodeStep(follower, i * 2, step.actions.find(a => a.kind === 'notarized').cert).node;
+/**
+ * Drives validator 0 by hand. The other three votes come from here, so a test chooses exactly
+ * which certificates exist. `me` sits after version, chain id, count and four keys.
+ */
+const ME = 4 + 32 + 4 + 4 * 32;
+class Puppet {
+  constructor(name) { this.now = 1; this.state = engine.nodeNew(genesis, 0); this.feed(txMessage(join(name))); }
+  get view() { return engine.nodeView(this.state); }
+  feed(msg) {
+    const r = engine.nodeStep(this.state, this.now, msg, seeds[0]);
+    this.state = r.node;
+    return r.actions;
   }
-  const tip = engine.nodeView(node);
-  assert.equal(tip.tipHeight, 254);
-  assert.equal(tip.height, 0);
-  const atLimit = node;
-  for (const epoch of [510, 511, 512]) {
-    const step = engine.nodeStep(node, epoch, undefined, seeds[0]);
-    assert.deepEqual(step.actions.map(a => a.bytes?.[0]), [Msg.STATUS]);
-    node = step.node;
-    const view = engine.nodeView(node);
-    assert.equal(view.epoch, epoch);
-    assert.deepEqual(view.tipHash, tip.tipHash);
-    assert.equal(view.height, 0);
+  /** The proposal that this view's leader would make if it knew what validator 0 knows. */
+  proposal() {
+    const { view } = this.view, i = view % 4, state = this.state.slice();
+    state[ME] = i;
+    return engine.nodeStep(state, this.now, nothing, seeds[i]).actions.find((a) => a.bytes?.[0] === Msg.PROPOSAL)?.bytes;
   }
+  /** One tick that notarizes a block without finalizing it. */
+  notarized() {
+    this.now++;
+    const own = this.view.view % 4 === 0;
+    const m = own ? this.feed(nothing).find((a) => a.bytes?.[0] === Msg.PROPOSAL)?.bytes : this.proposal();
+    if (!m) return null;
+    const { view, p } = read(m);
+    if (!own) this.feed(m);
+    this.feed(certificate([1, 2, 3], NOTARIZE, view, p));
+    return { view, p };
+  }
+}
 
-  // With the next two epochs consecutive, the local proposer and an observer
-  // taking the certificate path can use the reserve and drain the whole batch.
-  node = atLimit;
-  for (const epoch of [509, 510]) {
-    const step = engine.nodeStep(node, epoch, undefined, seeds[0]);
-    node = step.node;
-    follower = engine.nodeStep(follower, epoch, step.actions.find(a => a.kind === 'notarized').cert).node;
+test('a full tree of unfinalized blocks stops signing, then drains on one finalization', () => {
+  const v = new Puppet('ann');
+  let last;
+  for (let i = 1; i <= 128; i++) {
+    last = v.notarized();
+    assert.ok(last, `no proposal for height ${i}`);
   }
-  assert.equal(engine.nodeView(node).height, 255);
-  assert.deepEqual(engine.nodeView(node).hash, engine.nodeView(follower).hash);
+  assert.deepEqual([v.view.height, v.view.tipHeight], [0, 128]);
+  const full = v.view.view;
+  for (let i = 0; i < 4; i++) assert.equal(v.notarized(), null);
+  assert.deepEqual([v.view.tipHeight, v.view.view], [128, full]);
+  const finals = v.feed(certificate([1, 2, 3], FINALIZE, last.view, last.p)).filter((a) => a.kind === 'final');
+  assert.deepEqual(finals.map((a) => a.height), Array.from({ length: 128 }, (_, i) => i + 1));
+  // Only the head was finalized directly. The rest carry the notarizations that lead to it.
+  assert.deepEqual(finals.map((a) => parseCertified(a.cert).kind), [...Array(127).fill(NOTARIZE), FINALIZE]);
+  let follower = engine.nodeNew(genesis);
+  for (const { cert } of finals) follower = engine.nodeStep(follower, v.now, cert).node;
+  assert.deepEqual(engine.nodeView(follower).hash, v.view.hash);
+});
+
+test('mutated messages of every kind are refused or harmless', () => {
+  const sim = new Sim({ seed: 9, loss: 20 });
+  const kinds = new Map();
+  const { send } = Sim.prototype;
+  sim.send = function (from, to, bytes, n) { const k = `${bytes[0]}/${bytes[0] === Msg.VOTE || bytes[0] === Msg.CERTIFICATE ? bytes[1] : 0}`; kinds.set(k, bytes); send.call(this, from, to, bytes, n); };
+  sim.everyone(txMessage(join('ann')));
+  sim.run(30);
+  kinds.set('3/0', sim.nodes[0].certs[0]);
+  assert.deepEqual([...kinds.keys()].sort(), ['1/0', '2/0', '2/1', '2/2', '3/0', '4/0', '5/0', '6/0', '6/1', '6/2']);
+  const r = ref.rng(10), base = engine.nodeNew(genesis, 0), before = engine.nodeView(base);
+  for (const good of kinds.values()) for (let i = 0; i < 300; i++) {
+    const m = good.slice(0, r(6) === 0 ? r(good.length) : good.length);
+    for (let k = 0; k <= r(3); k++) if (m.length) m[r(m.length)] ^= 1 << r(8);
+    if (hex(m) === hex(good) || m.length === 0) continue;
+    try {
+      const v = engine.nodeView(engine.nodeStep(base, 1, m, seeds[0]).node);
+      assert.deepEqual([v.view, v.height, v.tipHash], [before.view, before.height, before.tipHash]);
+    } catch (e) { assert.ok(e instanceof Refused && e.why !== 'Trap', String(e)); }
+  }
 });

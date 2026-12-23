@@ -3,36 +3,54 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Tx, makeGenesis, name16, same, txMessage, u8 } from '../web/world.mjs';
+import { createHash } from 'node:crypto';
+import { Msg, OBSERVER, Tx, Vote, cat, list, makeGenesis, name16, parseCertified, same, txMessage, u8, u32 } from '../web/world.mjs';
 import { ChainNode, Journal, audit } from '../host/node.mjs';
 import * as ref from './ref.mjs';
 import { artifact, engine } from './solo.mjs';
 
 const seed = ref.seedOf('v0');
-const genesis = makeGenesis({ name: 'disk', artifact, registry: ref.h('wc/registry', engine.call(1)), epochMs: 500, validators: [ref.publicKey(seed)], grants: [] });
+const keys = [0, 1, 2, 3].map((i) => ref.publicKey(ref.seedOf(`v${i}`)));
+const make = (name, validators) => makeGenesis({ name, artifact, registry: ref.h('wc/registry', engine.call(1)), epochMs: 500, validators, grants: [] });
+const genesis = make('disk', keys.slice(0, 1)), four = make('disk-4', keys);
 const chain = ref.h('wc/genesis', genesis);
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-journal-'));
 const dir = () => fs.mkdtempSync(path.join(scratch, 'n'));
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+/** The only validator of its chain: whatever it proposes is final in the same step. */
 const open = (d, fail) => new ChainNode({ engine, genesis, dir: d, me: 0, seed, fail });
-// Epoch by epoch: transactions a follower keeps resending until they are final, then time.
-const JOIN = txMessage(engine.signTx(ref.seedOf('a'), chain, Tx.JOIN, 0, name16('ann')));
-const WALK = txMessage(engine.signTx(ref.seedOf('a'), chain, Tx.WALK, 1, u8(4)));
-const script = Array.from({ length: 14 }, (_, e) => [e >= 4 ? [JOIN, WALK] : [JOIN], e + 1]).flatMap(([txs, e]) => [...txs.map((m) => [e, m]), [e]]);
+/** Validator 1 of four, the first leader. Alone it can vote but finalize nothing. */
+const openOne = (d, fail) => new ChainNode({ engine, genesis: four, dir: d, me: 1, seed: ref.seedOf('v1'), fail });
+const follow = (d, fail) => new ChainNode({ engine, genesis, dir: d, fail });
+
+const TXS = [
+  txMessage(engine.signTx(ref.seedOf('a'), chain, Tx.JOIN, 0, name16('ann'))),
+  ...[4, 4, 4, 2, 2].map((way, i) => txMessage(engine.signTx(ref.seedOf('a'), chain, Tx.WALK, i + 1, u8(way)))),
+];
+const joinFour = (name) => txMessage(engine.signTx(ref.seedOf(name), ref.h('wc/genesis', four), Tx.JOIN, 0, name16(name)));
+// Tick by tick: transactions a follower keeps resending until they are final, then time.
+const script = Array.from({ length: 10 }, (_, e) => [...TXS.slice(0, e + 1).map((m) => [e + 1, m]), [e + 1]]).flat();
 const feed = (n, [e, m]) => { try { n.handle(e, m); } catch (err) { if (err.name !== 'Refused') throw err; } };
 const root = (n) => engine.roots(n.view().final).components;
+/** Six blocks, one per tick. */
+const grown = (d, fail) => { const n = open(d, fail); TXS.forEach((m, i) => n.handle(i + 1, m)); return n; };
+/** The same block with a notarization instead of a finalization. */
+const notarized = (cert) => {
+  const b = parseCertified(cert), digest = ref.voteDigest(chain, Vote.NOTARIZE, b.epoch, b.parentView, ref.blockHash(b));
+  return cat(u8(Msg.CERTIFIED), b.bytes, u32(b.parentView), u8(Vote.NOTARIZE), list([cat(u8(0), ref.sign(seed, digest))]));
+};
 
 test('a crash at every write point recovers to the uninterrupted state', () => {
   let points = 0;
-  const clean = open(dir(), (p) => { if (p !== 'before journal') points++; });
+  const clean = open(dir(), () => points++);
   for (const s of script) feed(clean, s);
   const want = root(clean);
-  assert.equal(engine.lobby(clean.view().final).players[0].nonce, 2);
-  assert.ok(points >= 10 && clean.journal.certs.length >= 4, `${points} write points`);
+  assert.equal(engine.lobby(clean.view().final).players[0].nonce, 6);
+  assert.ok(points === 18 && clean.journal.certs.length === 6, `${points} write points`);
   for (let kill = 0; kill < points; kill++) {
     const d = dir();
     let left = kill;
-    let n = open(d, (p) => { if (p !== 'before journal' && left-- === 0) throw new Error('killed'); });
+    let n = open(d, () => { if (left-- === 0) throw new Error('killed'); });
     for (const s of script) {
       try { feed(n, s); } catch (err) {
         if (err.message !== 'killed') throw err;
@@ -43,7 +61,7 @@ test('a crash at every write point recovers to the uninterrupted state', () => {
     }
     assert.ok(left < 0, 'the kill never happened');
     assert.deepEqual(root(n), want, `killed at write ${kill}`);
-    assert.deepEqual(engine.roots(audit(engine, genesis, n.journal.certs).tip).components, want);
+    assert.deepEqual(engine.roots(audit(engine, genesis, n.journal.certs).final).components, want);
     n.close();
   }
   clean.close();
@@ -51,8 +69,7 @@ test('a crash at every write point recovers to the uninterrupted state', () => {
 
 test('a torn tail is dropped; damage anywhere else stops the node', () => {
   const d = dir();
-  const n = open(d);
-  for (const s of script) feed(n, s);
+  const n = grown(d);
   n.close();
   const file = path.join(d, 'journal.bin');
   const whole = fs.readFileSync(file);
@@ -73,11 +90,10 @@ test('a torn tail is dropped; damage anywhere else stops the node', () => {
   assert.throws(() => open(d), /must not guess/);
 });
 
-test('corrupt or missing snapshot fails closed even before the first final block', () => {
+test('a corrupt, missing or older snapshot fails closed even before the first final block', () => {
   const d = dir();
-  const node = open(d);
-  node.handle(1, JOIN);
-  node.handle(2);
+  const node = openOne(d);
+  assert.ok(node.handle(1, joinFour('ann')).broadcast.some((b) => b[0] === Msg.PROPOSAL));
   assert.equal(node.view().height, 0);
   node.journal.close();
   const file = path.join(d, 'node.bin');
@@ -86,19 +102,23 @@ test('corrupt or missing snapshot fails closed even before the first final block
     const copy = Buffer.from(bytes);
     copy[at] ^= 1;
     fs.writeFileSync(file, copy);
-    assert.throws(() => open(d), /checksum|snapshot/);
+    assert.throws(() => openOne(d), /checksum|snapshot/);
   }
+  // Intact, but written by the previous consensus.
+  const old = Buffer.from(bytes.subarray(32));
+  old.write('WCN1');
+  fs.writeFileSync(file, Buffer.concat([createHash('sha256').update(old).digest(), old]));
+  assert.throws(() => openOne(d), /version mismatch/);
   fs.rmSync(file);
-  assert.throws(() => open(d), /must not guess/);
+  assert.throws(() => openOne(d), /must not guess/);
 });
 
 test('a snapshot from a different finalized history cannot vote', () => {
   const build = name => {
     const d = dir();
     const node = open(d);
-    node.handle(0, txMessage(engine.signTx(ref.seedOf(name), chain, Tx.JOIN, 0, name16(name))));
-    for (let i = 1; i <= 4; i++) node.handle(i);
-    assert.ok(node.view().height);
+    node.handle(1, txMessage(engine.signTx(ref.seedOf(name), chain, Tx.JOIN, 0, name16(name))));
+    assert.equal(node.view().height, 1);
     node.close();
     return d;
   };
@@ -107,45 +127,54 @@ test('a snapshot from a different finalized history cannot vote', () => {
   assert.throws(() => open(b), /diverge|fork/);
 });
 
-test('a vote saved before a failed send survives restart and cannot switch roles', () => {
+test('a vote saved before a failed send survives restart, repeats exactly and cannot switch roles', () => {
+  const proposals = (out) => out.broadcast.filter((b) => b[0] === Msg.PROPOSAL);
+  const reference = openOne(dir());
+  const [want] = proposals(reference.handle(1, joinFour('ann')));
+  reference.close();
+
   const d = dir();
-  const n = open(d, point => { if (point === 'after node') throw new Error('lost power'); });
-  n.handle(0, JOIN);
-  assert.throws(() => n.handle(2), /lost power/);
-  assert.throws(() => n.handle(2), /restart required/);
+  const n = openOne(d, point => { if (point === 'after node') throw new Error('lost power'); });
+  assert.throws(() => n.handle(1, joinFour('ann')), /lost power/);
+  assert.throws(() => n.handle(1), /restart required/);
   n.close(); // Must not overwrite the new snapshot with old memory.
-  assert.throws(() => new ChainNode({ engine, genesis, dir: d }), /another validator/);
-  const recovered = open(d);
-  assert.equal(recovered.view().tipHeight, 1);
-  assert.equal(recovered.handle(2).broadcast.length, 0);
+  assert.throws(() => new ChainNode({ engine, genesis: four, dir: d, me: OBSERVER }), /another validator/);
+  const recovered = openOne(d);
+  // It has something else to propose now, but it already spoke in this view.
+  assert.deepEqual(proposals(recovered.handle(1, joinFour('bob'))), []);
+  assert.deepEqual(proposals(recovered.handle(2)), [want]);
   recovered.close();
 });
 
 test('restart completes a partly appended batch, then finalizes and serves catch-up', () => {
+  const source = grown(dir());
+  const certs = source.journal.certs;
+  assert.equal(certs.length, 6);
+  // Five notarized blocks wait for the finalization of the sixth.
   const d = dir();
-  const n = open(d, point => { if (point === 'after journal') throw new Error('power loss'); });
-  n.handle(0, JOIN);
-  for (const epoch of [2, 4, 6, 8, 10, 11]) n.handle(epoch);
-  assert.equal(n.view().height, 0);
-  assert.throws(() => n.handle(12), /power loss/);
+  const n = follow(d, point => { if (point === 'after journal') throw new Error('power loss'); });
+  for (const c of certs.slice(0, 5)) n.handle(7, notarized(c));
+  assert.deepEqual([n.view().height, n.view().tipHeight], [0, 5]);
+  assert.throws(() => n.handle(7, certs[5]), /power loss/);
   assert.equal(n.journal.certs.length, 1);
   n.close();
 
-  const recovered = open(d);
+  const recovered = follow(d);
   assert.equal(recovered.view().height, 6);
-  assert.equal(recovered.journal.certs.length, 6);
-  assert.deepEqual(audit(engine, genesis, recovered.journal.certs).tipHash, recovered.view().hash);
-  recovered.handle(12, WALK);
-  for (let epoch = 13; epoch <= 16; epoch++) recovered.handle(epoch);
+  assert.deepEqual(recovered.journal.certs.map((c) => parseCertified(c).kind), [...Array(5).fill(Vote.NOTARIZE), Vote.FINALIZE]);
+  assert.deepEqual(audit(engine, genesis, recovered.journal.certs).hash, source.view().hash);
+  for (const now of [8, 9]) {
+    source.handle(now, txMessage(engine.signTx(ref.seedOf('a'), chain, Tx.WALK, now - 2, u8(1))));
+    recovered.handle(now, source.journal.certs.at(-1));
+  }
   const v = recovered.view();
-  assert.ok(v.height > 6);
-  assert.equal(engine.lobby(v.final).players[0].nonce, 2);
-  assert.equal(recovered.journal.certs.length, v.height);
+  assert.deepEqual([v.height, v.hash, recovered.journal.certs.length], [8, source.view().hash, 8]);
+  source.close();
 
   let follower = engine.nodeNew(genesis);
-  const status = engine.nodeStep(follower, 16).actions.find(a => a.kind === 'broadcast').bytes;
-  const { reply } = recovered.handle(16, status);
-  for (const cert of reply) follower = engine.nodeStep(follower, 16, cert).node;
+  const status = engine.nodeStep(follower, 9).actions.find(a => a.kind === 'broadcast').bytes;
+  const { reply } = recovered.handle(9, status);
+  for (const cert of reply) follower = engine.nodeStep(follower, 9, cert).node;
   assert.deepEqual(engine.nodeView(follower).hash, v.hash);
   assert.deepEqual(engine.nodeView(follower).final, v.final);
   recovered.close();
@@ -153,22 +182,29 @@ test('restart completes a partly appended batch, then finalizes and serves catch
   const file = path.join(d, 'journal.bin');
   const complete = fs.readFileSync(file);
   fs.truncateSync(file, complete.length - 1);
-  const repaired = open(d);
+  const repaired = follow(d);
   assert.deepEqual(repaired.view().hash, v.hash);
   assert.deepEqual(fs.readFileSync(file), complete);
   repaired.close();
 
   // A clean snapshot holds only the most recent certificate. Earlier loss
-  // demands another trusted copy of the journal before this validator runs.
+  // demands another trusted copy of the journal before this node runs.
   fs.truncateSync(file, 0);
-  assert.throws(() => open(d), /heights diverge/);
+  assert.throws(() => follow(d), /heights diverge/);
+});
+
+test('an answer from the journal never stops inside a batch', () => {
+  const n = grown(dir());
+  const last = n.journal.certs[5], inner = notarized(last);
+  n.close();
+  const slice = (certs, from) => ChainNode.prototype.replay.call({ journal: { certs } }, from, certs.length).length;
+  const two = [...Array(199).fill(inner), last, ...Array(199).fill(inner), last];
+  assert.deepEqual([slice(two, 0), slice(two, 200), slice(Array(600).fill(last), 0)], [400, 200, 256]);
 });
 
 test('every partial length, checksum and payload of the final frame is recoverable', () => {
   const d = dir();
-  const node = open(d);
-  node.handle(0, JOIN);
-  for (let epoch = 2; epoch <= 4; epoch++) node.handle(epoch);
+  const node = grown(d);
   node.close();
   const file = path.join(d, 'journal.bin');
   const complete = fs.readFileSync(file);

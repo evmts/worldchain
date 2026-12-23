@@ -85,6 +85,8 @@ pub struct Ack { pub n: u32, pub digest: world.codec.Digest }
 /// A match and the hash chain over it.
 pub struct Run {
     pub id: world.codec.Digest
+    /// The rules this match runs, from its map.
+    pub game: world.game.Game
     pub world: world.ecs.World
     /// `heads[n]` commits to every tick before `n`. The last one is current.
     pub heads: Vec<world.codec.Digest>
@@ -97,7 +99,9 @@ pub struct Run {
 }
 
 pub fn Run.begin(id: world.codec.Digest, map: [u8]) -> Run fails { world.codec.Reject } {
-    Run { id, world: world.rules.begin(id, map)?, heads: [id], log: [], acks: [[], []], floor: [0, 0] }
+    let game = world.game.load(map)?
+    let start = game.begin(id, map)?
+    Run { id, game: move game, world: move start, heads: [id], log: [], acks: [[], []], floor: [0, 0] }
 }
 
 pub fn Run.n(r: Run) -> u32 { (r.heads.len() - 1).to_u32() }
@@ -130,7 +134,7 @@ pub fn Run.step(mut r: Run, codes: [u8; 2]) -> world.codec.Digest fails { world.
         r.acks[i].push(Ack { n, digest })
         r.floor[i] = base + 1
     }
-    world.rules.step(mut r.world, codes[0] & 7, codes[1] & 7)?
+    r.game.step(mut r.world, codes[0] & 7, codes[1] & 7)?
     let root = r.world.root()
     r.heads.push(tick_digest(r.id, n, r.head(), codes[0], codes[1], root))
     r.log.push(codes[0])
@@ -184,7 +188,7 @@ pub fn Settlement.encode(s: Settlement) -> Vec<u8> {
 pub fn Settlement.decode(d: [u8]) -> Settlement fails { world.codec.Reject } {
     let r = std.bytes.Reader.new(d)
     let lease = world.codec.u32(mut r)?
-    let map = world.codec.blob(mut r, world.rules.MAP_LEN)?
+    let map = world.codec.blob(mut r, world.wasm.MAX_LEN)?
     let log = world.codec.blob(mut r, LOG_CAP)?
     let a = read_sigs(mut r)?
     let b = read_sigs(mut r)?
@@ -250,7 +254,7 @@ pub fn Fault.decode(d: [u8]) -> Fault fails { world.codec.Reject } {
     let r = std.bytes.Reader.new(d)
     let tag = world.codec.u8(mut r)?
     let lease = world.codec.u32(mut r)?
-    let map = world.codec.blob(mut r, world.rules.MAP_LEN)?
+    let map = world.codec.blob(mut r, world.wasm.MAX_LEN)?
     let log = world.codec.blob(mut r, LOG_CAP)?
     if tag == 0 {
         let sig = world.codec.sig(mut r)?
@@ -391,7 +395,7 @@ pub fn Session.decode(d: [u8]) -> Session fails { world.codec.Reject } {
     let k0 = world.codec.digest(mut r)?
     let k1 = world.codec.digest(mut r)?
     let k2 = world.codec.digest(mut r)?
-    let map = world.codec.blob(mut r, world.rules.MAP_LEN)?
+    let map = world.codec.blob(mut r, world.wasm.MAX_LEN)?
     let log = world.codec.blob(mut r, LOG_CAP)?
     let s0 = read_sigs(mut r)?
     let s1 = read_sigs(mut r)?
@@ -422,9 +426,14 @@ fn read_queue(mut r: std.bytes.Reader) -> Vec<Offer> fails { world.codec.Reject 
 /// Seat side: sign an action on top of the current head. Sign at most one per head; the
 /// channel refuses a second.
 pub fn Session.act(s: Session, seed: world.codec.Digest, seat: u8, action: u8) -> world.codec.Sig fails { world.codec.Reject } {
-    if seat > 1 || world.codec.public(seed) != s.keys[seat.to_u64()] { fail world.codec.Reject { why: .NotMine } }
+    world.codec.sign(seed, s.act_digest(world.codec.public(seed), seat, action)?)
+}
+
+/// What `act` signs, for a key that cannot leave its own store.
+pub fn Session.act_digest(s: Session, key: world.codec.Digest, seat: u8, action: u8) -> world.codec.Digest fails { world.codec.Reject } {
+    if seat > 1 || key != s.keys[seat.to_u64()] { fail world.codec.Reject { why: .NotMine } }
     if action == 0 || action > world.rules.RIGHT { fail world.codec.Reject { why: .BadInput } }
-    world.codec.sign(seed, input_digest(s.run.id, s.run.n(), s.run.head(), action))
+    input_digest(s.run.id, s.run.n(), s.run.head(), action)
 }
 
 /// Hub side: queue an action signed over the head at `base`. It lands on a later tick, or is
@@ -532,11 +541,16 @@ pub fn pair(chain: world.codec.Digest, w: world.ecs.World, hub: u32, map: u32, w
     o
 }
 
-/// Any party: sign an opening only after checking it against chain state and the map's bytes.
-pub fn accept(seed: world.codec.Digest, chain: world.codec.Digest, w: world.ecs.World, o: Open, map: [u8]) -> world.codec.Sig fails { world.codec.Reject } {
+/// Checks an opening against chain state and the map's bytes.
+pub fn check_offer(chain: world.codec.Digest, w: world.ecs.World, o: Open, map: [u8]) fails { world.codec.Reject } {
     world.chain.check_open(w, chain, o)?
     if world.codec.hash("wc/bytes", map) != o.map_digest { fail world.codec.Reject { why: .BadContent } }
-    world.rules.check_map(map)?
+    world.game.check(map)?
+}
+
+/// Any party: sign an opening only after checking it.
+pub fn accept(seed: world.codec.Digest, chain: world.codec.Digest, w: world.ecs.World, o: Open, map: [u8]) -> world.codec.Sig fails { world.codec.Reject } {
+    check_offer(chain, w, o, map)?
     let me = world.codec.public(seed)
     for e in [o.seats[0], o.seats[1], o.hub] {
         if world.chain.key_of(w, e)? == me { return world.codec.sign(seed, o.id()) }
@@ -548,6 +562,6 @@ pub fn accept(seed: world.codec.Digest, chain: world.codec.Digest, w: world.ecs.
 pub fn start(w: world.ecs.World, lease: u32, move o: Open, move map: Vec<u8>) -> Session fails { world.codec.Reject } {
     let l = world.chain.lease_of(w, lease)?
     if l.id != o.id() || l.status != world.chain.LIVE { fail world.codec.Reject { why: .NoChannel } }
-    let keys = [world.chain.key_of(w, l.seats[0])?, world.chain.key_of(w, l.seats[1])?, world.chain.key_of(w, l.hub)?]
+    let keys = [world.chain.seat_key(w, l.seats[0])?, world.chain.seat_key(w, l.seats[1])?, world.chain.key_of(w, l.hub)?]
     Session.new(move o, lease, keys, move map)?
 }

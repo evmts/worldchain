@@ -1,0 +1,517 @@
+/// Making and trying games: templates, an editor with undo, practice matches, a tick-by-tick
+/// trace and an opponent. A page keeps the bytes these functions return and draws them.
+///
+/// None of this is consensus. A practice match runs the code a real match runs.
+namespace world.studio
+
+const UNDO: u64 = 64
+
+fn template(name: str, rows: [str; 8], options: world.spec.Options) -> world.spec.Spec {
+    let tiles: Vec<u8> = Vec.with_capacity(64)
+    for row in rows {
+        for c in std.bytes.of_str(row) { tiles.push(match c { '#' => 1, 'A' => 2, 'B' => 3, '*' => 4, _ => 0 }) }
+    }
+    world.spec.Spec { version: 1, name: std.bytes.of_str(name), tiles: move tiles, options }
+}
+
+/// Six different games. Each board looks the same after a half turn, so neither corner is better.
+pub fn templates() -> Vec<world.spec.Spec> {
+    let d = world.spec.Options.new()
+    [
+        template("Gem Rush", [
+            "A..*...."
+            ".#..#.*."
+            "...*..#."
+            "*....#.."
+            "..#....*"
+            ".#..*..."
+            ".*.#..#."
+            "....*..B"
+        ], d)
+        template("Ice Rush", [
+            "A...#..*"
+            "..*....."
+            "......#."
+            "#..*...."
+            "....*..#"
+            ".#......"
+            ".....*.."
+            "*..#...B"
+        ], world.spec.Options { motion: world.spec.SLIDE, ..d })
+        template("King of the Hill", [
+            "A......."
+            "..#..#.."
+            ".....*.."
+            ".#..#..."
+            "...#..#."
+            "..*....."
+            "..#..#.."
+            ".......B"
+        ], world.spec.Options { meet: world.spec.CHASE, marks: world.spec.CONTEST, refill: 0, caught: 3, finale: 8, ..d })
+        template("Tag", [
+            "A...#..."
+            ".#.....*"
+            "...##..."
+            "*......."
+            ".......*"
+            "...##..."
+            "*.....#."
+            "...#...B"
+        ], world.spec.Options { meet: world.spec.CHASE, caught: 5, ..d })
+        template("Round the World", [
+            "A..#...*"
+            "...#...."
+            "##...*.."
+            "....#..."
+            "...#...."
+            "..*...##"
+            "....#..."
+            "*...#..B"
+        ], world.spec.Options { motion: world.spec.WRAP, meet: world.spec.PASS, target: 10, ..d })
+        template("Minefield", [
+            "A..*...*"
+            "..*..*.."
+            "*...#..."
+            "..*..*.."
+            "..*..*.."
+            "...#...*"
+            "..*..*.."
+            "*...*..B"
+        ], world.spec.Options { meet: world.spec.CHASE, refill: 0, points: 2, rival: 1, caught: 4, ..d })
+    ]
+}
+
+/// A classic map as a spec. The rules are the same, but refills land elsewhere.
+fn classic(tiles: [u8]) -> world.spec.Spec {
+    world.spec.Spec { version: 1, name: std.bytes.of_str("Gem Rush"), tiles: std.slice.to_vec(tiles), options: world.spec.Options.new() }
+}
+
+// Checking a board.
+
+const FAR: u32 = 99
+
+/// Moves seat `seat` needs to each cell while its rival waits at the start. `FAR` if it cannot.
+fn distances(c: world.game.Cart, seat: u64) -> Vec<u32> {
+    let out: Vec<u32> = [FAR for _ in 0..64u64]
+    let home = c.starts[seat]
+    out[home.to_u64()] = 0
+    let queue: Vec<u32> = [home]
+    let at: u64 = 0
+    while at < queue.len() {
+        let cell = queue[at]
+        at += 1
+        for action in 1..=4u8 {
+            let b = c.start()
+            let next = if seat == 0 {
+                c.step(world.game.Board { p: cell, ..b }, action, 0, 0).p
+            } else {
+                c.step(world.game.Board { q: cell, ..b }, 0, action, 0).q
+            }
+            if out[next.to_u64()] != FAR { continue }
+            out[next.to_u64()] = out[cell.to_u64()] + 1
+            queue.push(next)
+        }
+    }
+    out
+}
+
+/// Faults first. A spec without faults also gets warnings about marks that a seat cannot reach
+/// and about a head start.
+pub fn problems(s: world.spec.Spec) -> Vec<world.spec.Problem> {
+    let out = s.faults()
+    if !out.is_empty() || s.options.rival == 1 { return out }
+    let c = world.game.Cart.decode(s.compile()) ?? return out
+    let near = [FAR, FAR]
+    for seat in 0..2u64 {
+        let far = distances(c, seat)
+        for i in 0..64u32 {
+            if !world.game.has(c.marks, i) { continue }
+            let d = far[i.to_u64()]
+            if d < near[seat] { near[seat] = d }
+            if d == FAR { out.push(world.spec.Problem { fatal: false, cell: .Some(i), text: "Seat $seat cannot reach this mark." }) }
+        }
+    }
+    if near[0] != near[1] {
+        let lucky: u32 = if near[0] < near[1] { 0 } else { 1 }
+        out.push(world.spec.Problem { fatal: false, cell: .None, text: "Seat $lucky starts closer to a mark." })
+    }
+    out
+}
+
+// The editor. A draft is the current spec and the specs before and after it.
+
+pub struct Draft { pub now: world.spec.Spec, pub undo: Vec<world.spec.Spec>, pub redo: Vec<world.spec.Spec> }
+
+fn put_specs(mut w: std.bytes.Writer, xs: Vec<world.spec.Spec>) {
+    w.push_u32_le(xs.len().to_u32())
+    for x in xs { w.push_bytes(x.encode()) }
+}
+
+fn read_specs(mut r: std.bytes.Reader) -> Vec<world.spec.Spec> fails { world.codec.Reject } {
+    let out: Vec<world.spec.Spec> = []
+    for _ in 0..world.codec.count(mut r, UNDO)? { out.push(world.spec.Spec.read(mut r)?) }
+    out
+}
+
+pub fn Draft.encode(d: Draft) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(d.now.encode())
+    put_specs(mut w, d.undo)
+    put_specs(mut w, d.redo)
+    w.into_vec()
+}
+
+pub fn Draft.decode(d: [u8]) -> Draft fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(d)
+    let now = world.spec.Spec.read(mut r)?
+    let undo = read_specs(mut r)?
+    let redo = read_specs(mut r)?
+    world.codec.done(r)?
+    Draft { now: move now, undo: move undo, redo: move redo }
+}
+
+/// Opens a cartridge the studio built, or a classic map. Other code has no spec to edit.
+pub fn Draft.open(bytes: [u8]) -> Draft fails { world.codec.Reject } {
+    let g = world.game.load(bytes)?
+    let .Some(c) = g.cart else { return Draft { now: classic(bytes[4..]), undo: [], redo: [] } }
+    Draft { now: c.spec() ?? fail world.codec.Reject { why: .BadContent }, undo: [], redo: [] }
+}
+
+/// Makes `next` current. An edit that changes nothing leaves no step to undo.
+fn Draft.push(mut d: Draft, move next: world.spec.Spec) {
+    if next.encode() == d.now.encode() { return }
+    if d.undo.len() >= UNDO { d.undo = std.slice.to_vec(d.undo.view_of()[1..]) }
+    d.undo.push(std.mem.replace(mut d.now, move next))
+    d.redo.clear()
+}
+
+/// Applies one command: a tag, then its fields.
+pub fn Draft.edit(mut d: Draft, command: [u8]) fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(command)
+    let tag = world.codec.u8(mut r)?
+    let next = d.now.clone()
+    match tag {
+        // paint(tile, cells)
+        1 => {
+            let tile = world.codec.u8(mut r)?
+            for _ in 0..world.codec.count(mut r, 4096)? { paint(mut next.tiles, tile, world.codec.u8(mut r)?)? }
+        }
+        // set(field, value)
+        2 => {
+            let field = world.codec.u8(mut r)?
+            next.options = set(next.options, field, world.codec.u8(mut r)?)?
+        }
+        // rename(name)
+        3 => next.name = world.codec.blob(mut r, 64)?
+        // version(n)
+        4 => next.version = world.codec.u16(mut r)?
+        // mirror()
+        5 => mirror(mut next.tiles)
+        // undo() and redo()
+        6 | 7 => {
+            world.codec.done(r)?
+            let from = if tag == 6 { std.mem.take(mut d.undo) } else { std.mem.take(mut d.redo) }
+            if (try from.pop()).ok() is .Some(x) {
+                let old = std.mem.replace(mut d.now, x.clone())
+                if tag == 6 { d.redo.push(move old) } else { d.undo.push(move old) }
+            }
+            if tag == 6 { d.undo = move from } else { d.redo = move from }
+            return
+        }
+        _ => fail world.codec.Reject { why: .BadTag }
+    }
+    world.codec.done(r)?
+    d.push(move next)
+}
+
+/// Paints one cell. A start moves when painted elsewhere, and nothing else can cover one.
+fn paint(mut tiles: Vec<u8>, tile: u8, cell: u8) fails { world.codec.Reject } {
+    if tile > 4 || cell > 63 { fail world.codec.Reject { why: .BadInput } }
+    let i = cell.to_u64()
+    if tiles[i] == 2 || tiles[i] == 3 { return }
+    if tile == 2 || tile == 3 {
+        for t in mut tiles {
+            if t == tile { t = 0 }
+        }
+    }
+    tiles[i] = tile
+}
+
+/// Changes one option and resets the ones that depended on its old value.
+fn set(o: world.spec.Options, field: u8, value: u8) -> world.spec.Options fails { world.codec.Reject } {
+    if field > 8 { fail world.codec.Reject { why: .BadTag } }
+    let x = o.encode()
+    x[field.to_u64()] = value
+    if field == 1 { x[6] = 255 }
+    if field == 2 { x[3] = 255 }
+    let r = std.bytes.Reader.new(x)
+    world.spec.Options.read(mut r)?.fill()
+}
+
+/// Copies the top half onto the bottom with a half turn. Seat 0 keeps its start.
+fn mirror(mut tiles: Vec<u8>) {
+    let home: u64 = 0
+    for i in 0..64u64 {
+        if tiles[i] == 2 { home = i }
+        if tiles[i] == 2 || tiles[i] == 3 { tiles[i] = 0 }
+    }
+    for i in 0..32u64 { tiles[63 - i] = tiles[i] }
+    tiles[home] = 2
+    tiles[63 - home] = 3
+}
+
+// Practice.
+
+/// A practice match has its own id, so its random bits never match a real channel's.
+fn practice_id(bytes: [u8], seed: u32) -> world.codec.Digest {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(world.codec.hash("wc/bytes", bytes).b)
+    w.push_u32_le(seed)
+    world.codec.hash("wc/practice", w.view_of())
+}
+
+struct Practice { game: world.game.Game, world: world.ecs.World }
+
+/// Reads a game and a seed, and sets the board up.
+fn practice(mut r: std.bytes.Reader) -> Practice fails { world.codec.Reject } {
+    let bytes = content(mut r)?
+    let seed = world.codec.u32(mut r)?
+    let game = world.game.load(bytes)?
+    let world = game.begin(practice_id(bytes, seed), bytes)?
+    Practice { game: move game, world: move world }
+}
+
+fn read_pairs(mut r: std.bytes.Reader) -> Vec<(u8, u8)> fails { world.codec.Reject } {
+    let out: Vec<(u8, u8)> = []
+    for _ in 0..world.codec.count(mut r, world.game.TICKS.to_u64())? {
+        let a = world.codec.u8(mut r)?
+        out.push((a, world.codec.u8(mut r)?))
+    }
+    out
+}
+
+fn put_world(mut w: std.bytes.Writer, x: world.ecs.World) {
+    w.push_bytes(x.root().b)
+    let b = std.bytes.Writer.new()
+    x.encode(mut b)
+    world.codec.put_blob(mut w, b.view_of())
+}
+
+fn put_frame(mut w: std.bytes.Writer, a: u8, b: u8, x: world.ecs.World) {
+    w.push_u8(a)
+    w.push_u8(b)
+    x.put_events(mut w)
+    put_world(mut w, x)
+}
+
+// The opponent.
+
+/// How far ahead `seat` is.
+fn lead(b: world.game.Board, seat: u8) -> i64 {
+    let d = b.s.to_i64() - b.t.to_i64()
+    if seat == 0 { d } else { -d }
+}
+
+fn cell_of(b: world.game.Board, seat: u8) -> u32 { if seat == 0 { b.p } else { b.q } }
+
+fn play(c: world.game.Cart, b: world.game.Board, seat: u8, mine: u8, theirs: u8) -> world.game.Board {
+    if seat == 0 { c.step(b, mine, theirs, 0) } else { c.step(b, theirs, mine, 0) }
+}
+
+@derive(Copy)
+struct Path { board: world.game.Board, first: u8 }
+
+/// Where to go, and how many points are there.
+@derive(Copy)
+struct Aim { action: u8, gain: i64 }
+
+/// The first move of a shortest path to points if the rival stands still, or `STAY`.
+fn toward(c: world.game.Cart, b: world.game.Board, seat: u8) -> Aim {
+    let seen: u64 = 1u64 << cell_of(b, seat)
+    let queue: Vec<Path> = [Path { board: b, first: 255 }]
+    let at: u64 = 0
+    while at < queue.len() {
+        let from = queue[at]
+        at += 1
+        for action in 0..=4u8 {
+            let next = play(c, from.board, seat, action, 0)
+            let first = if from.first == 255 { action } else { from.first }
+            let gain = lead(next, seat) - lead(from.board, seat)
+            if gain > 0 { return Aim { action: first, gain } }
+            // Leaving a hill costs a point and can be worth it. A trap or a catch is not.
+            if gain < -1 || world.game.has(seen, cell_of(next, seat)) { continue }
+            seen = seen | 1u64 << cell_of(next, seat)
+            queue.push(Path { board: next, first })
+        }
+    }
+    Aim { action: 0, gain: 1 }
+}
+
+/// The lead after `mine` against the reply that hurts most.
+fn worst(c: world.game.Cart, b: world.game.Board, seat: u8, mine: u8) -> i64 {
+    let low = lead(play(c, b, seat, mine, 0), seat)
+    for reply in 1..=4u8 {
+        let d = lead(play(c, b, seat, mine, reply), seat)
+        if d < low { low = d }
+    }
+    low
+}
+
+/// A move for `seat` in any cartridge, found by running its rules. It heads for the nearest
+/// points unless some reply could cost at least as much as those points are worth.
+pub fn suggest(c: world.game.Cart, b: world.game.Board, seat: u8) -> u8 {
+    let aim = toward(c, b, seat)
+    let best = aim.action
+    let best_worst = worst(c, b, seat, best) + aim.gain - 1
+    for action in 0..=4u8 {
+        let w = worst(c, b, seat, action)
+        if w > best_worst {
+            best_worst = w
+            best = action
+        }
+    }
+    best
+}
+
+// The ABI, ops 40 to 50.
+
+fn put_problems(mut w: std.bytes.Writer, xs: Vec<world.spec.Problem>) {
+    w.push_u32_le(xs.len().to_u32())
+    for x in xs {
+        w.push_u8(if x.fatal { 1 } else { 0 })
+        w.push_u8(match x.cell { .Some(c) => c.to_u8(), .None => 255 })
+        world.codec.put_blob(mut w, std.bytes.of_str(x.text))
+    }
+}
+
+fn put_description(mut w: std.bytes.Writer, bytes: [u8]) fails { world.codec.Reject } {
+    let g = world.game.load(bytes)?
+    let rules: Vec<str> = []
+    if g.cart is .Some(c) {
+        w.push_u8(1)
+        w.push_u16_le(c.version)
+        world.codec.put_blob(mut w, c.name)
+        w.push_bytes(c.tiles())
+        w.push_u32_le(c.module.cost)
+        if c.options is .Some(o) {
+            w.push_u8(1)
+            w.push_bytes(o.encode())
+            rules = o.explain()
+        } else {
+            w.push_u8(0)
+            rules = ["This game has its own code. The studio cannot describe it."]
+        }
+    } else {
+        w.push_u8(0)
+        w.push_u16_le(1)
+        world.codec.put_blob(mut w, b"Gem Rush")
+        w.push_bytes(bytes[4..])
+        w.push_u32_le(0)
+        w.push_u8(0)
+        rules = world.spec.Options.new().explain()
+    }
+    w.push_bytes(world.codec.hash("wc/bytes", bytes).b)
+    w.push_u32_le(rules.len().to_u32())
+    for x in rules { world.codec.put_blob(mut w, std.bytes.of_str(x)) }
+}
+
+/// Any content a chain row can name. `load` decides whether it is a game.
+fn content(mut r: std.bytes.Reader) -> Vec<u8> fails { world.codec.Reject } {
+    world.codec.blob(mut r, world.chain.MAX_CONTENT.to_u64())?
+}
+
+/// A spec whose options may use 255 for "whatever fits".
+fn spec_in(mut r: std.bytes.Reader) -> world.spec.Spec fails { world.codec.Reject } {
+    let s = world.spec.Spec.read(mut r)?
+    s.options = s.options.fill()
+    s
+}
+
+pub fn call(op: u32, mut r: std.bytes.Reader, mut w: std.bytes.Writer) fails { world.codec.Reject } {
+    match op {
+        // game_templates() -> cartridges
+        40 => {
+            let all = templates()
+            w.push_u32_le(all.len().to_u32())
+            for s in all { world.codec.put_blob(mut w, s.compile()) }
+        }
+        // game_describe(bytes) -> kind, version, name, tiles, cost, options, digest, rules
+        41 => put_description(mut w, content(mut r)?)?
+        // game_build(spec) -> cartridge
+        42 => {
+            let s = spec_in(mut r)?
+            if !s.faults().is_empty() { fail world.codec.Reject { why: .BadMap } }
+            w.push_bytes(s.compile())
+        }
+        // game_check(spec) -> problems
+        43 => put_problems(mut w, problems(spec_in(mut r)?))
+        // game_practice(bytes, seed, pairs) -> tick, finished, root, match world, as session_view
+        44 => {
+            let m = practice(mut r)?
+            for x in read_pairs(mut r)? { m.game.step(mut m.world, x.0, x.1)? }
+            w.push_u32_le(world.rules.tick(m.world)?)
+            w.push_u8(if world.rules.finished(m.world)? { 1 } else { 0 })
+            put_world(mut w, m.world)
+        }
+        // game_trace(bytes, seed, pairs) -> per tick: actions, events, root, match world
+        45 => {
+            let m = practice(mut r)?
+            let pairs = read_pairs(mut r)?
+            w.push_u32_le(pairs.len().to_u32() + 1)
+            put_frame(mut w, 0, 0, m.world)
+            for x in pairs {
+                m.game.step(mut m.world, x.0, x.1)?
+                put_frame(mut w, x.0, x.1, m.world)
+            }
+        }
+        // game_suggest(bytes, seed, pairs, seat) -> action
+        46 => {
+            let m = practice(mut r)?
+            for x in read_pairs(mut r)? { m.game.step(mut m.world, x.0, x.1)? }
+            w.push_u8(choose(m.game, m.world, world.codec.u8(mut r)?)?)
+        }
+        // The bot sees only the verified session and takes one action per signed head.
+        51 => {
+            let s = world.channel.Session.decode(world.codec.blob(mut r, 65536)?)?
+            w.push_u8(choose(s.run.game, s.run.world, world.codec.u8(mut r)?)?)
+        }
+        // game_step(bytes, tick, a, b, p, q, s, t, marks, rnd) -> p, q, s, t, marks, exactly as
+        // the cartridge returned them. Tests compare this with another WebAssembly engine.
+        47 => {
+            let c = world.game.Cart.decode(content(mut r)?)?
+            let x = [0u32; 7]
+            for i in 0..7u64 { x[i] = world.codec.u32(mut r)? }
+            let marks = world.codec.u64(mut r)?
+            let b = world.game.Board { tick: x[0], p: x[3], q: x[4], s: x[5], t: x[6], marks }
+            if x[1] > 255 || x[2] > 255 { fail world.codec.Reject { why: .BadInput } }
+            for v in c.raw(b, x[1].to_u8(), x[2].to_u8(), world.codec.u64(mut r)?) { w.push_u64_le(v) }
+        }
+        // draft_open(bytes) -> draft
+        48 => w.push_bytes(Draft.open(content(mut r)?)?.encode())
+        // draft_edit(draft, command) -> draft
+        49 => {
+            let d = Draft.decode(world.codec.blob(mut r, 65536)?)?
+            d.edit(world.codec.blob(mut r, 8192)?)?
+            w.push_bytes(d.encode())
+        }
+        // draft_view(draft) -> spec, undo steps, redo steps, problems, cartridge or nothing
+        50 => {
+            let d = Draft.decode(world.codec.blob(mut r, 65536)?)?
+            w.push_bytes(d.now.encode())
+            w.push_u32_le(d.undo.len().to_u32())
+            w.push_u32_le(d.redo.len().to_u32())
+            put_problems(mut w, problems(d.now))
+            let built: Vec<u8> = if d.now.faults().is_empty() { d.now.compile() } else { [] }
+            world.codec.put_blob(mut w, built)
+        }
+        _ => fail world.codec.Reject { why: .UnknownOp }
+    }
+}
+
+fn choose(game: world.game.Game, w: world.ecs.World, seat: u8) -> u8 fails { world.codec.Reject } {
+    if seat > 1 { fail world.codec.Reject { why: .BadInput } }
+    let b = world.game.board_of(w)?
+    if game.cart is .Some(c) { return suggest(c, b, seat) }
+    let c = world.game.Cart.decode(classic(w.row(world.schema.TILES, 0)?).compile())?
+    suggest(c, b, seat)
+}

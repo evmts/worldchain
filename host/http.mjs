@@ -20,11 +20,17 @@ export async function body(req) {
  * A route returns bytes, a plain object for JSON, or undefined if it answered by itself.
  */
 export function serve({ port, origin = `http://127.0.0.1:${port}`, runtime, genesis, wasm, routes = async () => null }) {
+  // Browsers offer passkeys at `localhost` but not at an IP address. Both names mean this machine.
+  const origins = [origin, origin.replace('//127.0.0.1:', '//localhost:')];
+  const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
   const server = http.createServer(async (req, res) => {
-    if (req.headers.host !== `127.0.0.1:${port}` || (req.headers.origin && req.headers.origin !== origin)) {
+    if (!hosts.includes(req.headers.host) || (req.headers.origin && !origins.includes(req.headers.origin))) {
       return res.writeHead(403).end();
     }
-    res.setHeader('access-control-allow-origin', origin);
+    res.setHeader('access-control-allow-origin', req.headers.origin ?? origin);
+    res.setHeader('vary', 'Origin');
+    res.setHeader('x-content-type-options', 'nosniff');
+    res.setHeader('content-security-policy', "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' http://localhost:* http://127.0.0.1:*; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
     const send = (status, type, data) => res.writeHead(status, { ...CORS, 'content-type': type, 'cache-control': 'no-store' }).end(data);
     try {
       if (req.method === 'OPTIONS') return send(204, 'text/plain');

@@ -1,0 +1,7 @@
+Worldchain includes a Blood implementation of a profile of Commonware Simplex.
+Reference source copyright (c) 2026 Commonware, Inc.
+https://github.com/commonwarexyz/monorepo/tree/6266975a3acf92e903269e1ec4e3ffbfaff6669a/consensus/src/simplex
+The upstream licenses are reproduced in docs/licenses/commonware-apache.txt
+and docs/licenses/commonware-mit.txt. The original Rust code was rewritten
+in Blood with Worldchain-specific messages, persistence and execution.
+See docs/simplex.md for scope and differences.

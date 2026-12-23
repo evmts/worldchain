@@ -72,21 +72,27 @@ priv fn run(op: u32, input: [u8]) -> Vec<u8> fails { world.codec.Reject } {
             let now = world.codec.u32(mut r)?
             let n = world.consensus.Node.decode(world.codec.blob(mut r, MAX)?)?
             let acts = n.step(seed, now, world.codec.blob(mut r, MAX)?)?
-            world.codec.put_blob(mut w, n.encode())
+            let after = n.encode()
+            // The next call could not read a larger node, so this one must not have happened.
+            if after.len() > MAX { fail world.codec.Reject { why: .Full } }
+            world.codec.put_blob(mut w, after)
             put_actions(mut w, acts)
         }
-        // node_view(node) -> chain, epoch, final height, final hash, tip height, tip hash, pool size,
+        // node_view(node) -> chain, view, final height, final hash, tip height, tip hash, pool size,
         //   final world, tip world, tip world with the pool applied (the optimistic overlay)
         5 => {
             let n = world.consensus.Node.decode(world.codec.blob(mut r, MAX)?)?
             let tip = n.tip_world()
             w.push_bytes(n.chain.b)
-            w.push_u32_le(n.epoch)
+            w.push_u32_le(n.view)
             w.push_u32_le(world.chain.height(n.world)?)
             w.push_bytes(n.final_hash.b)
             w.push_u32_le(world.chain.height(tip)?)
             w.push_bytes(n.tip_hash().b)
             w.push_u32_le(n.pool.len().to_u32())
+            w.push_u32_le(n.rounds.len().to_u32())
+            w.push_u32_le(world.consensus.MAX_ROUNDS.to_u32())
+            w.push_u32_le(n.tree.len().to_u32())
             world_out(mut w, n.world)
             world_out(mut w, tip)
             world.chain.begin_frame(mut tip, world.chain.height(tip)? + 1)?
@@ -181,7 +187,7 @@ priv fn run(op: u32, input: [u8]) -> Vec<u8> fails { world.codec.Reject } {
             for _ in 0..world.codec.count(mut r, world.channel.LAG.to_u64() + 1)? {
                 let a = world.codec.u8(mut r)?
                 let b = world.codec.u8(mut r)?
-                if !world.rules.finished(s.run.world)? { world.rules.step(mut s.run.world, a, b)? }
+                if !world.rules.finished(s.run.world)? { s.run.game.step(mut s.run.world, a, b)? }
             }
             w.push_u32_le(world.rules.tick(s.run.world)?)
             w.push_u8(if world.rules.finished(s.run.world)? { 1 } else { 0 })
@@ -221,6 +227,305 @@ priv fn run(op: u32, input: [u8]) -> Vec<u8> fails { world.codec.Reject } {
             let d = world.codec.digest(mut r)?
             if !world.codec.verify(key, d, world.codec.sig(mut r)?) { fail world.codec.Reject { why: .BadSignature } }
         }
+        // Arcade state, verified publication, consent and replay.
+        100 => {
+            let a = world.arcade.read(mut r)?
+            let event = world.codec.u8(mut r)?
+            world.arcade.dispatch(a, event, world.codec.u32(mut r)?)?.write(mut w)
+        }
+        101 => {
+            let shared = world_in(mut r)?
+            let publisher = world.codec.u32(mut r)?
+            w.push_u32_le(world.arcade.find(shared, publisher, world.codec.digest(mut r)?)?)
+        }
+        102 => w.push_bytes(world.arcade.publish(world.codec.blob(mut r, world.chain.MAX_CONTENT.to_u64())?)?)
+        103 => {
+            let game = world.codec.u32(mut r)?
+            let hub = world.codec.u32(mut r)?
+            world.arcade.consent(game, hub, open_in(mut r)?)?
+        }
+        104 => {
+            let start = world.codec.blob(mut r, MAX)?
+            w.push_bytes(world.arcade.replay(start, mut r)?)
+        }
+        // Local rollback, queued sends, timeline inspection and simulated packet loss.
+        25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 => world.rollback.dispatch(op, mut r, mut w)?
+        // root_plan(chain, world, root key, steps of kind and body) -> per step: nonce, digest to sign
+        60 => {
+            let chain = world.codec.digest(mut r)?
+            let x = world_in(mut r)?
+            let root = world.codec.digest(mut r)?
+            let steps: Vec<world.wallet.Step> = []
+            for _ in 0..world.codec.count(mut r, world.chain.MAX_TXS)? {
+                let kind = world.codec.u8(mut r)?
+                steps.push(world.wallet.Step { kind, body: world.codec.blob(mut r, world.chain.MAX_TX)? })
+            }
+            for p in world.wallet.root_plan(x, chain, root, steps)? {
+                w.push_u32_le(p.nonce)
+                w.push_bytes(p.digest.b)
+            }
+        }
+        // seal_tx(tag, key, nonce, body, signature) -> tx. The chain checks it.
+        61 => {
+            let tag = world.codec.u8(mut r)?
+            let key = world.codec.digest(mut r)?
+            let nonce = world.codec.u32(mut r)?
+            let body = world.codec.blob(mut r, world.chain.MAX_TX)?
+            w.push_bytes(world.chain.put_tx(tag, key, nonce, body, world.codec.sig(mut r)?))
+        }
+        // enroll_digest(chain, root key, access key) -> digest for the access key to sign
+        62 => {
+            let chain = world.codec.digest(mut r)?
+            let root = world.codec.digest(mut r)?
+            w.push_bytes(world.wallet.enroll_digest(chain, root, world.codec.digest(mut r)?).b)
+        }
+        // authorize_body(world, access key, scopes, term in blocks, credits, actions, proof) -> body
+        63 => {
+            let x = world_in(mut r)?
+            let key = world.codec.digest(mut r)?
+            let scopes = world.codec.u32(mut r)?
+            let term = world.codec.u32(mut r)?
+            let credits = world.codec.u32(mut r)?
+            let actions = world.codec.u32(mut r)?
+            w.push_bytes(world.wallet.authorize_body(x, key, scopes, term, credits, actions, world.codec.sig(mut r)?)?)
+        }
+        // access_plan(chain, world, access key, kind, body) -> nonce, digest to sign
+        64 => {
+            let chain = world.codec.digest(mut r)?
+            let x = world_in(mut r)?
+            let key = world.codec.digest(mut r)?
+            let kind = world.codec.u8(mut r)?
+            let p = world.wallet.access_plan(x, chain, key, kind, world.codec.blob(mut r, world.chain.MAX_TX)?)?
+            w.push_u32_le(p.nonce)
+            w.push_bytes(p.digest.b)
+        }
+        // open_plan(chain, world, opening, map bytes, key) -> seat, serial, digest to sign
+        65 => {
+            let chain = world.codec.digest(mut r)?
+            let x = world_in(mut r)?
+            let o = open_in(mut r)?
+            let map = world.codec.blob(mut r, MAX)?
+            let p = world.wallet.open_plan(x, chain, o, map, world.codec.digest(mut r)?)?
+            w.push_u8(p.seat)
+            w.push_u32_le(p.serial)
+            w.push_bytes(p.digest.b)
+        }
+        // open_verify(world, opening, seat, serial, signature)
+        66 => {
+            let x = world_in(mut r)?
+            let o = open_in(mut r)?
+            let seat = world.codec.u8(mut r)?
+            let serial = world.codec.u32(mut r)?
+            if seat > 1 { fail world.codec.Reject { why: .NotMine } }
+            let _ = world.wallet.seat_signer(x, o.id(), o.seats[seat.to_u64()], serial, world.codec.sig(mut r)?)?
+        }
+        // open_tx(opening, two serials, signatures by seat 0, seat 1 and the hub) -> tx
+        67 => {
+            let o = open_in(mut r)?
+            let s0 = world.codec.u32(mut r)?
+            let s1 = world.codec.u32(mut r)?
+            let a = world.codec.sig(mut r)?
+            let b = world.codec.sig(mut r)?
+            w.push_bytes(world.wallet.open_tx(o, [s0, s1], [a, b, world.codec.sig(mut r)?]))
+        }
+        // act_plan(session, key, seat, action) -> digest to sign
+        68 => {
+            let s = session_in(mut r)?
+            let key = world.codec.digest(mut r)?
+            let seat = world.codec.u8(mut r)?
+            w.push_bytes(s.act_digest(key, seat, world.codec.u8(mut r)?)?.b)
+        }
+        // Games: templates, building, practice and the editor.
+        n if n >= 40 && n < 60 => world.studio.call(n, mut r, mut w)?
+        // pong_init(seed, win_score) -> state, view
+        80 => {
+            let seed = world.codec.u32(mut r)?
+            let win_score = world.codec.u32(mut r)?
+            let st = world.pong.PongState.new(seed, win_score)?
+            world.codec.put_blob(mut w, st.encode())
+            st.put_view(mut w)?
+        }
+        // pong_step(state, in_a, in_b) -> state, delta, view
+        81 => {
+            let st = world.pong.PongState.decode(world.codec.blob(mut r, MAX)?)?
+            let in_a = world.codec.u8(mut r)?
+            let in_b = world.codec.u8(mut r)?
+            st.step(in_a, in_b)?
+            world.codec.put_blob(mut w, st.encode())
+            world.codec.put_blob(mut w, st.scene.delta.encode())
+            st.put_view(mut w)?
+        }
+        // pong_step_many(state, count, [in_a, in_b]*) -> state, view
+        82 => {
+            let st = world.pong.PongState.decode(world.codec.blob(mut r, MAX)?)?
+            let n = world.codec.count(mut r, 100_000)?
+            for _ in 0..n {
+                let in_a = world.codec.u8(mut r)?
+                let in_b = world.codec.u8(mut r)?
+                st.step(in_a, in_b)?
+            }
+            world.codec.put_blob(mut w, st.encode())
+            st.put_view(mut w)?
+        }
+        // pong_view(state) -> view
+        83 => {
+            let st = world.pong.PongState.decode(world.codec.blob(mut r, MAX)?)?
+            st.put_view(mut w)?
+        }
+        // pong_undo(state, delta) -> state, view
+        84 => {
+            let st = world.pong.PongState.decode(world.codec.blob(mut r, MAX)?)?
+            let delta = world.scene.SceneDelta.decode(world.codec.blob(mut r, MAX)?)?
+            st.undo(delta)?
+            world.codec.put_blob(mut w, st.encode())
+            st.put_view(mut w)?
+        }
+        // pong_scrub(seed, win_score, target_tick, count, [in_a, in_b]*) -> state, view
+        85 => {
+            let seed = world.codec.u32(mut r)?
+            let win_score = world.codec.u32(mut r)?
+            let target_tick = world.codec.u32(mut r)?.to_u64()
+            let n = world.codec.count(mut r, 100_000)?
+            if target_tick > n { fail world.codec.Reject { why: .OutOfBounds } }
+            let st = world.pong.PongState.new(seed, win_score)?
+            for i in 0..n {
+                let in_a = world.codec.u8(mut r)?
+                let in_b = world.codec.u8(mut r)?
+                if i < target_tick {
+                    st.step(in_a, in_b)?
+                } else if (in_a > world.pong.IN_RIGHT && in_a != world.pong.IN_AI) || (in_b > world.pong.IN_RIGHT && in_b != world.pong.IN_AI) {
+                    fail world.codec.Reject { why: .BadInput }
+                }
+            }
+            world.codec.put_blob(mut w, st.encode())
+            st.put_view(mut w)?
+        }
+        // pong_apply_delta(state, delta) -> state, view
+        86 => {
+            let st = world.pong.PongState.decode(world.codec.blob(mut r, MAX)?)?
+            let delta = world.scene.SceneDelta.decode(world.codec.blob(mut r, MAX)?)?
+            st.apply_delta(delta)?
+            world.codec.put_blob(mut w, st.encode())
+            st.put_view(mut w)?
+        }
+        // physics_step(world, dt_fx, substeps) -> world, contacts, triggers
+        87 => {
+            let pw = world.physics.PhysicsWorld.decode(world.codec.blob(mut r, MAX)?)?
+            let dt = world.physics.read_i32(mut r)?
+            let substeps = world.codec.u32(mut r)?
+            let res = pw.step(dt, substeps)?
+            world.codec.put_blob(mut w, pw.encode())
+            w.push_u32_le(res.contacts.len().to_u32())
+            for c in res.contacts { c.encode(mut w) }
+            w.push_u32_le(res.triggers.len().to_u32())
+            for tr in res.triggers { tr.encode(mut w) }
+        }
+        // physics_query_aabb(world, min_x, min_y, max_x, max_y) -> entities
+        88 => {
+            let pw = world.physics.PhysicsWorld.decode(world.codec.blob(mut r, MAX)?)?
+            let area = world.physics.Aabb {
+                min_x: world.physics.read_i32(mut r)?
+                min_y: world.physics.read_i32(mut r)?
+                max_x: world.physics.read_i32(mut r)?
+                max_y: world.physics.read_i32(mut r)?
+            }
+            let hits = pw.query_aabb(area)
+            w.push_u32_le(hits.len().to_u32())
+            for e in hits { w.push_u32_le(e) }
+        }
+        // physics_find_path(width, height, cells, sx, sy, gx, gy) -> path
+        89 => {
+            let width = world.codec.u32(mut r)?
+            let height = world.codec.u32(mut r)?
+            let cells = world.codec.blob(mut r, 4096)?
+            let start = world.physics.GridPos { x: world.codec.u32(mut r)?, y: world.codec.u32(mut r)? }
+            let goal = world.physics.GridPos { x: world.codec.u32(mut r)?, y: world.codec.u32(mut r)? }
+            let path = world.physics.find_path(world.physics.GridMap { width, height, cells: move cells }, start, goal)?
+            w.push_u32_le(path.len().to_u32())
+            for p in path {
+                w.push_u32_le(p.x)
+                w.push_u32_le(p.y)
+            }
+        }
+        // physics_line_of_sight(width, height, cells, x0, y0, x1, y1) -> visible(u8)
+        90 => {
+            let width = world.codec.u32(mut r)?
+            let height = world.codec.u32(mut r)?
+            let cells = world.codec.blob(mut r, 4096)?
+            let a = world.physics.GridPos { x: world.codec.u32(mut r)?, y: world.codec.u32(mut r)? }
+            let b = world.physics.GridPos { x: world.codec.u32(mut r)?, y: world.codec.u32(mut r)? }
+            let ok = world.physics.line_of_sight(world.physics.GridMap { width, height, cells: move cells }, a, b)?
+            w.push_u8(if ok { 1 } else { 0 })
+        }
+        // pong_query(state, required_u16s, excluded_u16s) -> entities
+        91 => {
+            let st = world.pong.PongState.decode(world.codec.blob(mut r, MAX)?)?
+            let req: Vec<u16> = []
+            for _ in 0..world.codec.count(mut r, 64)? { req.push(world.codec.u16(mut r)?) }
+            let exc: Vec<u16> = []
+            for _ in 0..world.codec.count(mut r, 64)? { exc.push(world.codec.u16(mut r)?) }
+            let hits = world.scene.query_with(st.scene.world, req.view_of(), exc.view_of())
+            w.push_u32_le(hits.len().to_u32())
+            for e in hits { w.push_u32_le(e) }
+        }
+        // pong_changed(state, required_u16s, changed_u16s, since_tick) -> entities
+        92 => {
+            let st = world.pong.PongState.decode(world.codec.blob(mut r, MAX)?)?
+            let req: Vec<u16> = []
+            for _ in 0..world.codec.count(mut r, 64)? { req.push(world.codec.u16(mut r)?) }
+            let chg: Vec<u16> = []
+            for _ in 0..world.codec.count(mut r, 64)? { chg.push(world.codec.u16(mut r)?) }
+            let since_tick = world.codec.u32(mut r)?
+            let hits = st.scene.query_changed(req.view_of(), chg.view_of(), since_tick)
+            w.push_u32_le(hits.len().to_u32())
+            for e in hits { w.push_u32_le(e) }
+        }
+        // pong_roots_verify(state) -> incremental_root(32), full_root(32), last_rehashed(u32)
+        93 => {
+            let st = world.pong.PongState.decode(world.codec.blob(mut r, MAX)?)?
+            w.push_bytes(st.scene.incremental_root().b)
+            w.push_bytes(st.scene.world.root().b)
+            w.push_u32_le(st.scene.last_rehashed)
+        }
+        // platformer_init(seed) -> state, view
+        94 => {
+            let seed = world.codec.u32(mut r)?
+            let st = world.platformer.PlatformerState.new(seed)?
+            world.codec.put_blob(mut w, st.encode())
+            st.put_view(mut w)?
+        }
+        // platformer_step(state, input) -> state, delta, view
+        95 => {
+            let st = world.platformer.PlatformerState.decode(world.codec.blob(mut r, MAX)?)?
+            let act = world.codec.u8(mut r)?
+            st.step(act)?
+            world.codec.put_blob(mut w, st.encode())
+            world.codec.put_blob(mut w, st.scene.delta.encode())
+            st.put_view(mut w)?
+        }
+        // platformer_step_many(state, count, [input]*) -> state, view
+        96 => {
+            let st = world.platformer.PlatformerState.decode(world.codec.blob(mut r, MAX)?)?
+            let n = world.codec.count(mut r, 100_000)?
+            for _ in 0..n { st.step(world.codec.u8(mut r)?)? }
+            world.codec.put_blob(mut w, st.encode())
+            st.put_view(mut w)?
+        }
+        // platformer_view(state) -> view
+        97 => {
+            let st = world.platformer.PlatformerState.decode(world.codec.blob(mut r, MAX)?)?
+            st.put_view(mut w)?
+        }
+        // platformer_undo(state, delta) -> state, view
+        98 => {
+            let st = world.platformer.PlatformerState.decode(world.codec.blob(mut r, MAX)?)?
+            let delta = world.scene.SceneDelta.decode(world.codec.blob(mut r, MAX)?)?
+            st.scene.apply_backward(delta)?
+            world.codec.put_blob(mut w, st.encode())
+            st.put_view(mut w)?
+        }
+        // Rooms.
+        n if n >= 110 && n < 130 => world.room_abi.dispatch(n, mut r, mut w)?
         _ => fail world.codec.Reject { why: .UnknownOp }
     }
     world.codec.done(r)?
@@ -249,10 +554,11 @@ priv fn put_actions(mut w: std.bytes.Writer, acts: Vec<world.consensus.Action>) 
                 w.push_u32_le(height)
                 world.codec.put_blob(mut w, cert)
             }
-            .Notarized(b) => {
+            .Certified(b) => {
                 w.push_u8(5)
                 world.codec.put_blob(mut w, b)
             }
+            .Persist => w.push_u8(6)
         }
     }
 }

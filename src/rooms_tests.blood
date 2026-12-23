@@ -1,0 +1,300 @@
+namespace world.rooms
+
+// `seed`, `id`, `pad`, `words` and `ready` come from the chain tests: hub 1 is bonded, ann 2 and
+// bob 3 have joined, map 4 is published and the height is 1. Cat 5 and dan 6 join here.
+
+priv fn sd(name: str) -> world.codec.Digest { world.chain.seed(name) }
+priv fn key(name: str) -> world.codec.Digest { world.codec.public(sd(name)) }
+
+priv fn names() -> Vec<str> { ["", "hub", "a", "b", "", "c", "d"] }
+
+priv fn who(account: u32) -> world.codec.Digest { sd(names()[account.to_u64()]) }
+
+priv fn players() -> world.ecs.World fails { world.codec.Reject } {
+    let w = world.chain.ready()?
+    step(mut w, [
+        world.chain.sign_tx(sd("c"), world.chain.id(), world.chain.JOIN, 0, world.chain.pad("cat"))
+        world.chain.sign_tx(sd("d"), world.chain.id(), world.chain.JOIN, 0, world.chain.pad("dan"))
+    ])?
+    w
+}
+
+/// Every block here also passes the checks a validator runs on someone else's block.
+priv fn step(mut w: world.ecs.World, move txs: Vec<Vec<u8>>) fails { world.codec.Reject } {
+    let (b, after) = world.chain.build(w, world.chain.id(), sd("parent"), 1, 0, txs)?
+    assert b.txs.len() == txs.len()
+    assert world.chain.execute(w, b)?.root() == after.root()
+    w = move after
+}
+
+priv fn why(w: world.ecs.World, tx: Vec<u8>) -> Option<world.codec.Why> {
+    let t = w.clone()
+    try {
+        world.chain.frame(mut t, world.chain.id(), world.chain.height(w)? + 1, [tx.clone()])?
+        .None
+    } catch { world.codec.Reject { why } => .Some(why) }
+}
+
+priv fn skip(mut w: world.ecs.World, height: u32) fails { world.codec.Reject } {
+    world.chain.frame(mut w, world.chain.id(), height, [])?
+}
+
+priv fn terms(w: world.ecs.World, parent: u32, operator: u32, members: Vec<u32>) -> Terms fails { world.codec.Reject } {
+    Terms {
+        chain: world.chain.id()
+        room: 0
+        id: world.codec.Digest.zero()
+        epoch: 1
+        seq: 0
+        parent
+        operator
+        members: members.clone()
+        game: sd("game")
+        commit: sd("state 0")
+        term: 100
+        valid_until: world.chain.height(w)? + 30
+    }
+}
+
+/// The next epoch of a room, unsigned.
+priv fn turn(w: world.ecs.World, e: u32, operator: u32, members: Vec<u32>, seq: u32) -> Terms fails { world.codec.Reject } {
+    let x = room_of(w, e)?
+    Terms { room: e, id: x.id, epoch: x.epoch + 1, seq, game: x.game, commit: sd("turned"), ..terms(w, x.parent, operator, members)? }
+}
+
+priv fn sign_all(t: Terms, all: Vec<u32>) -> Vec<u8> fails { world.codec.Reject } {
+    let sigs = [world.codec.sign(who(m), t.digest()) for m in all]
+    terms_tx(t, [0u32 for _ in all], sigs)?
+}
+
+priv fn agree(w: world.ecs.World, t: Terms) -> Vec<u8> fails { world.codec.Reject } {
+    let before: Option<Room> = if t.room == 0 { .None } else { .Some(room_of(w, t.room)?) }
+    sign_all(t, signers(t, before))?
+}
+
+priv fn check_by(x: Room, e: u32, epoch: u32, seq: u32, state: str, last: bool, by: Vec<u32>) -> Vec<u8> {
+    let d = check_digest(x.id, epoch, seq, sd(state), last)
+    check_tx(e, epoch, seq, sd(state), last, [world.codec.sign(who(m), d) for m in by])
+}
+
+priv fn opened(members: Vec<u32>) -> (world.ecs.World, u32) fails { world.codec.Reject } {
+    let w = players()?
+    let t = terms(w, 0, 1, members)?
+    step(mut w, [agree(w, t)?])?
+    let .Some(e) = find(w, t.digest()) else { fail world.codec.Reject { why: .NoChannel } }
+    (move w, e)
+}
+
+test "a room opens, records, renews and closes without touching anything else" {
+    let (w, e) = opened([2, 3, 5])?
+    let before = w.clone()
+    let x = room_of(w, e)?
+    assert x.epoch == 1 && x.seq == 0 && x.operator == 1 && x.deadline == 103 && world.chain.u32_eq(x.accounts(), [2, 3, 5])
+    step(mut w, [check_by(x, e, 1, 4, "s4", false, [2, 3, 5])])?
+    let y = room_of(w, e)?
+    assert y.seq == 4 && y.commit == sd("s4") && y.deadline == 104 && y.status == LIVE
+    step(mut w, [check_by(x, e, 1, 9, "s9", true, [2, 3, 5])])?
+    let z = room_of(w, e)?
+    assert z.status == CLOSED && z.commit == sd("s9") && z.deadline == 5 + GRACE
+    for id in [world.schema.WALLET, world.schema.BOND, world.schema.SCORE, world.schema.SEAT, world.schema.LEASE, world.schema.RECORD, world.schema.NONCE] {
+        assert w.each(id).len() == before.each(id).len()
+        for p in w.each(id) { assert std.slice.eq(w.row(id, p)?, before.row(id, p)?) }
+    }
+}
+
+test "every member must sign, in order, over this room, epoch and state" {
+    let (w, e) = opened([2, 3, 5])?
+    let x = room_of(w, e)?
+    assert why(w, check_by(x, e, 1, 1, "s", false, [2, 3, 5])) is .None
+    assert why(w, check_by(x, e, 1, 1, "s", false, [2, 3])) is .Some(.Truncated)
+    assert why(w, check_by(x, e, 1, 1, "s", false, [2, 3, 5, 5])) is .Some(.Trailing)
+    assert why(w, check_by(x, e, 1, 1, "s", false, [3, 2, 5])) is .Some(.BadSignature)
+    assert why(w, check_by(x, e, 1, 1, "s", false, [2, 3, 6])) is .Some(.BadSignature)
+    // The operator's signature stands in for nobody.
+    assert why(w, check_by(x, e, 1, 1, "s", false, [2, 3, 1])) is .Some(.BadSignature)
+    assert why(w, check_by(x, e, 2, 1, "s", false, [2, 3, 5])) is .Some(.StaleOpen)
+    // Signatures made for another room or for a checkpoint that does not close.
+    let other = Room { id: sd("other"), ..room_of(w, e)? }
+    assert why(w, check_by(other, e, 1, 1, "s", false, [2, 3, 5])) is .Some(.BadSignature)
+    let d = check_digest(x.id, 1, 1, sd("s"), false)
+    let sigs = [world.codec.sign(who(m), d) for m in x.accounts()]
+    assert why(w, check_tx(e, 1, 1, sd("s"), true, sigs)) is .Some(.BadSignature)
+}
+
+test "sequence numbers only rise, and closing cannot rewrite a recorded state" {
+    let (w, e) = opened([2, 3])?
+    let x = room_of(w, e)?
+    step(mut w, [check_by(x, e, 1, 5, "s5", false, [2, 3])])?
+    assert why(w, check_by(x, e, 1, 5, "s5", false, [2, 3])) is .Some(.StaleOpen)
+    assert why(w, check_by(x, e, 1, 4, "s4", true, [2, 3])) is .Some(.StaleOpen)
+    assert why(w, check_by(x, e, 1, 5, "other", true, [2, 3])) is .Some(.Diverged)
+    assert why(w, check_by(x, e, 1, 5, "s5", true, [2, 3])) is .None
+}
+
+test "an opening needs everyone it names and cannot cross chains" {
+    let w = players()?
+    let t = terms(w, 0, 1, [2, 3, 5])?
+    assert why(w, sign_all(t, [2, 3, 5, 1])?) is .None
+    assert why(w, sign_all(t, [2, 3, 5])?) is .Some(.Truncated)
+    assert why(w, sign_all(t, [2, 3, 6, 1])?) is .Some(.BadSignature)
+    assert why(w, sign_all(t, [2, 3, 5, 6])?) is .Some(.BadSignature)
+    // An operator who plays signs once.
+    let own = terms(w, 0, 3, [2, 3])?
+    assert why(w, sign_all(own, [2, 3])?) is .None
+    let foreign = Terms { chain: sd("other"), ..terms(w, 0, 1, [2, 3])? }
+    assert why(w, sign_all(foreign, [2, 3, 1])?) is .Some(.WrongChain)
+    assert why(w, sign_all(terms(w, 0, 1, [2])?, [2, 1])?) is .Some(.NoPlayer)
+    assert why(w, sign_all(terms(w, 0, 1, [3, 2])?, [3, 2, 1])?) is .Some(.Unsorted)
+    assert why(w, sign_all(terms(w, 0, 1, [2, 2])?, [2, 2, 1])?) is .Some(.Unsorted)
+    let late = Terms { valid_until: world.chain.height(w)? + 63, ..terms(w, 0, 1, [2, 3])? }
+    assert why(w, sign_all(late, [2, 3, 1])?) is .Some(.StaleOpen)
+    // A room that could lapse before its opening goes stale could be opened twice.
+    let short = Terms { term: 20, ..terms(w, 0, 1, [2, 3])? }
+    assert why(w, sign_all(short, [2, 3, 1])?) is .Some(.StaleOpen)
+}
+
+test "an opening works once, even after its room closes or lapses" {
+    let w = players()?
+    let t = Terms { valid_until: world.chain.height(w)? + 1 + world.chain.OPEN_WINDOW, term: 61, ..terms(w, 0, 1, [2, 3])? }
+    let tx = agree(w, t)?
+    step(mut w, [tx.clone()])?
+    assert why(w, tx) is .Some(.Taken)
+    let .Some(e) = find(w, t.digest()) else { fail world.codec.Reject { why: .NoChannel } }
+    let closed = w.clone()
+    step(mut closed, [check_by(room_of(w, e)?, e, 1, 1, "end", true, [2, 3])])?
+    for at in world.chain.height(w)? + 1..=t.valid_until + 4 {
+        // Lapsing live, and lapsing after an early close.
+        for start in [w.clone(), closed.clone()] {
+            let x = start.clone()
+            if world.chain.height(x)? >= at { continue }
+            world.chain.begin_frame(mut x, at)?
+            let got = try { world.chain.apply(mut x, world.chain.id(), tx)?; false } catch { world.codec.Reject { .. } => true }
+            assert got
+        }
+    }
+}
+
+test "a turn admits, releases and hands off, and retires the old epoch" {
+    let (w, e) = opened([2, 3])?
+    let x = room_of(w, e)?
+    // Cat joins, bob leaves and dan takes over as operator.
+    let t = turn(w, e, 6, [2, 5], 7)?
+    assert world.chain.u32_eq(signers(t, .Some(room_of(w, e)?)), [2, 3, 5, 6])
+    assert why(w, sign_all(t, [2, 3, 5])?) is .Some(.Truncated)
+    assert why(w, sign_all(t, [2, 1, 5, 6])?) is .Some(.BadSignature)
+    let tx = agree(w, t)?
+    step(mut w, [tx.clone()])?
+    let y = room_of(w, e)?
+    assert y.id == x.id && y.epoch == 2 && y.seq == 7 && y.operator == 6 && y.operator_key == key("d")
+    assert world.chain.u32_eq(y.accounts(), [2, 5]) && y.members[1].key == key("c")
+    assert why(w, tx) is .Some(.StaleOpen)
+    assert why(w, check_by(x, e, 1, 9, "old", false, [2, 3])) is .Some(.StaleOpen)
+    assert why(w, check_by(x, e, 2, 9, "new", false, [2, 3])) is .Some(.BadSignature)
+    assert why(w, check_by(x, e, 2, 9, "new", false, [2, 5])) is .None
+    // The members alone replace an operator who has gone, and terms cannot rewind.
+    step(mut w, [check_by(x, e, 2, 9, "new", false, [2, 5])])?
+    assert why(w, agree(w, turn(w, e, 2, [2, 5], 8)?)?) is .Some(.StaleOpen)
+    let own = turn(w, e, 2, [2, 5], 9)?
+    assert world.chain.u32_eq(signers(own, .Some(room_of(w, e)?)), [2, 5])
+    step(mut w, [agree(w, own)?])?
+    assert room_of(w, e)?.operator_key == key("a")
+    let swapped = Terms { game: sd("other game"), ..turn(w, e, 2, [2, 5], 9)? }
+    assert why(w, agree(w, swapped)?) is .Some(.BadTag)
+}
+
+test "a child stays inside its parent's roster and lifetime" {
+    let (w, e) = opened([2, 3, 5])?
+    assert why(w, agree(w, terms(w, e, 1, [2, 6])?)?) is .Some(.NotMine)
+    let t = terms(w, e, 1, [2, 3])?
+    skip(mut w, 20)?
+    step(mut w, [agree(w, t)?])?
+    let .Some(c) = find(w, t.digest()) else { fail world.codec.Reject { why: .NoChannel } }
+    let p = room_of(w, e)?
+    assert room_of(w, c)?.parent == e && room_of(w, c)?.deadline == p.deadline
+    // One level only. No parent closes or loses a member while the child is live.
+    assert why(w, agree(w, terms(w, c, 1, [2, 3])?)?) is .Some(.Forbidden)
+    assert why(w, check_by(p, e, 1, 1, "end", true, [2, 3, 5])) is .Some(.NotFinished)
+    assert why(w, agree(w, turn(w, e, 1, [2, 5], 0)?)?) is .Some(.NotFinished)
+    assert why(w, agree(w, turn(w, e, 1, [2, 3], 0)?)?) is .None
+    // Renewing the parent leaves the child room to renew.
+    step(mut w, [check_by(p, e, 1, 1, "on", false, [2, 3, 5]), check_by(room_of(w, c)?, c, 1, 1, "on", false, [2, 3])])?
+    assert room_of(w, c)?.deadline == room_of(w, e)?.deadline
+    let lapsed = w.clone()
+    skip(mut lapsed, p.deadline + 19)?
+    assert lapsed.each(world.schema.ROOM).is_empty()
+    step(mut w, [check_by(room_of(w, c)?, c, 1, 2, "end", true, [2, 3])])?
+    assert why(w, check_by(p, e, 1, 2, "end", true, [2, 3, 5])) is .None
+}
+
+test "a shorter term never pulls a parent under its child" {
+    let (w, e) = opened([2, 3, 5])?
+    step(mut w, [agree(w, terms(w, e, 1, [2, 3])?)?])?
+    let before = room_of(w, e)?.deadline
+    step(mut w, [agree(w, Terms { term: 1, ..turn(w, e, 1, [2, 3, 5], 0)? })?])?
+    assert room_of(w, e)?.deadline == before && room_of(w, e)?.term == 1
+    step(mut w, [check_by(room_of(w, e)?, e, 2, 1, "s", false, [2, 3, 5])])?
+    assert room_of(w, e)?.deadline == before
+}
+
+test "an access key joins under its grant and the root stays in control" {
+    let w = players()?
+    let proof = world.codec.sign(sd("k"), world.wallet.enroll_digest(world.chain.id(), key("a"), key("k")))
+    let grant = world.wallet.authorize_body(w, key("k"), world.wallet.CAN_PLAY, 50, 0, 2, proof)?
+    step(mut w, [world.chain.sign_tx(sd("a"), world.chain.id(), world.chain.AUTHORIZE, 1, grant)])?
+    let t = terms(w, 0, 3, [2, 3])?
+    let by_k = world.codec.sign(sd("k"), world.wallet.open_digest(t.digest(), 1))
+    let by_b = world.codec.sign(sd("b"), t.digest())
+    let tx = terms_tx(t, [1, 0], [by_k, by_b])?
+    assert tx[0] == world.chain.ROOM_TERMS | world.chain.DELEGATED
+    // The tag must match the body, and the key must sign the grant it uses.
+    let untagged = tx.clone()
+    untagged[0] = world.chain.ROOM_TERMS
+    assert why(w, untagged) is .Some(.BadTag)
+    let tagged = agree(w, t)?
+    tagged[0] = world.chain.ROOM_TERMS | world.chain.DELEGATED
+    assert why(w, tagged) is .Some(.BadTag)
+    assert why(w, terms_tx(t, [1, 0], [world.codec.sign(sd("k"), t.digest()), by_b])?) is .Some(.BadSignature)
+    step(mut w, [tx])?
+    let .Some(e) = find(w, t.digest()) else { fail world.codec.Reject { why: .NoChannel } }
+    let x = room_of(w, e)?
+    assert x.members[0].key == key("k")
+    let .Some(g) = world.wallet.by_key(w, key("k")) else { fail world.codec.Reject { why: .NoGrant } }
+    assert world.wallet.grant_of(w, g)?.actions == 1
+    // Revoking the grant neither undoes the seat nor blocks the root from it.
+    step(mut w, [world.chain.sign_tx(sd("a"), world.chain.id(), world.chain.REVOKE, 2, world.chain.words([1]))])?
+    let d = check_digest(x.id, 1, 1, sd("s"), false)
+    for signer in ["k", "a"] {
+        assert why(w, check_tx(e, 1, 1, sd("s"), false, [world.codec.sign(sd(signer), d), world.codec.sign(sd("b"), d)])) is .None
+    }
+    assert why(w, check_tx(e, 1, 1, sd("s"), false, [world.codec.sign(sd("c"), d), world.codec.sign(sd("b"), d)])) is .Some(.BadSignature)
+    let next = turn(w, e, 3, [2, 3], 1)?
+    let old: Vec<world.codec.Sig> = [world.codec.sign(sd("k"), next.digest()), world.codec.sign(sd("b"), next.digest())]
+    assert why(w, terms_tx(next, [0, 0], old)?) is .Some(.NoGrant)
+    step(mut w, [agree(w, next)?])?
+    assert room_of(w, e)?.members[0].key == key("a")
+}
+
+test "limits: rooms per account, rows, and the largest turn fits a transaction" {
+    let w = players()?
+    for i in 0..MAX_JOINED {
+        let t = Terms { commit: sd("room $i"), ..terms(w, 0, 1, [2, 3])? }
+        step(mut w, [agree(w, t)?])?
+    }
+    assert why(w, agree(w, terms(w, 0, 1, [2, 5])?)?) is .Some(.Seated)
+    assert why(w, agree(w, terms(w, 0, 1, [5, 6])?)?) is .None
+    // Eight leave, eight join and an outsider takes over: seventeen signatures.
+    let t = Terms { members: [9, 10, 11, 12, 13, 14, 15, 16], ..terms(w, 0, 17, [2, 3])? }
+    let n = MAX_MEMBERS * 2 + 1
+    let tx = terms_tx(t, [1u32 for _ in 0..n], [world.codec.Sig.zero() for _ in 0..n])?
+    assert tx.len() <= world.chain.MAX_TX
+}
+
+test "a row has one encoding" {
+    let (w, e) = opened([2, 3])?
+    let row = std.slice.to_vec(w.row(world.schema.ROOM, e)?)
+    assert row.len() == 448 && std.slice.eq(Room.decode(row)?.encode().view_of(), row.view_of())
+    // Bytes past the last member must be zero.
+    row[447] = 1
+    let refused = try { let _ = Room.decode(row)?; false } catch { world.codec.Reject { why } => why == .BadTag }
+    assert refused
+}

@@ -1,0 +1,649 @@
+/// Reusable ECS scene layer built directly on `world.ecs.World`:
+/// - Typed component/resource helpers and canonical ascending multi-table queries.
+/// - Tick-stamped change detection (`query_changed`).
+/// - Reversible per-tick `SceneDelta` logs supporting O(changes) forward replay and backward undo.
+/// - Dirty-flagged incremental table hashing whose root is bit-identical to `World.root()`.
+namespace world.scene
+
+const MAX_OPS: u64 = 4096
+const MAX_STAMPS: u64 = 4096
+const MAX_ROW_BYTES: u64 = 1024
+
+/// Packs a slice of `i32`s as canonical little-endian bytes for an ECS row.
+pub fn pack_i32s(xs: [i32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(xs.len() * 4)
+    for x in xs { out.push_u32_le(x.to_u32()) }
+    out
+}
+
+/// Packs a slice of `u32`s as canonical little-endian bytes for an ECS row.
+pub fn pack_u32s(xs: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(xs.len() * 4)
+    for x in xs { out.push_u32_le(x) }
+    out
+}
+
+/// Reads the `i`th little-endian `i32` from a component or resource row.
+pub fn get_i32(w: world.ecs.World, id: u16, e: u32, i: u64) -> i32 fails { world.codec.Reject } {
+    w.word(id, e, i)?.to_i32()
+}
+
+/// Reads the `i`th little-endian `u32` from a component or resource row.
+pub fn get_u32(w: world.ecs.World, id: u16, e: u32, i: u64) -> u32 fails { world.codec.Reject } {
+    w.word(id, e, i)?
+}
+
+// ---------------------------------------------------------------------------
+// Canonical ascending multi-table ECS queries
+// ---------------------------------------------------------------------------
+
+priv fn intersect_sorted(a: [u32], b: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            out.push(a[i])
+            i += 1
+            j += 1
+        } else if a[i] < b[j] {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    out
+}
+
+/// Entities holding both components `a` and `b`, in ascending entity order.
+pub fn query_2(w: world.ecs.World, a: u16, b: u16) -> Vec<u32> {
+    let ea = w.each(a)
+    let eb = w.each(b)
+    intersect_sorted(ea.view_of(), eb.view_of())
+}
+
+/// Entities holding components `a`, `b` and `c`, in ascending entity order.
+pub fn query_3(w: world.ecs.World, a: u16, b: u16, c: u16) -> Vec<u32> {
+    let ab = query_2(w, a, b)
+    let ec = w.each(c)
+    intersect_sorted(ab.view_of(), ec.view_of())
+}
+
+/// Live entities holding every component in `required` and none in `excluded`, ascending.
+pub fn query_with(w: world.ecs.World, required: [u16], excluded: [u16]) -> Vec<u32> {
+    let cur: Vec<u32> = if required.is_empty() {
+        w.live.clone()
+    } else {
+        let first = w.each(required[0])
+        for i in 1..required.len() {
+            let next = w.each(required[i])
+            first = intersect_sorted(first.view_of(), next.view_of())
+            if first.is_empty() { break }
+        }
+        move first
+    }
+    if excluded.is_empty() { return cur }
+    let out: Vec<u32> = []
+    for e in cur {
+        let keep = for ex in excluded {
+            if w.has(ex, e) { break false }
+        } else {
+            true
+        }
+        if keep { out.push(e) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Reversible ECS deltas and tick-stamped change detection
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct ChangeStamp {
+    pub type_id: u16
+    pub entity: u32
+    pub tick: u32
+}
+
+/// A row can predate the scene, so an absent stamp differs from tick zero.
+pub struct PriorRow {
+    pub data: Vec<u8>
+    pub stamp: Option<u32>
+}
+
+priv fn PriorRow.write(row: PriorRow, mut w: std.bytes.Writer) {
+    world.codec.put_blob(mut w, row.data)
+    match row.stamp {
+        .None => w.push_u8(0)
+        .Some(tick) => {
+            w.push_u8(1)
+            w.push_u32_le(tick)
+        }
+    }
+}
+
+priv fn PriorRow.read(mut r: std.bytes.Reader) -> PriorRow fails { world.codec.Reject } {
+    let data = world.codec.blob(mut r, MAX_ROW_BYTES)?
+    let stamp: Option<u32> = match world.codec.u8(mut r)? {
+        0 => .None
+        1 => .Some(world.codec.u32(mut r)?)
+        _ => fail world.codec.Reject { why: .BadTag }
+    }
+    PriorRow { data: move data, stamp }
+}
+
+pub enum DeltaOp {
+    Spawn { entity: u32, prev_next: u32 }
+    Despawn { entity: u32 }
+    Put { type_id: u16, entity: u32, before: Option<PriorRow>, after: Vec<u8> }
+    Del { type_id: u16, entity: u32, before: PriorRow }
+}
+
+pub struct SceneDelta {
+    pub from_tick: u32
+    pub to_tick: u32
+    pub ops: Vec<DeltaOp>
+}
+
+pub fn SceneDelta.empty(from_tick: u32, to_tick: u32) -> SceneDelta {
+    SceneDelta { from_tick, to_tick, ops: [] }
+}
+
+pub fn SceneDelta.encode(d: SceneDelta) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(d.from_tick)
+    w.push_u32_le(d.to_tick)
+    w.push_u32_le(d.ops.len().to_u32())
+    for op in d.ops {
+        match op {
+            .Spawn { entity, prev_next } => {
+                w.push_u8(1)
+                w.push_u32_le(entity)
+                w.push_u32_le(prev_next)
+            }
+            .Despawn { entity } => {
+                w.push_u8(2)
+                w.push_u32_le(entity)
+            }
+            .Put { type_id, entity, before, after } => {
+                // Legacy tags 3 and 4 lack the stamp needed for exact undo.
+                w.push_u8(5)
+                w.push_u16_le(type_id)
+                w.push_u32_le(entity)
+                match before {
+                    .Some(b) => {
+                        w.push_u8(1)
+                        b.write(mut w)
+                    }
+                    .None => w.push_u8(0)
+                }
+                world.codec.put_blob(mut w, after)
+            }
+            .Del { type_id, entity, before } => {
+                w.push_u8(6)
+                w.push_u16_le(type_id)
+                w.push_u32_le(entity)
+                before.write(mut w)
+            }
+        }
+    }
+    w.into_vec()
+}
+
+pub fn SceneDelta.decode(data: [u8]) -> SceneDelta fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(data)
+    let from_tick = world.codec.u32(mut r)?
+    let to_tick = world.codec.u32(mut r)?
+    let n = world.codec.count(mut r, MAX_OPS)?
+    let ops: Vec<DeltaOp> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let tag = world.codec.u8(mut r)?
+        match tag {
+            1 => {
+                let entity = world.codec.u32(mut r)?
+                let prev_next = world.codec.u32(mut r)?
+                ops.push(.Spawn { entity, prev_next })
+            }
+            2 => {
+                let entity = world.codec.u32(mut r)?
+                ops.push(.Despawn { entity })
+            }
+            5 => {
+                let type_id = world.codec.u16(mut r)?
+                let entity = world.codec.u32(mut r)?
+                let has_before = world.codec.u8(mut r)?
+                let before: Option<PriorRow> = match has_before {
+                    0 => .None
+                    1 => .Some(PriorRow.read(mut r)?)
+                    _ => fail world.codec.Reject { why: .BadTag }
+                }
+                let after = world.codec.blob(mut r, MAX_ROW_BYTES)?
+                ops.push(.Put { type_id, entity, before: move before, after: move after })
+            }
+            6 => {
+                let type_id = world.codec.u16(mut r)?
+                let entity = world.codec.u32(mut r)?
+                let before = PriorRow.read(mut r)?
+                ops.push(.Del { type_id, entity, before: move before })
+            }
+            _ => fail world.codec.Reject { why: .BadTag }
+        }
+    }
+    world.codec.done(r)?
+    SceneDelta { from_tick, to_tick, ops: move ops }
+}
+
+// ---------------------------------------------------------------------------
+// Dirty-flagged Scene wrapper over `world.ecs.World`
+// ---------------------------------------------------------------------------
+
+pub struct Scene {
+    pub world: world.ecs.World
+    pub tick: u32
+    pub table_dirty: Vec<bool>
+    pub table_hashes: Vec<world.codec.Digest>
+    pub entities_dirty: bool
+    pub entities_hash: world.codec.Digest
+    pub systems_hash: world.codec.Digest
+    pub placement_hash: world.codec.Digest
+    pub last_rehashed: u32
+    /// Sorted by `(type_id, entity)`.
+    pub stamps: Vec<ChangeStamp>
+    pub delta: SceneDelta
+}
+
+priv fn hash_entities(w: world.ecs.World) -> world.codec.Digest {
+    let out = std.bytes.Writer.new()
+    out.push_u32_le(w.next)
+    out.push_u32_le(w.live.len().to_u32())
+    for e in w.live { out.push_u32_le(e) }
+    world.codec.hash("wc/entities", out.view_of())
+}
+
+priv fn hash_table(t: world.ecs.Table) -> world.codec.Digest {
+    let out = std.bytes.Writer.new()
+    out.push_u16_le(t.id)
+    out.push_u32_le(t.rows.len().to_u32())
+    for r in t.rows {
+        out.push_u32_le(r.entity)
+        out.push_bytes(r.data)
+    }
+    world.codec.hash("wc/table", out.view_of())
+}
+
+priv fn find_table(w: world.ecs.World, id: u16) -> Option<u64> {
+    for i in 0..w.tables.len() {
+        if w.tables[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_type(s: world.ecs.Schema, id: u16) -> Option<u64> {
+    for i in 0..s.types.len() {
+        if s.types[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Scene.from_world(move w: world.ecs.World, tick: u32) -> Scene {
+    let nt = w.tables.len()
+    let table_dirty: Vec<bool> = Vec.with_capacity(nt)
+    let table_hashes: Vec<world.codec.Digest> = Vec.with_capacity(nt)
+    for t in w.tables {
+        table_dirty.push(false)
+        table_hashes.push(hash_table(t))
+    }
+    let entities_hash = hash_entities(w)
+    let sys_buf = std.bytes.Writer.new()
+    w.schema.put_systems(mut sys_buf)
+    let systems_hash = world.codec.hash("wc/systems", sys_buf.view_of())
+    let typ_buf = std.bytes.Writer.new()
+    w.schema.put_types(mut typ_buf)
+    let placement_hash = world.codec.hash("wc/placement", typ_buf.view_of())
+    Scene {
+        world: move w
+        tick
+        table_dirty: move table_dirty
+        table_hashes: move table_hashes
+        entities_dirty: false
+        entities_hash
+        systems_hash
+        placement_hash
+        last_rehashed: nt.to_u32()
+        stamps: []
+        delta: SceneDelta.empty(tick, tick)
+    }
+}
+
+pub fn Scene.new(realm: world.ecs.Realm, move schema: world.ecs.Schema) -> Scene {
+    Scene.from_world(world.ecs.World.new(realm, move schema), 0)
+}
+
+pub fn Scene.enter(mut s: Scene, system: u16) { s.world.enter(system) }
+
+/// Starts recording a new tick's `SceneDelta`.
+pub fn Scene.begin_tick(mut s: Scene, next_tick: u32) {
+    let from = s.tick
+    s.tick = next_tick
+    s.delta = SceneDelta.empty(from, next_tick)
+    s.world.events.clear()
+}
+
+priv fn stamp_pos(stamps: Vec<ChangeStamp>, type_id: u16, entity: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = stamps.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let cur = stamps[mid]
+        if cur.type_id < type_id || (cur.type_id == type_id && cur.entity < entity) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn set_stamp(mut s: Scene, type_id: u16, entity: u32, stamp: Option<u32>) fails { world.codec.Reject } {
+    let at = stamp_pos(s.stamps, type_id, entity)
+    let found = at < s.stamps.len() && s.stamps[at].type_id == type_id && s.stamps[at].entity == entity
+    if stamp is .Some(tick) {
+        if found {
+            s.stamps[at].tick = tick
+        } else if s.stamps.len() < MAX_STAMPS {
+            s.stamps.insert(at, ChangeStamp { type_id, entity, tick }) ?? fail world.codec.Reject { why: .Full }
+        }
+    } else if found {
+        let _ = s.stamps.remove(at) ?? fail world.codec.Reject { why: .NoEntity }
+    }
+}
+
+pub fn Scene.last_changed(s: Scene, type_id: u16, entity: u32) -> Option<u32> {
+    let at = stamp_pos(s.stamps, type_id, entity)
+    if at < s.stamps.len() && s.stamps[at].type_id == type_id && s.stamps[at].entity == entity {
+        .Some(s.stamps[at].tick)
+    } else {
+        .None
+    }
+}
+
+/// Entities matching `required` for which at least one component in `changed_any`
+/// was written strictly after `since_tick`.
+pub fn Scene.query_changed(s: Scene, required: [u16], changed_any: [u16], since_tick: u32) -> Vec<u32> {
+    let candidates = query_with(s.world, required, [])
+    let out: Vec<u32> = []
+    for e in candidates {
+        let hit = false
+        if changed_any.is_empty() {
+            for st in s.stamps {
+                if st.entity == e && st.tick > since_tick { hit = true; break }
+            }
+        } else {
+            for tid in changed_any {
+                if s.last_changed(tid, e) is .Some(t) && t > since_tick { hit = true; break }
+            }
+        }
+        if hit { out.push(e) }
+    }
+    out
+}
+
+pub fn Scene.spawn(mut s: Scene) -> u32 fails { world.codec.Reject } {
+    let prev_next = s.world.next
+    let e = s.world.spawn()?
+    s.entities_dirty = true
+    s.delta.ops.push(.Spawn { entity: e, prev_next })
+    e
+}
+
+priv fn prior_row(s: Scene, id: u16, e: u32) -> PriorRow fails { world.codec.Reject } {
+    PriorRow { data: std.slice.to_vec(s.world.row(id, e)?), stamp: s.last_changed(id, e) }
+}
+
+pub fn Scene.put(mut s: Scene, id: u16, e: u32, move data: Vec<u8>) fails { world.codec.Reject } {
+    let before: Option<PriorRow> = if s.world.has(id, e) {
+        .Some(prior_row(s, id, e)?)
+    } else {
+        .None
+    }
+    let changed = match before {
+        .Some(prev) => !std.slice.eq(prev.data.view_of(), data.view_of())
+        .None => true
+    }
+    let after_copy = if changed { data.clone() } else { [] }
+    s.world.put(id, e, move data)?
+    if changed {
+        if find_table(s.world, id) is .Some(ti) { s.table_dirty[ti] = true }
+        let tick = s.tick
+        set_stamp(mut s, id, e, .Some(tick))?
+        s.delta.ops.push(.Put { type_id: id, entity: e, before: move before, after: move after_copy })
+    }
+}
+
+pub fn Scene.put_i32s(mut s: Scene, id: u16, e: u32, xs: [i32]) fails { world.codec.Reject } {
+    s.put(id, e, pack_i32s(xs))?
+}
+
+pub fn Scene.put_u32s(mut s: Scene, id: u16, e: u32, xs: [u32]) fails { world.codec.Reject } {
+    s.put(id, e, pack_u32s(xs))?
+}
+
+pub fn Scene.del(mut s: Scene, id: u16, e: u32) fails { world.codec.Reject } {
+    let before = prior_row(s, id, e)?
+    s.world.del(id, e)?
+    if find_table(s.world, id) is .Some(ti) { s.table_dirty[ti] = true }
+    set_stamp(mut s, id, e, .None)?
+    s.delta.ops.push(.Del { type_id: id, entity: e, before: move before })
+}
+
+pub fn Scene.despawn(mut s: Scene, e: u32) fails { world.codec.Reject } {
+    if !s.world.alive(e) { fail world.codec.Reject { why: .NoEntity } }
+    // Record every row removal before the entity removal so backward undo restores cleanly.
+    let tids: Vec<u16> = []
+    for t in s.world.tables {
+        if s.world.has(t.id, e) { tids.push(t.id) }
+    }
+    for tid in tids { s.del(tid, e)? }
+    s.world.despawn(e)?
+    s.entities_dirty = true
+    s.delta.ops.push(.Despawn { entity: e })
+}
+
+// ---------------------------------------------------------------------------
+// Direct forward / backward delta application (for replay, undo & scrubbing)
+// ---------------------------------------------------------------------------
+
+priv fn insert_live_sorted(mut live: Vec<u32>, e: u32) fails { world.codec.Reject } {
+    let lo: u64 = 0
+    let hi = live.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if live[mid] < e { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < live.len() && live[lo] == e { fail world.codec.Reject { why: .BadBlock } }
+    live.insert(lo, e) ?? fail world.codec.Reject { why: .Full }
+}
+
+priv fn raw_put_row(mut s: Scene, type_id: u16, entity: u32, move data: Vec<u8>, stamp: Option<u32>) fails { world.codec.Reject } {
+    let .Some(ti) = find_table(s.world, type_id) else { fail world.codec.Reject { why: .Misplaced } }
+    let .Some(di) = find_type(s.world.schema, type_id) else { fail world.codec.Reject { why: .BadSchema } }
+    if data.len() != s.world.schema.types[di].size.to_u64() { fail world.codec.Reject { why: .WrongSize } }
+    if s.world.schema.types[di].kind == .Resource {
+        if entity != 0 { fail world.codec.Reject { why: .NoEntity } }
+    } else if !s.world.alive(entity) {
+        fail world.codec.Reject { why: .NoEntity }
+    }
+    let rows = s.world.tables[ti].rows
+    let lo: u64 = 0
+    let hi = rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if rows[mid].entity < entity { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < s.world.tables[ti].rows.len() && s.world.tables[ti].rows[lo].entity == entity {
+        s.world.tables[ti].rows[lo].data = move data
+    } else {
+        s.world.tables[ti].rows.insert(lo, world.ecs.Row { entity, data: move data }) ?? fail world.codec.Reject { why: .Full }
+    }
+    s.table_dirty[ti] = true
+    set_stamp(mut s, type_id, entity, stamp)?
+}
+
+priv fn raw_del_row(mut s: Scene, type_id: u16, entity: u32) fails { world.codec.Reject } {
+    let .Some(ti) = find_table(s.world, type_id) else { fail world.codec.Reject { why: .Misplaced } }
+    let lo: u64 = 0
+    let hi = s.world.tables[ti].rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.world.tables[ti].rows[mid].entity < entity { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= s.world.tables[ti].rows.len() || s.world.tables[ti].rows[lo].entity != entity {
+        fail world.codec.Reject { why: .NoEntity }
+    }
+    let _ = s.world.tables[ti].rows.remove(lo) ?? fail world.codec.Reject { why: .NoEntity }
+    s.table_dirty[ti] = true
+    set_stamp(mut s, type_id, entity, .None)?
+}
+
+/// Applies `d` forward onto `s`, reaching the post-tick state without running systems.
+pub fn Scene.apply_forward(mut s: Scene, d: SceneDelta) fails { world.codec.Reject } {
+    if s.tick != d.from_tick { fail world.codec.Reject { why: .BadTick } }
+    s.tick = d.to_tick
+    for op in d.ops {
+        match op {
+            .Spawn { entity, prev_next } => {
+                if s.world.next != prev_next || entity != prev_next { fail world.codec.Reject { why: .BadBlock } }
+                s.world.next = entity + 1
+                insert_live_sorted(mut s.world.live, entity)?
+                s.entities_dirty = true
+            }
+            .Despawn { entity } => {
+                if !s.world.alive(entity) { fail world.codec.Reject { why: .NoEntity } }
+                s.world.live.retain { x => x != entity }
+                s.entities_dirty = true
+            }
+            .Put { type_id, entity, before: _, after } => {
+                raw_put_row(mut s, type_id, entity, after.clone(), .Some(d.to_tick))?
+            }
+            .Del { type_id, entity, before: _ } => {
+                raw_del_row(mut s, type_id, entity)?
+            }
+        }
+    }
+}
+
+/// Applies `d` in reverse onto `s`, cleanly restoring the exact pre-tick state.
+pub fn Scene.apply_backward(mut s: Scene, d: SceneDelta) fails { world.codec.Reject } {
+    if s.tick != d.to_tick { fail world.codec.Reject { why: .BadTick } }
+    s.tick = d.from_tick
+    let i = d.ops.len()
+    while i > 0 {
+        i -= 1
+        match d.ops[i] {
+            .Spawn { entity, prev_next } => {
+                if !s.world.alive(entity) { fail world.codec.Reject { why: .NoEntity } }
+                s.world.live.retain { x => x != entity }
+                s.world.next = prev_next
+                s.entities_dirty = true
+            }
+            .Despawn { entity } => {
+                insert_live_sorted(mut s.world.live, entity)?
+                s.entities_dirty = true
+            }
+            .Put { type_id, entity, before, after: _ } => {
+                match before {
+                    .Some(prev) => raw_put_row(mut s, type_id, entity, prev.data.clone(), prev.stamp)?
+                    .None => raw_del_row(mut s, type_id, entity)?
+                }
+            }
+            .Del { type_id, entity, before } => {
+                raw_put_row(mut s, type_id, entity, before.data.clone(), before.stamp)?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental dirty-table hashing (bit-identical to `world.ecs.World.root()`)
+// ---------------------------------------------------------------------------
+
+priv fn kind_root_cached(s: Scene, k: world.ecs.Kind) -> world.codec.Digest {
+    let out = std.bytes.Writer.new()
+    for i in 0..s.world.tables.len() {
+        let .Some(di) = find_type(s.world.schema, s.world.tables[i].id) else { continue }
+        if s.world.schema.types[di].kind != k { continue }
+        out.push_bytes(s.table_hashes[i].b)
+    }
+    world.codec.hash(match k {
+        .Component => "wc/components"
+        .Resource => "wc/resources"
+        .Content => "wc/content"
+        .Lease => "wc/leases"
+    }, out.view_of())
+}
+
+/// Rehashes only dirty tables and dirty entity sets, returning exact `world.ecs.Roots`.
+pub fn Scene.incremental_roots(mut s: Scene) -> world.ecs.Roots {
+    let rehashed: u32 = 0
+    if s.entities_dirty {
+        s.entities_hash = hash_entities(s.world)
+        s.entities_dirty = false
+        rehashed += 1
+    }
+    for i in 0..s.world.tables.len() {
+        if s.table_dirty[i] {
+            s.table_hashes[i] = hash_table(s.world.tables[i])
+            s.table_dirty[i] = false
+            rehashed += 1
+        }
+    }
+    s.last_rehashed = rehashed
+    world.ecs.Roots {
+        entities: s.entities_hash
+        components: kind_root_cached(s, .Component)
+        resources: kind_root_cached(s, .Resource)
+        content: kind_root_cached(s, .Content)
+        leases: kind_root_cached(s, .Lease)
+        systems: s.systems_hash
+        placement: s.placement_hash
+    }
+}
+
+/// Computes the exact `wc/state` digest incrementally from cached per-table hashes.
+pub fn Scene.incremental_root(mut s: Scene) -> world.codec.Digest {
+    let r = s.incremental_roots()
+    let out = std.bytes.Writer.new()
+    r.put(mut out)
+    world.codec.hash("wc/state", out.view_of())
+}
+
+/// Encodes `stamps` so change-detection metadata survives stateless WASM calls.
+pub fn Scene.put_stamps(s: Scene, mut w: std.bytes.Writer) {
+    w.push_u32_le(s.stamps.len().to_u32())
+    for st in s.stamps {
+        w.push_u16_le(st.type_id)
+        w.push_u32_le(st.entity)
+        w.push_u32_le(st.tick)
+    }
+}
+
+pub fn read_stamps(mut r: std.bytes.Reader) -> Vec<ChangeStamp> fails { world.codec.Reject } {
+    let n = world.codec.count(mut r, MAX_STAMPS)?
+    let out: Vec<ChangeStamp> = Vec.with_capacity(n)
+    let prev: Option<ChangeStamp> = .None
+    for _ in 0..n {
+        let type_id = world.codec.u16(mut r)?
+        let entity = world.codec.u32(mut r)?
+        let tick = world.codec.u32(mut r)?
+        let cur = ChangeStamp { type_id, entity, tick }
+        if prev is .Some(p) {
+            if cur.type_id < p.type_id || (cur.type_id == p.type_id && cur.entity <= p.entity) {
+                fail world.codec.Reject { why: .Unsorted }
+            }
+        }
+        prev = .Some(cur)
+        out.push(cur)
+    }
+    out
+}

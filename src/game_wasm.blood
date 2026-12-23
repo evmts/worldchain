@@ -1,0 +1,467 @@
+/// A small, total part of WebAssembly: decode, type check, interpret.
+///
+/// A module that decodes here is a valid WebAssembly module, and it cannot trap or run long.
+/// The subset has no memory, tables, globals, imports, floats, division, loops or branches
+/// backward. A function calls only functions before it, so each instruction runs at most once
+/// per call and `cost` bounds a whole run before it starts. Nothing needs a fuel counter.
+///
+/// Sections come in one order and every integer uses its shortest form.
+namespace world.wasm
+
+pub const MAX_LEN: u64 = 512
+/// Most instructions one run may execute.
+pub const MAX_COST: u32 = 4096
+const MAX_FUNCS: u64 = 8
+const MAX_LOCALS: u64 = 32
+
+pub const I32: u8 = 0x7f
+pub const I64: u8 = 0x7e
+const VOID: u8 = 0x40
+
+const IF: u8 = 0x04
+const ELSE: u8 = 0x05
+const END: u8 = 0x0b
+const RETURN: u8 = 0x0f
+const CALL: u8 = 0x10
+const DROP: u8 = 0x1a
+const SELECT: u8 = 0x1b
+const LOCAL_GET: u8 = 0x20
+const LOCAL_SET: u8 = 0x21
+const LOCAL_TEE: u8 = 0x22
+const I32_CONST: u8 = 0x41
+const I64_CONST: u8 = 0x42
+
+/// `x` is a constant's bits, a local or function index, or where `if` and `else` jump to.
+@derive(Copy)
+struct Ins { op: u8, x: u64 }
+
+struct Type { params: Vec<u8>, results: Vec<u8> }
+
+struct Func {
+    ty: u64
+    /// Parameters, then declared locals.
+    locals: Vec<u8>
+    code: Vec<Ins>
+}
+
+pub struct Module {
+    types: Vec<Type>
+    funcs: Vec<Func>
+    /// The payload of the one custom section.
+    pub note: Vec<u8>
+    /// Most instructions one run of the export can execute.
+    pub cost: u32
+}
+
+fn bad() -> world.codec.Reject { world.codec.Reject { why: .BadMap } }
+
+fn need(ok: bool) fails { world.codec.Reject } {
+    if !ok { fail bad() }
+}
+
+/// Unsigned LEB128, shortest form.
+pub fn put_u(mut w: std.bytes.Writer, x: u64) {
+    let rest = x
+    while rest > 127 {
+        w.push_u8((rest & 127 | 128).to_u8())
+        rest = rest >> 7
+    }
+    w.push_u8(rest.to_u8())
+}
+
+/// Signed LEB128, shortest form.
+pub fn put_s(mut w: std.bytes.Writer, x: i64) {
+    let rest = x
+    while rest < -64 || rest > 63 {
+        w.push_u8((rest.to_u64() & 127 | 128).to_u8())
+        rest = rest >> 7
+    }
+    w.push_u8((rest.to_u64() & 127).to_u8())
+}
+
+/// Takes one LEB128 integer of at most `max` bytes and returns its bytes.
+fn leb(mut r: std.bytes.Reader, max: u64) -> Vec<u8> fails { world.codec.Reject } {
+    let out: Vec<u8> = []
+    while out.len() < max {
+        let b = world.codec.u8(mut r)?
+        out.push(b)
+        if b < 128 { return out }
+    }
+    fail bad()
+}
+
+/// The low 64 bits. The caller re-encodes the value, which refuses padding and overflow.
+fn leb_bits(b: Vec<u8>) -> u64 {
+    let x: u64 = 0
+    for i in 0..b.len() { x = x | (b[i] & 127).to_u64() << i * 7 }
+    x
+}
+
+fn uint(mut r: std.bytes.Reader, max: u64) -> u64 fails { world.codec.Reject } {
+    let b = leb(mut r, 5)?
+    let x = leb_bits(b)
+    let w = std.bytes.Writer.new()
+    put_u(mut w, x)
+    need(x <= max && std.slice.eq(w.view_of(), b))?
+    x
+}
+
+fn sint(mut r: std.bytes.Reader, bits: u64) -> i64 fails { world.codec.Reject } {
+    let b = leb(mut r, (bits + 6) / 7)?
+    // Extend the sign from the last bit read. Ten bytes already fill all 64.
+    let shift = if b.len() < 10 { 64 - b.len() * 7 } else { 0 }
+    let x = (leb_bits(b) << shift).to_i64() >> shift.to_i64()
+    let w = std.bytes.Writer.new()
+    put_s(mut w, x)
+    need(std.slice.eq(w.view_of(), b) && (bits == 64 || x.to_i32().to_i64() == x))?
+    x
+}
+
+/// The body of section `id`, which must come next.
+fn section(mut r: std.bytes.Reader, id: u8) -> Vec<u8> fails { world.codec.Reject } {
+    need(world.codec.u8(mut r)? == id)?
+    let n = uint(mut r, MAX_LEN)?
+    let .Some(s) = r.take(n) else { fail bad() }
+    std.slice.to_vec(s)
+}
+
+fn val_types(mut r: std.bytes.Reader) -> Vec<u8> fails { world.codec.Reject } {
+    let out: Vec<u8> = []
+    for _ in 0..uint(mut r, MAX_LOCALS)? {
+        let t = world.codec.u8(mut r)?
+        need(t == I32 || t == I64)?
+        out.push(t)
+    }
+    out
+}
+
+/// `export` must be the last function and have exactly these parameters and results.
+pub fn Module.decode(d: [u8], export: str, params: [u8], results: [u8]) -> Module fails { world.codec.Reject } {
+    parse(d, export, params, results) catch { world.codec.Reject { .. } => fail bad() }
+}
+
+priv fn parse(d: [u8], export: str, params: [u8], results: [u8]) -> Module fails { world.codec.Reject } {
+    need(d.len() <= MAX_LEN && d.len() > 8 && std.slice.eq(d[..8], b"\x00asm\x01\x00\x00\x00"))?
+    let r = std.bytes.Reader.new(d[8..])
+    let custom = section(mut r, 0)?
+    need(custom.len() > 3 && std.slice.eq(custom.view_of()[..3], b"\x02wc"))?
+
+    let type_bytes = section(mut r, 1)?
+    let tr = std.bytes.Reader.new(type_bytes)
+    let types: Vec<Type> = []
+    for _ in 0..uint(mut tr, MAX_FUNCS)? {
+        need(world.codec.u8(mut tr)? == 0x60)?
+        let ps = val_types(mut tr)?
+        types.push(Type { params: move ps, results: val_types(mut tr)? })
+    }
+    world.codec.done(tr)?
+
+    let func_bytes = section(mut r, 3)?
+    let fr = std.bytes.Reader.new(func_bytes)
+    let sigs: Vec<u64> = []
+    for _ in 0..uint(mut fr, MAX_FUNCS)? {
+        let t = uint(mut fr, MAX_FUNCS)?
+        need(t < types.len())?
+        sigs.push(t)
+    }
+    world.codec.done(fr)?
+    need(!sigs.is_empty())?
+
+    let last = sigs.len() - 1
+    let want = std.bytes.Writer.new()
+    want.push_u8(1)
+    world.wasm.put_u(mut want, export.len())
+    want.push_bytes(std.bytes.of_str(export))
+    want.push_u8(0)
+    world.wasm.put_u(mut want, last)
+    need(std.slice.eq(section(mut r, 7)?.view_of(), want.view_of()))?
+    need(std.slice.eq(types[sigs[last]].params, params) && std.slice.eq(types[sigs[last]].results, results))?
+
+    let code_bytes = section(mut r, 10)?
+    world.codec.done(r)?
+    let cr = std.bytes.Reader.new(code_bytes)
+    need(uint(mut cr, MAX_FUNCS)? == sigs.len())?
+    let m = Module { types: move types, funcs: [], note: std.slice.to_vec(custom.view_of()[3..]), cost: 0 }
+    let costs: Vec<u32> = []
+    for i in 0..sigs.len() {
+        let n = uint(mut cr, MAX_LEN)?
+        let .Some(body) = cr.take(n) else { fail bad() }
+        let f = check_body(m, sigs, i, body, mut costs)?
+        m.funcs.push(move f)
+    }
+    world.codec.done(cr)?
+    m.cost = costs[last]
+    m
+}
+
+/// An open function body or `if`.
+@derive(Copy)
+struct Frame {
+    /// The instruction to patch with a jump target.
+    at: u64
+    /// Operands below this belong to the enclosing frame.
+    floor: u64
+    /// `VOID`, `I32` or `I64`. The outermost frame uses the function's own results instead.
+    result: u8
+    has_else: bool
+    /// Set after `return`, until the frame closes.
+    dead: bool
+}
+
+struct Check { stack: Vec<u8>, frames: Vec<Frame> }
+
+fn Check.top(c: Check) -> Frame { c.frames[c.frames.len() - 1] }
+
+fn Check.pop(mut c: Check, t: u8) fails { world.codec.Reject } {
+    let n = c.stack.len()
+    need(n > c.top().floor && c.stack[n - 1] == t)?
+    c.stack.truncate(n - 1)
+}
+
+fn Check.pop_all(mut c: Check, ts: Vec<u8>) fails { world.codec.Reject } {
+    for i in 0..ts.len() { c.pop(ts[ts.len() - 1 - i])? }
+}
+
+/// Leaves a frame's operands with exactly its results on top, whatever a `return` skipped.
+fn Check.close(mut c: Check, results: Vec<u8>) fails { world.codec.Reject } {
+    let f = c.top()
+    if !f.dead {
+        c.pop_all(results)?
+        need(c.stack.len() == f.floor)?
+    }
+    c.stack.truncate(f.floor)
+}
+
+/// Operand type, operand count and result type of a numeric instruction. Division and
+/// remainder are missing because they can trap.
+fn numeric(op: u8) -> Option<(u8, u64, u8)> {
+    if op == 0x45 { return .Some((I32, 1, I32)) }
+    if op >= 0x46 && op <= 0x4f { return .Some((I32, 2, I32)) }
+    if op == 0x50 { return .Some((I64, 1, I32)) }
+    if op >= 0x51 && op <= 0x5a { return .Some((I64, 2, I32)) }
+    if op >= 0x67 && op <= 0x69 { return .Some((I32, 1, I32)) }
+    if op >= 0x6a && op <= 0x6c || op >= 0x71 && op <= 0x78 { return .Some((I32, 2, I32)) }
+    if op >= 0x79 && op <= 0x7b { return .Some((I64, 1, I64)) }
+    if op >= 0x7c && op <= 0x7e || op >= 0x83 && op <= 0x8a { return .Some((I64, 2, I64)) }
+    if op == 0xa7 { return .Some((I64, 1, I32)) }
+    if op == 0xac || op == 0xad { return .Some((I32, 1, I64)) }
+    .None
+}
+
+fn frame_results(t: u8) -> Vec<u8> { if t == VOID { [] } else { [t] } }
+
+/// Decodes and type checks function `index`, and appends the most instructions it can run.
+fn check_body(m: Module, sigs: Vec<u64>, index: u64, body: [u8], mut costs: Vec<u32>) -> Func fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(body)
+    let ty = sigs[index]
+    let locals = m.types[ty].params.clone()
+    let done = m.types[ty].results.clone()
+    let run_type: u8 = 0
+    for _ in 0..uint(mut r, 2)? {
+        let n = uint(mut r, MAX_LOCALS)?
+        let t = world.codec.u8(mut r)?
+        need(n > 0 && t != run_type && (t == I32 || t == I64) && locals.len() + n <= MAX_LOCALS)?
+        for _ in 0..n { locals.push(t) }
+        run_type = t
+    }
+    let c = Check { stack: [], frames: [Frame { at: 0, floor: 0, result: VOID, has_else: false, dead: false }] }
+    let code: Vec<Ins> = []
+    let cost: u32 = 0
+    while !c.frames.is_empty() {
+        let op = world.codec.u8(mut r)?
+        let x: u64 = 0
+        cost += 1
+        need(!c.top().dead || op == END || op == ELSE)?
+        if op == IF {
+            let t = world.codec.u8(mut r)?
+            need(t == VOID || t == I32 || t == I64)?
+            c.pop(I32)?
+            c.frames.push(Frame { at: code.len(), floor: c.stack.len(), result: t, has_else: false, dead: false })
+        } else if op == ELSE {
+            let f = c.top()
+            need(c.frames.len() > 1 && !f.has_else)?
+            c.close(frame_results(f.result))?
+            code[f.at].x = code.len() + 1
+            c.frames[c.frames.len() - 1] = Frame { at: code.len(), has_else: true, dead: false, ..f }
+        } else if op == END {
+            let f = c.top()
+            if c.frames.len() == 1 {
+                c.close(done)?
+            } else {
+                need(f.has_else || f.result == VOID)?
+                let left = frame_results(f.result)
+                c.close(left)?
+                for t in left { c.stack.push(t) }
+                code[f.at].x = code.len()
+            }
+            c.frames.truncate(c.frames.len() - 1)
+        } else if op == RETURN {
+            c.pop_all(done)?
+            c.frames[c.frames.len() - 1].dead = true
+        } else if op == CALL {
+            x = uint(mut r, MAX_FUNCS)?
+            need(x < index)?
+            cost += costs[x]
+            c.pop_all(m.types[sigs[x]].params)?
+            for t in m.types[sigs[x]].results { c.stack.push(t) }
+        } else if op == DROP || op == SELECT {
+            if op == SELECT { c.pop(I32)? }
+            need(c.stack.len() > c.top().floor)?
+            let t = c.stack[c.stack.len() - 1]
+            c.pop(t)?
+            if op == SELECT {
+                c.pop(t)?
+                c.stack.push(t)
+            }
+        } else if op == LOCAL_GET || op == LOCAL_SET || op == LOCAL_TEE {
+            x = uint(mut r, MAX_LOCALS)?
+            need(x < locals.len())?
+            if op != LOCAL_GET { c.pop(locals[x])? }
+            if op != LOCAL_SET { c.stack.push(locals[x]) }
+        } else if op == I32_CONST {
+            x = sint(mut r, 32)?.to_u64() & 0xffff_ffff
+            c.stack.push(I32)
+        } else if op == I64_CONST {
+            x = sint(mut r, 64)?.to_u64()
+            c.stack.push(I64)
+        } else {
+            let .Some(sig) = numeric(op) else { fail bad() }
+            for _ in 0..sig.1 { c.pop(sig.0)? }
+            c.stack.push(sig.2)
+        }
+        code.push(Ins { op, x })
+        need(cost <= MAX_COST)?
+    }
+    world.codec.done(r)?
+    costs.push(cost)
+    Func { ty, locals: move locals, code: move code }
+}
+
+/// Runs the export. `args` match its parameters, with each i32 zero-extended.
+pub fn Module.run(m: Module, args: [u64]) -> Vec<u64> {
+    let stack: Vec<u64> = std.slice.to_vec(args)
+    exec(m, m.funcs.len() - 1, mut stack)
+    stack
+}
+
+fn take(mut s: Vec<u64>) -> u64 {
+    let x = s[s.len() - 1]
+    s.truncate(s.len() - 1)
+    x
+}
+
+/// Replaces the callee's arguments on `s` with its results.
+fn exec(m: Module, index: u64, mut s: Vec<u64>) {
+    let f = m.funcs[index]
+    let base = s.len() - m.types[f.ty].params.len()
+    let results = m.types[f.ty].results.len()
+    let locals: Vec<u64> = Vec.with_capacity(f.locals.len())
+    for i in 0..f.locals.len() { locals.push(if base + i < s.len() { s[base + i] } else { 0 }) }
+    s.truncate(base)
+    let pc: u64 = 0
+    while pc < f.code.len() {
+        let i = f.code[pc]
+        pc += 1
+        if i.op == LOCAL_GET {
+            s.push(locals[i.x])
+        } else if i.op == LOCAL_SET {
+            locals[i.x] = take(mut s)
+        } else if i.op == LOCAL_TEE {
+            locals[i.x] = s[s.len() - 1]
+        } else if i.op == I32_CONST || i.op == I64_CONST {
+            s.push(i.x)
+        } else if i.op == IF {
+            if take(mut s) == 0 { pc = i.x }
+        } else if i.op == ELSE {
+            pc = i.x
+        } else if i.op == END {
+            // Both arms leave the same operands, so there is nothing to do.
+        } else if i.op == RETURN {
+            break
+        } else if i.op == CALL {
+            exec(m, i.x, mut s)
+        } else if i.op == DROP {
+            s.truncate(s.len() - 1)
+        } else if i.op == SELECT {
+            let c = take(mut s)
+            let b = take(mut s)
+            if c == 0 {
+                let n = s.len()
+                s[n - 1] = b
+            }
+        } else {
+            let two = if numeric(i.op) is .Some(t) { t.1 == 2 } else { false }
+            let b = take(mut s)
+            let a = if two { take(mut s) } else { b }
+            s.push(alu(i.op, a, b))
+        }
+    }
+    // An early return may leave operands under the results.
+    let from = s.len() - results
+    for i in 0..results { s[base + i] = s[from + i] }
+    s.truncate(base + results)
+}
+
+fn flag(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// Compares two values that share a width. `k` counts from `eq` in opcode order.
+fn compare(k: u8, a: u64, b: u64, sa: i64, sb: i64) -> u64 {
+    flag(match k {
+        0 => a == b
+        1 => a != b
+        2 => sa < sb
+        3 => a < b
+        4 => sa > sb
+        5 => a > b
+        6 => sa <= sb
+        7 => a <= b
+        8 => sa >= sb
+        _ => a >= b
+    })
+}
+
+/// One numeric instruction. A unary one reads `b`.
+fn alu(op: u8, a: u64, b: u64) -> u64 {
+    if op == 0x45 || op == 0x50 { return flag(b == 0) }
+    if op >= 0x46 && op <= 0x4f { return compare(op - 0x46, a, b, a.to_u32().to_i32().to_i64(), b.to_u32().to_i32().to_i64()) }
+    if op >= 0x51 && op <= 0x5a { return compare(op - 0x51, a, b, a.to_i64(), b.to_i64()) }
+    if op == 0xa7 { return b & 0xffff_ffff }
+    if op == 0xac { return b.to_u32().to_i32().to_i64().to_u64() }
+    if op == 0xad { return b }
+    if op < 0x79 { return alu32(op, a.to_u32(), b.to_u32()).to_u64() }
+    match op {
+        0x79 => b.leading_zeros()
+        0x7a => b.trailing_zeros()
+        0x7b => b.popcount()
+        0x7c => a.wrapping_add(b)
+        0x7d => a.wrapping_sub(b)
+        0x7e => a.wrapping_mul(b)
+        0x83 => a & b
+        0x84 => a | b
+        0x85 => a ^ b
+        0x86 => a << (b & 63)
+        0x87 => (a.to_i64() >> (b & 63).to_i64()).to_u64()
+        0x88 => a >> (b & 63)
+        0x89 => a.rotate_left(b & 63)
+        _ => a.rotate_right(b & 63)
+    }
+}
+
+fn alu32(op: u8, a: u32, b: u32) -> u32 {
+    match op {
+        0x67 => b.leading_zeros()
+        0x68 => b.trailing_zeros()
+        0x69 => b.popcount()
+        0x6a => a.wrapping_add(b)
+        0x6b => a.wrapping_sub(b)
+        0x6c => a.wrapping_mul(b)
+        0x71 => a & b
+        0x72 => a | b
+        0x73 => a ^ b
+        0x74 => a << (b & 31)
+        0x75 => (a.to_i32() >> (b & 31).to_i32()).to_u32()
+        0x76 => a >> (b & 31)
+        0x77 => a.rotate_left(b & 31)
+        _ => a.rotate_right(b & 31)
+    }
+}

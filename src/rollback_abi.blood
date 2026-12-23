@@ -1,0 +1,216 @@
+/// The checkpoint ring is private to one player and never sent to the hub.
+/// Checksum local storage and enforce the same bounds on reads and writes.
+namespace world.rollback
+
+fn put_pending(p: State, mut w: std.bytes.Writer) {
+    w.push_u32_le(p.pending.len().to_u32())
+    for o in p.pending {
+        w.push_u32_le(o.base)
+        w.push_u8(o.action)
+        w.push_bytes(o.sig.b)
+    }
+}
+
+fn read_pending(mut r: std.bytes.Reader, n: u32) -> Vec<world.channel.Offer> fails { world.codec.Reject } {
+    let offers: Vec<world.channel.Offer> = []
+    for _ in 0..world.codec.count(mut r, MAX_LEAD.to_u64())? {
+        let base = world.codec.u32(mut r)?
+        let action = world.codec.u8(mut r)?
+        let sig = world.codec.sig(mut r)?
+        if base > n || n - base > world.channel.LAG || action == 0 || action > world.rules.RIGHT
+            || offers.view_of().any({ o => o.base >= base }) { fail world.codec.Reject { why: .BadInput } }
+        offers.push(world.channel.Offer { base, action, sig })
+    }
+    offers
+}
+
+fn State.encode(p: State) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    world.codec.put_blob(mut w, p.map)
+    w.push_bytes(p.head.b)
+    w.push_u8(p.seat)
+    w.push_u32_le(p.window)
+    w.push_u32_le(p.confirmed)
+    w.push_u8(p.remote)
+    w.push_u8(p.sampled)
+    w.push_u8(if p.closed { 1 } else { 0 })
+    for n in [p.rollbacks, p.replayed, p.max_depth, p.last_depth, p.dropped, p.stalls, p.packets, p.network_dropped] {
+        w.push_u32_le(n)
+    }
+    put_pending(p, mut w)
+    world.codec.put_blob(mut w, p.drafts)
+    w.push_u32_le(p.frames.len().to_u32())
+    for frame in p.frames {
+        w.push_bytes(frame.actions)
+        frame.world.encode(mut w)
+    }
+    let digest = world.codec.hash("wc/prediction/1", w.view_of())
+    w.push_bytes(digest.b)
+    w.into_vec()
+}
+
+fn State.decode(bytes: [u8]) -> State fails { world.codec.Reject } {
+    if bytes.len() < 32 { fail world.codec.Reject { why: .Truncated } }
+    let data = bytes[..bytes.len() - 32]
+    if !std.slice.eq(world.codec.hash("wc/prediction/1", data).b, bytes[bytes.len() - 32..]) {
+        fail world.codec.Reject { why: .BadLog }
+    }
+    let r = std.bytes.Reader.new(data)
+    let map = world.codec.blob(mut r, world.wasm.MAX_LEN)?
+    let head = world.codec.digest(mut r)?
+    let seat = world.codec.u8(mut r)?
+    let window = world.codec.u32(mut r)?
+    check_window(window)?
+    let confirmed = world.codec.u32(mut r)?
+    let remote = world.codec.u8(mut r)?
+    let sampled = world.codec.u8(mut r)?
+    let closed = world.codec.u8(mut r)?
+    if seat > 1 || confirmed > world.rules.TICKS || remote > world.rules.RIGHT || sampled > world.rules.RIGHT || closed > 1 {
+        fail world.codec.Reject { why: .BadLog }
+    }
+    let rollbacks = world.codec.u32(mut r)?
+    let replayed = world.codec.u32(mut r)?
+    let max_depth = world.codec.u32(mut r)?
+    let last_depth = world.codec.u32(mut r)?
+    let dropped = world.codec.u32(mut r)?
+    let stalls = world.codec.u32(mut r)?
+    let packets = world.codec.u32(mut r)?
+    let network_dropped = world.codec.u32(mut r)?
+    let pending = read_pending(mut r, confirmed)?
+    let drafts = world.codec.blob(mut r, MAX_LEAD.to_u64())?
+    if drafts.len() + pending.len() > MAX_LEAD.to_u64() || drafts.view_of().any({ a => a == 0 || a > world.rules.RIGHT }) {
+        fail world.codec.Reject { why: .BadLog }
+    }
+    let frames: Vec<Frame> = []
+    let count = world.codec.count(mut r, window.to_u64() + 1)?
+    if count == 0 || confirmed.to_u64() + count > world.rules.TICKS.to_u64() + 1 { fail world.codec.Reject { why: .BadLog } }
+    for i in 0..count {
+        let a = world.codec.u8(mut r)?
+        let b = world.codec.u8(mut r)?
+        let game = world.ecs.World.decode(.Match, world.schema.game(), mut r)?
+        if a > world.rules.RIGHT || b > world.rules.RIGHT || world.rules.tick(game)? != confirmed + i.to_u32() {
+            fail world.codec.Reject { why: .BadLog }
+        }
+        frames.push(Frame { actions: [a, b], world: move game })
+    }
+    world.codec.done(r)?
+    State {
+        map: move map, head, seat, window, confirmed, remote, sampled, closed: closed == 1
+        frames: move frames, pending: move pending, drafts: move drafts
+        rollbacks, replayed, max_depth, last_depth, dropped, stalls, packets, network_dropped
+    }
+}
+
+fn put_view(mut w: std.bytes.Writer, game: world.ecs.World) fails { world.codec.Reject } {
+    w.push_u32_le(world.rules.tick(game)?)
+    w.push_u8(if world.rules.finished(game)? { 1 } else { 0 })
+    w.push_bytes(game.root().b)
+    let body = std.bytes.Writer.new()
+    game.encode(mut body)
+    world.codec.put_blob(mut w, body.view_of())
+}
+
+fn State.show(p: State, mut w: std.bytes.Writer, effect: u8) fails { world.codec.Reject } {
+    world.codec.put_blob(mut w, p.encode())
+    put_view(mut w, p.frames[p.frames.len() - 1].world)?
+    put_pending(p, mut w)
+    for n in [p.confirmed, p.confirmed + p.lead(), p.lead(), p.window,
+              p.rollbacks, p.replayed, p.max_depth, p.last_depth, p.drafts.len().to_u32(),
+              p.pending.len().to_u32(), p.dropped, p.stalls, p.network_dropped] {
+        w.push_u32_le(n)
+    }
+    w.push_u8(effect)
+    w.push_u8(p.request())
+}
+
+fn session(mut r: std.bytes.Reader) -> world.channel.Session fails { world.codec.Reject } {
+    world.channel.Session.decode(world.codec.blob(mut r, 16_777_216)?)?
+}
+
+fn load(mut r: std.bytes.Reader) -> State fails { world.codec.Reject } {
+    let s = session(mut r)?
+    let seat = world.codec.u8(mut r)?
+    let window = world.codec.u32(mut r)?
+    let saved = world.codec.blob(mut r, 16_777_216)?
+    let p = State.new(s, seat, window)?
+    if saved.is_empty() {
+        p.pending = read_pending(mut r, p.confirmed)?
+    } else {
+        p = State.decode(saved)?
+        p.require_session(s)?
+        if p.seat != seat || p.frames[0].world.root() != s.run.world.root() { fail world.codec.Reject { why: .BadLog } }
+        p.window = window
+    }
+    // On reload verify every resend against the exact signed prefix.
+    for o in p.pending { s.offer(seat, o.base, o.action, o.sig)? }
+    p.project(p.lead())?
+    p
+}
+
+fn State.scrub(p: State, s: world.channel.Session, tick: u32) -> world.ecs.World fails { world.codec.Reject } {
+    p.require_session(s)?
+    if tick > p.confirmed + p.lead() { fail world.codec.Reject { why: .BadTick } }
+    if tick >= p.confirmed { return p.frames[(tick - p.confirmed).to_u64()].world.clone() }
+    let prior = world.channel.replay(s.run.id, s.map, s.run.log.view_of()[..tick.to_u64() * 2])?
+    prior.world.clone()
+}
+
+pub fn dispatch(op: u32, mut r: std.bytes.Reader, mut w: std.bytes.Writer) fails { world.codec.Reject } {
+    if op == 25 {
+        let initial = load(mut r)?
+        initial.show(mut w, 0)?
+        return
+    }
+    if op == 34 {
+        check_window(world.codec.u32(mut r)?)?
+        let period = world.codec.u32(mut r)?
+        let delay = world.codec.u32(mut r)?
+        let drop = world.codec.u32(mut r)?
+        if period == 0 || period > 1000 || delay > 5000 || drop > 1000 { fail world.codec.Reject { why: .OutOfBounds } }
+        return
+    }
+    let p = State.decode(world.codec.blob(mut r, 16_777_216)?)?
+    let effect: u8 = 0
+    if op == 26 {
+        p.input(world.codec.u8(mut r)?)?
+    } else if op == 27 {
+        p.confirm(session(mut r)?)?
+    } else if op == 28 {
+        p.advance()?
+    } else if op == 29 {
+        let window = world.codec.u32(mut r)?
+        check_window(window)?
+        p.window = window
+        p.project(p.lead())?
+    } else if op == 30 {
+        p.close()?
+    } else if op == 31 {
+        let s = session(mut r)?
+        let tick = world.codec.u32(mut r)?
+        put_view(mut w, p.scrub(s, tick)?)?
+        return
+    } else if op == 32 {
+        let s = session(mut r)?
+        p.require_session(s)?
+        w.push_u32_le(p.confirmed + p.lead())
+        for code in s.run.log { w.push_u8(code & 7) }
+        for i in 1..p.frames.len() { w.push_bytes(p.frames[i].actions) }
+        return
+    } else if op == 33 {
+        let every = world.codec.u32(mut r)?
+        if every > 1000 { fail world.codec.Reject { why: .OutOfBounds } }
+        p.packets += 1
+        if every > 0 && p.packets % every == 0 {
+            p.network_dropped += 1
+            effect = 2
+        }
+    } else if op == 35 {
+        let s = session(mut r)?
+        let base = world.codec.u32(mut r)?
+        let action = world.codec.u8(mut r)?
+        if p.signed(mut s, base, action, world.codec.sig(mut r)?)? { effect = 1 }
+    } else if op == 36 {
+        p.cancel_drafts()?
+    } else { fail world.codec.Reject { why: .UnknownOp } }
+    p.show(mut w, effect)?
+}

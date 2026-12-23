@@ -17,7 +17,7 @@ const MAX_CONTENT = 65_536;
 const SPARE = 64;
 const ID = /^[0-9a-f]{64}$/;
 const WEB = fileURLToPath(new URL('../web/', import.meta.url));
-const FILES = { '/': ['index.html', 'text/html; charset=utf-8'], ...Object.fromEntries(['world', 'runtime', 'client', 'ui'].map((n) => [`/${n}.mjs`, [`${n}.mjs`, 'text/javascript; charset=utf-8']])) };
+const FILES = { '/arcade.css': ['arcade.css', 'text/css; charset=utf-8'], '/': ['index.html', 'text/html; charset=utf-8'], ...Object.fromEntries(['world', 'runtime', 'client', 'ui', 'arcade', 'catalog', 'studio', 'wallet', 'rollback', 'pong', 'account', 'view', 'rooms', 'offline'].map((n) => [`/${n}.mjs`, [`${n}.mjs`, 'text/javascript; charset=utf-8']])) };
 
 /**
  * Saves and reads what this hub signed. A damaged file stops the hub, because playing on from a
@@ -33,9 +33,12 @@ function unseal(file) {
 
 export class Hub {
   constructor({ engine, genesis, seed, dir, peers, map, tickMs = 100, bond = 500 }) {
-    Object.assign(this, { engine, seed, dir, map, tickMs, bond, key: engine.public(seed), waiting: [], offers: new Map(), matches: new Map(), streams: new Set() });
+    Object.assign(this, { engine, seed, dir, map, tickMs, bond, key: engine.public(seed), waiting: [], choices: new Map(), offers: new Map(), matches: new Map(), replays: new Map(), streams: new Set() });
     this.node = new ChainNode({ engine, genesis, dir: path.join(dir, 'chain') });
     this.chain = this.node.view().chain;
+    const shell = createHash('sha256').update(genesis);
+    for (const [name] of Object.values(FILES)) shell.update(fs.readFileSync(path.join(WEB,name)));
+    this.shell = shell.digest('hex');
     this.runtime = new Runtime({ node: this.node, epochMs: parseGenesis(genesis).epochMs, peers, follower: true, onChange: (out) => this.changed(out) });
     this.epochMs = parseGenesis(genesis).epochMs;
     for (const d of ['content', 'openings', 'matches']) fs.mkdirSync(path.join(dir, d), { recursive: true });
@@ -122,27 +125,52 @@ export class Hub {
     const busy = [...this.offers.values()].flatMap((o) => o.seats);
     const free = this.waiting.filter((e) => !busy.includes(e));
     if (!this.ready || free.length < 2) return;
-    let opening;
-    try { opening = this.engine.pair(this.chain, this.node.view().final, this.entity, this.mapEntity, free); } catch (e) {
-      if (e instanceof Refused) return; // Seated, no spare stake, or not final yet. Try again soon.
-      throw e;
+    // Match only players asking for the same immutable release. Do not let an
+    // unavailable release or a player alone at a table block other games.
+    const groups = new Map();
+    for (const who of free) {
+      const game = this.choices.get(who) ?? this.mapEntity;
+      if (!groups.has(game)) groups.set(game, []);
+      groups.get(game).push(who);
     }
+    const world = this.node.view().final;
+    for (const [game, waiting] of groups) {
+      if (waiting.length < 2) continue;
+      const row = this.engine.lobby(world).maps.find(m => m.entity === game)?.row;
+      const map = row && this.load(hex(row.slice(8)));
+      if (!map) continue;
+      let opening;
+      try {
+        this.engine.call(102, blob(map));
+        opening = this.engine.pair(this.chain, world, this.entity, game, waiting);
+      } catch (e) {
+        if (e instanceof Refused) continue;
+        throw e;
+      }
+      this.offer(opening, map, now);
+      return;
+    }
+  }
+
+  offer(opening, map, now) {
     const { seats } = parseOpening(opening);
     this.waiting = this.waiting.filter((e) => !seats.includes(e));
     const id = hex(this.engine.openId(opening));
-    this.offers.set(id, { opening, map: this.map, seats, sigs: [null, null], ready: new Set(), at: now, tx: null });
+    this.offers.set(id, { opening, map, seats, sigs: [null, null], serials: [0, 0], ready: new Set(), at: now, tx: null });
     this.emit('offer', { id, opening: b64(opening) }, seats);
   }
 
-  sign(id, seat, sig) {
+  /** Takes a seat's signature. `serial` names the access key's grant that made it, 0 the root key. */
+  sign(id, seat, sig, serial = 0) {
     const o = this.offers.get(id);
     if (!o || o.tx || !(seat in o.sigs)) return;
-    const player = this.lobby().players.find((p) => p.entity === o.seats[seat]);
-    this.engine.verify(player.key, unhex(id), sig);
+    const { final } = this.node.view();
+    this.engine.openVerify(final, o.opening, seat, serial, sig);
     o.sigs[seat] = sig;
+    o.serials[seat] = serial;
     if (!o.sigs.every(Boolean)) return;
-    const mine = this.engine.openSign(this.seed, this.chain, this.node.view().final, o.opening, o.map);
-    o.tx = this.engine.witnessTx(Tx.OPEN, cat(o.opening, ...o.sigs, mine));
+    const mine = this.engine.openSign(this.seed, this.chain, final, o.opening, o.map);
+    o.tx = this.engine.openTx(o.opening, o.serials, [...o.sigs, mine]);
     // Saved first: once the chain can hold this opening, the hub owes both seats a match.
     seal(this.file('openings', id), cat(blob(o.opening), blob(o.map), blob(o.tx)));
     this.attempt(o.tx);
@@ -161,7 +189,7 @@ export class Hub {
       const at = (l) => l.leases.find((x) => hex(x.id) === id), lease = at(final);
       if (this.matches.has(id)) this.forget('openings', id); // Stopped between `begin`'s two writes.
       else if (lease?.status === LIVE) this.begin(id, o, lease, view.final);
-      else if (lapsed(o.opening, final)) { this.forget('openings', id); this.enqueue(o.seats); }
+      else if (lapsed(o.opening, final)) { this.forget('openings', id); for (const who of o.seats) this.choices.set(who, parseOpening(o.opening).map); this.enqueue(o.seats); }
       else if (!at(next)) this.attempt(o.tx);
     }
     for (const m of [...this.matches.values()]) {
@@ -169,6 +197,10 @@ export class Hub {
       if (status !== null && status !== LIVE) {
         clearInterval(m.timer);
         clearTimeout(m.wait);
+        // A spectator can be one poll behind finality. Retain only public
+        // material, capped to the last 64 games in this process.
+        this.replays.set(m.id,{opening:m.session.slice(0,92),ticks:m.ticks});
+        if(this.replays.size>64)this.replays.delete(this.replays.keys().next().value);
         this.forget('matches', m.id);
       } else if (m.done && leaseStatus(next, m) === LIVE) this.attempt(this.engine.sessionSettle(m.session));
     }
@@ -239,7 +271,7 @@ export class Hub {
       res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' }).end(fs.readFileSync(path.join(WEB, file)));
       return undefined;
     }
-    if (head === 'info') return { chain: hex(this.chain), epochMs: this.epochMs, tickMs: this.tickMs, peers: this.runtime.peers, hub: this.entity ?? null, epoch: epochNow(this.epochMs) };
+    if (head === 'info') return { shell: this.shell, defaultGame: this.mapEntity, chain: hex(this.chain), epochMs: this.epochMs, tickMs: this.tickMs, peers: this.runtime.peers, hub: this.entity ?? null, epoch: epochNow(this.epochMs) };
     if (head === 'stream') {
       const s = { who: Number(url.searchParams.get('who')), res, send: (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`) };
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }).write(': open\n\n');
@@ -251,12 +283,29 @@ export class Hub {
     }
     if (head === 'content' && req.method === 'PUT') return { id: this.store(await body(req)) };
     if (head === 'content') return this.load(arg);
-    if (head === 'ticks') return frames((this.matches.get(arg)?.ticks ?? []).slice(Number(url.searchParams.get('from'))));
+    if (head === 'opening') {
+      const match = this.matches.get(arg);
+      // Only the public signed opening, never the queue or private storage.
+      return match ? match.session.slice(0, 92) : this.offers.get(arg)?.opening ?? this.replays.get(arg)?.opening ?? null;
+    }
+    if (head === 'ticks') return frames((this.matches.get(arg)?.ticks ?? this.replays.get(arg)?.ticks ?? []).slice(Number(url.searchParams.get('from'))));
     if (req.method !== 'POST') return null;
     const m = JSON.parse(Buffer.from(await body(req)).toString());
-    if (head === 'queue') { this.enqueue([m.who]); return {}; }
-    if (head === 'leave') { this.waiting = this.waiting.filter((e) => e !== m.who); return {}; }
-    if (head === 'sign') { this.sign(m.id, m.seat, unhex(m.sig)); return {}; }
+    if (head === 'queue') {
+      const lobby = this.lobby();
+      const game = m.game ?? this.mapEntity;
+      const row = lobby.maps.find(r => r.entity === game)?.row;
+      const player = lobby.players.find(p => p.entity === m.who);
+      const bytes = row && this.load(hex(row.slice(8)));
+      if(!player||!row)throw Object.assign(Error('Hub is still syncing this seat or game'),{status:425});
+      if (player.entity === this.entity || !bytes) return null;
+      this.engine.call(102, blob(bytes));
+      this.choices.set(m.who, game);
+      this.enqueue([m.who]);
+      return { game };
+    }
+    if (head === 'leave') { this.choices.delete(m.who); this.waiting = this.waiting.filter((e) => e !== m.who); return {}; }
+    if (head === 'sign') { this.sign(m.id, m.seat, unhex(m.sig), m.serial ?? 0); return {}; }
     if (head === 'ready') { this.readyUp(m.id, m.seat); return {}; }
     if (head === 'act') {
       const match = this.matches.get(m.id);

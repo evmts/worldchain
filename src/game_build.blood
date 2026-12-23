@@ -1,0 +1,405 @@
+/// What an author chooses, and the compiler that turns it into a cartridge. Only the chosen
+/// rules reach the output, so two games differ in code and not just in a flag.
+namespace world.spec
+
+pub const MAX_MARKS: u32 = 16
+pub const MAX_NAME: u64 = 16
+
+// Motion.
+pub const WALK: u8 = 0
+pub const SLIDE: u8 = 1
+pub const WRAP: u8 = 2
+// Meet.
+pub const BLOCK: u8 = 0
+pub const PASS: u8 = 1
+pub const CHASE: u8 = 2
+// Marks.
+pub const COLLECT: u8 = 0
+pub const HOLD: u8 = 1
+pub const CONTEST: u8 = 2
+
+/// `API.md` says what each field means to a player.
+@derive(Copy, Eq)
+pub struct Options {
+    pub motion: u8
+    pub meet: u8
+    pub marks: u8
+    pub refill: u8
+    pub points: u8
+    pub rival: u8
+    pub caught: u8
+    pub finale: u8
+    pub target: u8
+}
+
+/// The classic rules.
+pub fn Options.new() -> Options {
+    Options { motion: WALK, meet: BLOCK, marks: COLLECT, refill: 1, points: 1, rival: 0, caught: 0, finale: 0, target: 0 }
+}
+
+pub fn Options.encode(o: Options) -> [u8; 9] {
+    [o.motion, o.meet, o.marks, o.refill, o.points, o.rival, o.caught, o.finale, o.target]
+}
+
+pub fn Options.read(mut r: std.bytes.Reader) -> Options fails { world.codec.Reject } {
+    let x = [0u8; 9]
+    for i in 0..9u64 { x[i] = world.codec.u8(mut r)? }
+    Options { motion: x[0], meet: x[1], marks: x[2], refill: x[3], points: x[4], rival: x[5], caught: x[6], finale: x[7], target: x[8] }
+}
+
+/// The same choices in four bytes, for the cartridge. Bits from the low end: motion 2, meet 2,
+/// marks 2, refill 1, rival 1, then points 3 and caught 3, then two whole bytes.
+pub fn Options.pack(o: Options) -> [u8; 4] {
+    [o.motion | o.meet << 2 | o.marks << 4 | o.refill << 6 | o.rival << 7, o.points | o.caught << 3, o.finale, o.target]
+}
+
+pub fn Options.unpack(x: [u8; 4]) -> Options {
+    Options {
+        motion: x[0] & 3, meet: x[0] >> 2 & 3, marks: x[0] >> 4 & 3, refill: x[0] >> 6 & 1, rival: x[0] >> 7
+        points: x[1] & 7, caught: x[1] >> 3 & 7, finale: x[2], target: x[3]
+    }
+}
+
+/// Replaces each 255 with the value that fits the other fields.
+pub fn Options.fill(o: Options) -> Options {
+    let d = Options.new()
+    let out = o
+    if out.motion == 255 { out.motion = d.motion }
+    if out.meet == 255 { out.meet = d.meet }
+    if out.marks == 255 { out.marks = d.marks }
+    if out.refill == 255 { out.refill = if out.marks == COLLECT { 1 } else { 0 } }
+    if out.points == 255 { out.points = d.points }
+    if out.rival == 255 { out.rival = d.rival }
+    if out.caught == 255 { out.caught = if out.meet == CHASE { 3 } else { 0 } }
+    if out.finale == 255 { out.finale = d.finale }
+    if out.target == 255 { out.target = d.target }
+    out
+}
+
+pub struct Spec {
+    pub version: u16
+    pub name: Vec<u8>
+    /// 64 tiles, numbered as in a `GEM1` map.
+    pub tiles: Vec<u8>
+    pub options: Options
+}
+
+pub fn Spec.encode(s: Spec) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(s.version)
+    world.codec.put_blob(mut w, s.name)
+    w.push_bytes(s.tiles)
+    w.push_bytes(s.options.encode())
+    w.into_vec()
+}
+
+pub fn Spec.read(mut r: std.bytes.Reader) -> Spec fails { world.codec.Reject } {
+    let version = world.codec.u16(mut r)?
+    let name = world.codec.blob(mut r, 64)?
+    let .Some(t) = r.take(64) else { fail world.codec.Reject { why: .Truncated } }
+    Spec { version, name: move name, tiles: std.slice.to_vec(t), options: Options.read(mut r)? }
+}
+
+/// Something wrong with a spec. A fatal one stops the build.
+pub struct Problem { pub fatal: bool, pub cell: Option<u32>, pub text: str }
+
+fn stop(mut out: Vec<Problem>, ok: bool, text: str) {
+    if !ok { out.push(Problem { fatal: true, cell: .None, text: text.clone() }) }
+}
+
+pub fn good_name(name: [u8]) -> bool {
+    if name.len() == 0 || name.len() > MAX_NAME { return false }
+    for c in name {
+        if c < 32 || c > 126 { return false }
+    }
+    name[0] != ' ' && name[name.len() - 1] != ' '
+}
+
+/// Everything that keeps the spec from compiling.
+pub fn Spec.faults(s: Spec) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    let o = s.options
+    stop(mut out, good_name(s.name), "A name has 1 to 16 plain characters and no space at either end.")
+    stop(mut out, s.version > 0, "A version starts at 1.")
+    let seen: [u32; 5] = [0; 5]
+    for i in 0..64u64 {
+        let t = s.tiles[i]
+        if t > 4 {
+            out.push(Problem { fatal: true, cell: .Some(i.to_u32()), text: "This tile does not exist." })
+        } else {
+            seen[t.to_u64()] += 1
+        }
+    }
+    stop(mut out, seen[2] == 1 && seen[3] == 1, "Each seat needs exactly one start.")
+    stop(mut out, seen[4] <= MAX_MARKS, "A board holds at most 16 marks.")
+    stop(mut out, seen[4] > 0 || o.meet == CHASE, "Without a mark or a chase nobody can score.")
+    stop(mut out, o.motion <= WRAP && o.meet <= CHASE && o.marks <= CONTEST && o.refill <= 1 && o.rival <= 1, "This rule does not exist.")
+    stop(mut out, o.points >= 1 && o.points <= 5, "A mark is worth 1 to 5 points.")
+    stop(mut out, if o.meet == CHASE { o.caught >= 1 && o.caught <= 5 } else { o.caught == 0 }, "A catch is worth 1 to 5 points, and only a chase has catches.")
+    stop(mut out, o.refill == 0 || o.marks == COLLECT, "Only collected marks can refill.")
+    stop(mut out, o.finale <= 32, "A finale lasts at most 32 ticks.")
+    stop(mut out, o.target <= 99, "A target is at most 99 points.")
+    out
+}
+
+/// Sentences that tell a player how the game works.
+pub fn Options.explain(o: Options) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(match o.motion {
+        SLIDE => "Each move slides until a wall, an edge or a mark stops it."
+        WRAP => "Each move is one step. Leave one edge and you enter at the other."
+        _ => "Each move is one step."
+    })
+    if o.meet == BLOCK {
+        out.push("Two pawns cannot share or swap cells.")
+    } else if o.meet == PASS {
+        out.push("Pawns pass through each other.")
+    } else {
+        out.push("Seat 0 hunts for 32 ticks, then seat 1 hunts. A catch scores ${o.caught.to_u64()} and sends both home.")
+    }
+    let who = if o.rival == 1 { "your opponent" } else { "you" }
+    let p = o.points.to_u64()
+    if o.marks == COLLECT {
+        out.push(if o.refill == 1 { "A mark gives $who $p and reappears elsewhere." } else { "A mark gives $who $p, once." })
+    } else {
+        out.push("Each tick on a mark gives $who $p.")
+        if o.marks == CONTEST { out.push("Nobody scores while both stand on marks.") }
+    }
+    if o.finale > 0 { out.push("Marks count double for the last ${o.finale.to_u64()} ticks.") }
+    out.push(if o.target > 0 { "The first to ${o.target.to_u64()} wins. If nobody gets there, the most points after 64 ticks wins." } else { "The most points after 64 ticks wins." })
+    out
+}
+
+// Instructions. A local or function index is below 128, so it fits in one byte.
+const IF: u8 = 0x04
+const ELSE: u8 = 0x05
+const END: u8 = 0x0b
+const RETURN: u8 = 0x0f
+const CALL: u8 = 0x10
+const SELECT: u8 = 0x1b
+const GET: u8 = 0x20
+const SET: u8 = 0x21
+const TEE: u8 = 0x22
+const NUM: u8 = 0x41 // i32.const, for -64 to 63
+const LNUM: u8 = 0x42 // i64.const, for -64 to 63
+const VOID: u8 = 0x40
+const EQ: u8 = 0x46
+const NE: u8 = 0x47
+const LT_U: u8 = 0x49
+const GT_U: u8 = 0x4b
+const GE_U: u8 = 0x4f
+const ADD: u8 = 0x6a
+const SUB: u8 = 0x6b
+const MUL: u8 = 0x6c
+const AND: u8 = 0x71
+const OR: u8 = 0x72
+const SHL: u8 = 0x74
+const SHR_U: u8 = 0x76
+const LSUB: u8 = 0x7d
+const LAND: u8 = 0x83
+const LOR: u8 = 0x84
+const LXOR: u8 = 0x85
+const LSHL: u8 = 0x86
+const LSHR_U: u8 = 0x88
+const LROTL: u8 = 0x89
+const LROTR: u8 = 0x8a
+const TO_I32: u8 = 0xa7
+const TO_I64: u8 = 0xad
+const ONES: u8 = 0x7f // -1 as a constant
+const I: u8 = 0x7f // the type i32
+const L: u8 = 0x7e // the type i64
+
+// Locals of `step`. The first ten are its parameters.
+const TICK: u8 = 0
+const MOVE_A: u8 = 1
+const MOVE_B: u8 = 2
+const P: u8 = 3
+const Q: u8 = 4
+const S: u8 = 5
+const T: u8 = 6
+const WALLS: u8 = 7
+const MARKS: u8 = 8
+const RND: u8 = 9
+const TO_P: u8 = 10
+const TO_Q: u8 = 11
+const ON_P: u8 = 12
+const ON_Q: u8 = 13
+const WORTH: u8 = 14
+const ROOM: u8 = 15
+
+struct Asm { types: Vec<Vec<u8>>, sigs: Vec<u8>, bodies: Vec<Vec<u8>> }
+
+/// Adds a function and returns its index. `locals` is the encoded list of declared locals.
+fn Asm.add(mut a: Asm, params: [u8], results: [u8], locals: [u8], code: [u8]) -> u8 {
+    let ty: Vec<u8> = [0x60]
+    for ts in [params, results] {
+        ty.push(ts.len().to_u8())
+        ty.push_bytes(ts)
+    }
+    let at: u64 = 0
+    while at < a.types.len() && a.types[at] != ty { at += 1 }
+    if at == a.types.len() { a.types.push(move ty) }
+    a.sigs.push(at.to_u8())
+    let body = std.slice.to_vec(locals)
+    body.push_bytes(code)
+    body.push(END)
+    a.bodies.push(move body)
+    (a.bodies.len() - 1).to_u8()
+}
+
+fn put_section(mut w: std.bytes.Writer, id: u8, body: [u8]) {
+    w.push_u8(id)
+    world.wasm.put_u(mut w, body.len())
+    w.push_bytes(body)
+}
+
+/// The cartridge. The same spec always gives the same bytes. The caller checks `faults` first.
+pub fn Spec.compile(s: Spec) -> Vec<u8> {
+    let o = s.options
+    let a = Asm { types: [], sigs: [], bodies: [] }
+    // has(board, cell): is the cell's bit set?
+    let has = a.add([L, I], [I], [0], [GET, 0, GET, 1, TO_I64, LSHR_U, TO_I32, NUM, 1, AND])
+    let aim = add_aim(mut a, o.motion, has)
+    let go = if o.motion == SLIDE { add_slide(mut a, aim) } else { aim }
+    let _ = add_step(mut a, s, has, go)
+
+    let note = std.bytes.Writer.new()
+    note.push_bytes(b"\x02wc")
+    world.game.put_note(mut note, s)
+    let types = std.bytes.Writer.new()
+    types.push_u8(a.types.len().to_u8())
+    for t in a.types { types.push_bytes(t) }
+    let sigs = std.bytes.Writer.new()
+    sigs.push_u8(a.sigs.len().to_u8())
+    sigs.push_bytes(a.sigs)
+    let exports = std.bytes.Writer.new()
+    exports.push_bytes(b"\x01\x04step\x00")
+    exports.push_u8((a.sigs.len() - 1).to_u8())
+    let code = std.bytes.Writer.new()
+    code.push_u8(a.bodies.len().to_u8())
+    for x in a.bodies {
+        world.wasm.put_u(mut code, x.len())
+        code.push_bytes(x)
+    }
+    let w = std.bytes.Writer.new()
+    w.push_bytes(b"\x00asm\x01\x00\x00\x00")
+    put_section(mut w, 0, note.view_of())
+    put_section(mut w, 1, types.view_of())
+    put_section(mut w, 3, sigs.view_of())
+    put_section(mut w, 7, exports.view_of())
+    put_section(mut w, 10, code.view_of())
+    w.into_vec()
+}
+
+/// aim(cell, action, walls): one step, or the same cell if a wall or an edge is in the way.
+/// When sliding it also takes the marks, and a pawn on a mark stays there.
+fn add_aim(mut a: Asm, motion: u8, has: u8) -> u8 {
+    let base: u8 = if motion == SLIDE { 4 } else { 3 }
+    let x = base
+    let y = base + 1
+    let to = base + 2
+    // x = cell % 8 + (action == right) - (action == left)
+    let c: Vec<u8> = [GET, 0, NUM, 7, AND, GET, 1, NUM, 4, EQ, ADD, GET, 1, NUM, 3, EQ, SUB]
+    if motion == WRAP { c.push_bytes([NUM, 7, AND]) }
+    c.push_bytes([SET, x, GET, 0])
+    // y = cell / 8 + (action == down) - (action == up)
+    c.push_bytes([GET, 0, NUM, 3, SHR_U, GET, 1, NUM, 2, EQ, ADD, GET, 1, NUM, 1, EQ, SUB])
+    if motion == WRAP { c.push_bytes([NUM, 7, AND]) }
+    // The old cell is still on the stack. Keep it if anything blocks the new one.
+    c.push_bytes([TEE, y, NUM, 3, SHL, GET, x, OR, TEE, to, GET, 2, GET, to, CALL, has])
+    if motion != WRAP { c.push_bytes([GET, x, GET, y, OR, NUM, 7, GT_U, OR]) }
+    if motion == SLIDE { c.push_bytes([GET, 3, GET, 0, CALL, has, OR]) }
+    c.push(SELECT)
+    // Without the fourth parameter when nothing reads it.
+    let params = [I, I, L, L]
+    a.add(params[..base.to_u64()], [I], [1, 3, I], c)
+}
+
+/// slide(cell, action, walls, marks): one step, then up to six more until a mark.
+fn add_slide(mut a: Asm, aim: u8) -> u8 {
+    let c: Vec<u8> = [GET, 0, GET, 1, GET, 2, LNUM, 0, CALL, aim]
+    for _ in 0..6u64 { c.push_bytes([GET, 1, GET, 2, GET, 3, CALL, aim]) }
+    a.add([I, I, L, L], [I], [0], c)
+}
+
+/// step(tick, a, b, p, q, s, t, walls, marks, rnd) gives the next p, q, s, t and marks.
+fn add_step(mut a: Asm, spec: Spec, has: u8, go: u8) -> u8 {
+    let o = spec.options
+    // drop(marks, room, r): the marks and one more, on the first free cell of `room` at or after
+    // r % 64. Without a free cell the marks stay as they are.
+    let drop = if o.refill == 1 {
+        a.add([L, L, L], [L], [1, 1, L], [GET, 1, GET, 1, GET, 0, LAND, LXOR, GET, 2, LROTR, TEE, 3, LNUM, 0, GET, 3, LSUB, LAND, GET, 2, LROTL, GET, 0, LOR])
+    } else { 0 }
+
+    let c: Vec<u8> = []
+    if o.target > 0 {
+        let goal = std.bytes.Writer.new()
+        goal.push_u8(NUM)
+        world.wasm.put_s(mut goal, o.target.to_i64())
+        c.push_bytes([GET, S])
+        c.push_bytes(goal.view_of())
+        c.push_bytes([GE_U, GET, T])
+        c.push_bytes(goal.view_of())
+        c.push_bytes([GE_U, OR, IF, VOID, GET, P, GET, Q, GET, S, GET, T, GET, MARKS, RETURN, END])
+    }
+    for seat in [(P, MOVE_A, TO_P), (Q, MOVE_B, TO_Q)] {
+        c.push_bytes([GET, seat.0, GET, seat.1, GET, WALLS])
+        if o.motion == SLIDE { c.push_bytes([GET, MARKS]) }
+        c.push_bytes([CALL, go, SET, seat.2])
+    }
+    if o.meet != PASS {
+        // They meet by sharing a cell or by swapping cells.
+        c.push_bytes([GET, TO_P, GET, TO_Q, EQ, GET, TO_P, GET, Q, EQ, GET, TO_Q, GET, P, EQ, AND, OR, IF, VOID])
+        if o.meet == BLOCK {
+            c.push_bytes([GET, P, SET, TO_P, GET, Q, SET, TO_Q, END])
+        } else {
+            c.push_bytes([GET, TICK, NUM, 32, LT_U, IF, VOID, GET, S, NUM, o.caught, ADD, SET, S, ELSE, GET, T, NUM, o.caught, ADD, SET, T, END])
+            c.push_bytes([NUM, start_of(spec, 2), SET, TO_P, NUM, start_of(spec, 3), SET, TO_Q, END])
+        }
+    }
+    if o.finale > 0 { c.push_bytes([NUM, o.points, GET, TICK, NUM, 63 - o.finale, GT_U, SHL, SET, WORTH]) }
+    if o.marks == CONTEST {
+        c.push_bytes([GET, MARKS, GET, TO_P, CALL, has, SET, ON_P, GET, MARKS, GET, TO_Q, CALL, has, SET, ON_Q])
+        c.push_bytes([GET, ON_P, GET, ON_Q, GT_U, GET, ON_Q, GET, ON_P, GT_U, SET, ON_Q, SET, ON_P])
+    }
+    if o.marks == COLLECT {
+        // room = neither a wall nor a pawn
+        c.push_bytes([LNUM, 1, GET, TO_P, TO_I64, LSHL, LNUM, 1, GET, TO_Q, TO_I64, LSHL, LOR, GET, WALLS, LOR, LNUM, ONES, LXOR, SET, ROOM])
+    }
+    let pay = if o.rival == 1 { [T, S] } else { [S, T] }
+    let worth: Vec<u8> = if o.finale > 0 { [GET, WORTH] } else { [NUM, o.points] }
+    if o.refill == 1 {
+        for seat in [(TO_P, pay[0], 0u8), (TO_Q, pay[1], 8u8)] {
+            c.push_bytes([GET, MARKS, GET, seat.0, CALL, has, IF, VOID, GET, seat.1])
+            c.push_bytes(worth)
+            c.push_bytes([ADD, SET, seat.1])
+            // Two pawns on one cell took one mark, not two.
+            let shared = o.meet == PASS && seat.0 == TO_Q
+            if shared { c.push_bytes([GET, TO_P, GET, TO_Q, NE, IF, VOID]) }
+            c.push_bytes([GET, MARKS, GET, ROOM, GET, RND])
+            if seat.2 > 0 { c.push_bytes([LNUM, seat.2, LSHR_U]) }
+            c.push_bytes([CALL, drop, SET, MARKS, END])
+            if shared { c.push(END) }
+        }
+    } else {
+        for seat in [(TO_P, ON_P, pay[0]), (TO_Q, ON_Q, pay[1])] {
+            c.push_bytes([GET, seat.2])
+            if o.marks == CONTEST { c.push_bytes([GET, seat.1]) } else { c.push_bytes([GET, MARKS, GET, seat.0, CALL, has]) }
+            if o.finale > 0 || o.points > 1 {
+                c.push_bytes(worth)
+                c.push(MUL)
+            }
+            c.push_bytes([ADD, SET, seat.2])
+        }
+    }
+    if o.marks == COLLECT { c.push_bytes([GET, MARKS, GET, ROOM, LAND, SET, MARKS]) }
+    c.push_bytes([GET, TO_P, GET, TO_Q, GET, S, GET, T, GET, MARKS])
+    a.add(world.game.PARAMS, world.game.RESULTS, [2, 5, I, 1, L], c)
+}
+
+fn start_of(s: Spec, tile: u8) -> u8 {
+    for i in 0..64u64 {
+        if s.tiles[i] == tile { return i.to_u8() }
+    }
+    0
+}

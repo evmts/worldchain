@@ -1,0 +1,95 @@
+namespace world.race
+
+/// Six by five: eight starts on the left, walls in the middle, two finish cells on the right.
+///
+///   S S . . . F
+///   S S # . . F
+///   S S . . . .
+///   S S # . . .
+///   . . . . . .
+pub fn sample() -> Vec<u8> {
+    let d: Vec<u8> = std.slice.to_vec(b"RACE")
+    d.push(6)
+    d.push(5)
+    d.push_u16_le(40)
+    d.push_bytes([
+        2, 2, 0, 0, 0, 3
+        2, 2, 1, 0, 0, 3
+        2, 2, 0, 0, 0, 0
+        2, 2, 1, 0, 0, 0
+        0, 0, 0, 0, 0, 0
+    ])
+    d
+}
+
+priv fn at(cells: [u32]) -> State {
+    let runners: Vec<Runner> = []
+    for i in 0..cells.len() { runners.push(Runner { account: i.to_u32() + 1, cell: cells[i], place: 0 }) }
+    State { tick: 3, runners: move runners }
+}
+
+priv fn moved(cells: [u32], dirs: [u8]) -> Vec<u32> fails { world.codec.Reject } {
+    [x.cell for x in step(Course.decode(sample())?, at(cells), dirs)?.runners]
+}
+
+priv fn is(a: Vec<u32>, b: [u32]) -> bool { world.chain.u32_eq(a, b) }
+
+test "runners move at once and block each other fairly" {
+    let (u, d, l, r, s) = (world.rules.UP, world.rules.DOWN, world.rules.LEFT, world.rules.RIGHT, world.rules.STAY)
+    // Open floor, edges and walls.
+    assert is(moved([2], [r])?, [3]) && is(moved([2], [u])?, [2]) && is(moved([7], [r])?, [7]) && is(moved([5 + 6], [r])?, [11])
+    // Two for one cell, a swap, and a stationary runner.
+    assert is(moved([14, 16], [r, l])?, [14, 16])
+    assert is(moved([14, 15], [r, l])?, [14, 15])
+    assert is(moved([14, 15], [r, s])?, [14, 15])
+    // A line moves together, and stops together when its head is blocked.
+    assert is(moved([14, 15, 16], [r, r, r])?, [15, 16, 17])
+    assert is(moved([15, 16, 17], [r, r, r])?, [15, 16, 17])
+    // A ring of four turns.
+    assert is(moved([15, 16, 22, 21], [r, d, l, u])?, [16, 22, 21, 15])
+}
+
+test "first home wins, ties share, and the race ends" {
+    let c = Course.decode(sample())?
+    let r = world.rules.RIGHT
+    let one = step(c, at([4, 10, 15]), [r, r, r])?
+    assert one.runners[0].place == 1 && one.runners[1].place == 1 && one.runners[2].place == 0 && !one.finished(c)
+    // A finished runner neither moves nor blocks.
+    let two = step(c, one, [world.rules.LEFT, 0, r])?
+    assert two.runners[0].cell == 5 && one.runners[2].cell == 16 && two.runners[2].cell == 17
+    // Up from 17 is the second finish cell. The runner who already finished there is no obstacle.
+    let three = step(c, two, [0, 0, world.rules.UP])?
+    assert three.runners[2].cell == 11 && three.runners[2].place == 2 && three.finished(c)
+    let over = try { let _ = step(c, three, [0, 0, 0])?; false } catch { world.codec.Reject { why } => why == .BadTick }
+    assert over
+}
+
+test "a new roster keeps runners and seats newcomers on free starts" {
+    let c = Course.decode(sample())?
+    let s = begin(c, [2, 3])?
+    assert s.runners[0].cell == 0 && s.runners[1].cell == 1
+    let t = rebase(c, step(c, s, [world.rules.DOWN, 0])?, [1, 3, 9])?
+    assert t.tick == 1 && t.runners[0].cell == 0 && t.runners[1].cell == 1 && t.runners[2].cell == 6
+    let bytes = t.encode()
+    assert std.slice.eq(State.decode(c, [1, 3, 9], bytes)?.encode().view_of(), bytes.view_of())
+    assert is(accounts(bytes)?, [1, 3, 9])
+}
+
+test "a state the rules cannot reach is refused" {
+    let c = Course.decode(sample())?
+    let good = State { tick: 5, runners: [Runner { account: 2, cell: 3, place: 0 }, Runner { account: 3, cell: 5, place: 1 }] }
+    assert State.decode(c, [2, 3], good.encode())?.tick == 5
+    for bad in [
+        State { tick: 41, runners: good.runners.clone() }
+        State { tick: 5, runners: [good.runners[0]] }
+        State { tick: 5, runners: [Runner { cell: 8, ..good.runners[0] }, good.runners[1]] }
+        State { tick: 5, runners: [Runner { cell: 30, ..good.runners[0] }, good.runners[1]] }
+        State { tick: 5, runners: [Runner { place: 1, ..good.runners[0] }, good.runners[1]] }
+        State { tick: 5, runners: [good.runners[0], Runner { place: 0, ..good.runners[1] }] }
+        State { tick: 5, runners: [good.runners[0], Runner { account: 3, cell: 3, place: 0 }] }
+        State { tick: 5, runners: [good.runners[1], good.runners[0]] }
+    ] {
+        let refused = try { let _ = State.decode(c, [2, 3], bad.encode())?; false } catch { world.codec.Reject { .. } => true }
+        assert refused
+    }
+}

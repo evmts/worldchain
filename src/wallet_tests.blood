@@ -1,0 +1,358 @@
+namespace world.wallet
+
+// `seed`, `id`, `pad`, `words`, `ready`, `opening` and `publish_body` come from the chain tests:
+// hub 1 is bonded, ann 2 and bob 3 have joined, map 4 is published and the height is 1.
+
+priv fn key(name: str) -> world.codec.Digest { world.codec.public(world.chain.seed(name)) }
+
+priv fn proof(root: str, access: str) -> world.codec.Sig {
+    world.codec.sign(world.chain.seed(access), enroll_digest(world.chain.id(), key(root), key(access)))
+}
+
+priv fn terms(root: str, access: str, scopes: u32, expires: u32, credits: u32, actions: u32) -> Vec<u8> {
+    let d: Vec<u8> = std.slice.to_vec(key(access).b[..])
+    for x in [scopes, expires, credits, actions] { d.push_u32_le(x) }
+    d.push_bytes(proof(root, access).b)
+    d
+}
+
+priv fn grant_tx(root: str, nonce: u32, access: str, scopes: u32, expires: u32, credits: u32, actions: u32) -> Vec<u8> {
+    world.chain.sign_tx(world.chain.seed(root), world.chain.id(), world.chain.AUTHORIZE, nonce, terms(root, access, scopes, expires, credits, actions))
+}
+
+priv fn revoke_tx(root: str, nonce: u32, serial: u32) -> Vec<u8> {
+    world.chain.sign_tx(world.chain.seed(root), world.chain.id(), world.chain.REVOKE, nonce, world.chain.words([serial]))
+}
+
+priv fn access_tx(root: str, serial: u32, access: str, kind: u8, nonce: u32, body: [u8]) -> Vec<u8> {
+    let d = access_digest(world.chain.id(), key(root), serial, kind, key(access), nonce, body)
+    world.chain.put_tx(kind | world.chain.DELEGATED, key(access), nonce, body, world.codec.sign(world.chain.seed(access), d))
+}
+
+priv fn why(w: world.ecs.World, move txs: Vec<Vec<u8>>) -> Option<world.codec.Why> {
+    let t = w.clone()
+    try {
+        world.chain.frame(mut t, world.chain.id(), world.chain.height(w)? + 1, txs)?
+        .None
+    } catch { world.codec.Reject { why } => .Some(why) }
+}
+
+priv fn step(mut w: world.ecs.World, move txs: Vec<Vec<u8>>) fails { world.codec.Reject } {
+    let (b, after) = world.chain.build(w, world.chain.id(), world.chain.seed("parent"), 1, 0, txs)?
+    assert b.txs.len() == txs.len()
+    // Every block here also passes the checks a validator runs on someone else's block.
+    assert world.chain.execute(w, b)?.root() == after.root()
+    w = move after
+}
+
+/// `ready`, plus key "k" for ann: serial 1, given scopes, expiry 50, 30 credits, 5 actions.
+priv fn granted(scopes: u32) -> world.ecs.World fails { world.codec.Reject } {
+    let w = world.chain.ready()?
+    step(mut w, [grant_tx("a", 1, "k", scopes, 50, 30, 5)])?
+    w
+}
+
+priv fn grant(w: world.ecs.World, access: str) -> Grant fails { world.codec.Reject } {
+    let .Some(e) = by_key(w, key(access)) else { fail world.codec.Reject { why: .NoGrant } }
+    grant_of(w, e)?
+}
+
+priv fn open_with(w: world.ecs.World, sig0: world.codec.Sig, serial0: u32) -> Vec<u8> fails { world.codec.Reject } {
+    let o = world.chain.opening(w)?
+    open_tx(o, [serial0, 0], [sig0, world.codec.sign(world.chain.seed("b"), o.id()), world.codec.sign(world.chain.seed("hub"), o.id())])
+}
+
+priv fn open_as(w: world.ecs.World, access: str, serial: u32) -> Vec<u8> fails { world.codec.Reject } {
+    let digest = open_digest(world.chain.opening(w)?.id(), serial)
+    open_with(w, world.codec.sign(world.chain.seed(access), digest), serial)?
+}
+
+test "an access key acts for its account in its own nonce lane" {
+    let w = granted(CAN_WALK)?
+    let x = w.word(world.schema.POSITION, 2, 0)?
+    step(mut w, [
+        access_tx("a", 1, "k", world.chain.WALK, 0, [world.rules.RIGHT])
+        world.chain.sign_tx(world.chain.seed("a"), world.chain.id(), world.chain.WALK, 2, [world.rules.RIGHT])
+        access_tx("a", 1, "k", world.chain.WALK, 1, [world.rules.RIGHT])
+    ])?
+    assert w.word(world.schema.POSITION, 2, 0)? == x + 3
+    let g = grant(w, "k")?
+    assert g.account == 2 && g.serial == 1 && g.nonce == 2 && g.actions == 3 && g.credits == 30
+    assert w.word(world.schema.NONCE, 2, 0)? == 3
+}
+
+test "an access signature cannot be replayed, altered or moved" {
+    let w = granted(CAN_WALK)?
+    let walk = world.chain.WALK
+    let good = access_tx("a", 1, "k", walk, 0, [4])
+    assert why(w, [good.clone()]) is .None
+    assert why(w, [good.clone(), good.clone()]) is .Some(.WrongNonce)
+    // Wrong grant, wrong account, wrong key.
+    assert why(w, [access_tx("a", 2, "k", walk, 0, [4])]) is .Some(.BadSignature)
+    assert why(w, [access_tx("b", 1, "k", walk, 0, [4])]) is .Some(.BadSignature)
+    assert why(w, [access_tx("a", 1, "stranger", walk, 0, [4])]) is .Some(.NoGrant)
+    // A signature made for one form of transaction is not one for the other.
+    let as_root = good.clone()
+    as_root[0] = walk
+    assert why(w, [as_root]) is .Some(.BadSignature)
+    let root = world.chain.sign_tx(world.chain.seed("a"), world.chain.id(), walk, 2, [4])
+    root[0] = walk | world.chain.DELEGATED
+    assert why(w, [root]) is .Some(.NoGrant)
+    // Another chain.
+    let d = access_digest(world.chain.seed("other"), key("a"), 1, walk, key("k"), 0, [4])
+    let foreign = world.chain.put_tx(walk | world.chain.DELEGATED, key("k"), 0, [4], world.codec.sign(world.chain.seed("k"), d))
+    assert why(w, [foreign]) is .Some(.BadSignature)
+}
+
+test "granting the same key again does not revive its old signatures" {
+    let w = granted(CAN_WALK)?
+    let old = access_tx("a", 1, "k", world.chain.WALK, 0, [4])
+    step(mut w, [revoke_tx("a", 2, 1), grant_tx("a", 3, "k", CAN_WALK, 50, 0, 5)])?
+    assert grant(w, "k")?.serial == 3 && grant(w, "k")?.nonce == 0
+    assert why(w, [old]) is .Some(.BadSignature)
+    assert why(w, [access_tx("a", 3, "k", world.chain.WALK, 0, [4])]) is .None
+}
+
+test "each scope admits its own action and no other" {
+    let map = world.chain.publish_body(0, world.rules.sample_map())
+    let avatar = world.chain.publish_body(1, b"face")
+    let walk: Vec<u8> = [4]
+    let w = world.chain.ready()?
+    // The hub has credits, so its key can show the bond scope.
+    for scope in [CAN_WALK, CAN_AVATAR, CAN_MAP, CAN_BOND, CAN_PLAY] {
+        let t = w.clone()
+        step(mut t, [grant_tx("hub", 3, "k", scope, 50, 30, 5)])?
+        for (need, kind, body) in [
+            (CAN_WALK, world.chain.WALK, walk.clone())
+            (CAN_AVATAR, world.chain.PUBLISH, avatar.clone())
+            (CAN_MAP, world.chain.PUBLISH, map.clone())
+            (CAN_BOND, world.chain.POST_BOND, world.chain.words([10]))
+        ] {
+            let got = why(t, [access_tx("hub", 3, "k", kind, 0, body)])
+            assert if need == scope { got is .None } else { got is .Some(.Forbidden) }
+        }
+    }
+}
+
+test "only a root can join, grant or revoke" {
+    let w = granted(CAN_ALL)?
+    let other = terms("a", "k2", CAN_ALL, 50, 0, 5)
+    assert why(w, [access_tx("a", 1, "k", world.chain.AUTHORIZE, 0, other)]) is .Some(.Forbidden)
+    assert why(w, [access_tx("a", 1, "k", world.chain.REVOKE, 0, world.chain.words([1]))]) is .Some(.Forbidden)
+    assert why(w, [access_tx("a", 1, "k", world.chain.JOIN, 0, world.chain.pad("eve"))]) is .Some(.Forbidden)
+    // Nor can the key use the root's form of the transaction, or become an account of its own.
+    let sign = world.chain.sign_tx(world.chain.seed("k"), world.chain.id(), world.chain.REVOKE, 2, world.chain.words([1]))
+    assert why(w, [sign]) is .Some(.NoPlayer)
+    let join = world.chain.sign_tx(world.chain.seed("k"), world.chain.id(), world.chain.JOIN, 0, world.chain.pad("eve"))
+    assert why(w, [join]) is .Some(.Taken)
+    // One account cannot revoke another's grant.
+    assert why(w, [revoke_tx("b", 1, 1)]) is .Some(.NoGrant)
+    assert why(w, [revoke_tx("b", 1, 0)]) is .Some(.NoGrant)
+}
+
+priv fn bond_tx(nonce: u32, n: u32) -> Vec<u8> { access_tx("hub", 3, "k", world.chain.POST_BOND, nonce, world.chain.words([n])) }
+
+test "credits and actions run out exactly, and a refused use costs nothing" {
+    let w = world.chain.ready()?
+    step(mut w, [grant_tx("hub", 3, "k", CAN_BOND, 50, 30, 3)])?
+    assert why(w, [bond_tx(0, 31)]) is .Some(.OverLimit)
+    step(mut w, [bond_tx(0, 20)])?
+    assert why(w, [bond_tx(1, 11)]) is .Some(.OverLimit)
+    assert why(w, [bond_tx(1, 0)]) is .Some(.NoFunds)
+    assert grant(w, "k")?.credits == 10 && grant(w, "k")?.actions == 2
+    step(mut w, [bond_tx(1, 5), bond_tx(2, 5)])?
+    assert why(w, [bond_tx(3, 1)]) is .Some(.OverLimit)
+    assert w.word(world.schema.BOND, 1, 0)? == 530 && w.word(world.schema.WALLET, 1, 0)? == 470
+    assert world.chain.total_credits(w)? == 1000
+    // The ceiling does not create funds: ann has none, whatever her key may spend.
+    let poor = granted(CAN_BOND)?
+    assert why(poor, [access_tx("a", 1, "k", world.chain.POST_BOND, 0, world.chain.words([1]))]) is .Some(.NoFunds)
+}
+
+test "a grant stops at its expiry height, and no grant outlasts the limit" {
+    let w = granted(CAN_WALK)?
+    let walk = access_tx("a", 1, "k", world.chain.WALK, 0, [4])
+    world.chain.frame(mut w, world.chain.id(), 48, [])?
+    assert why(w, [walk.clone()]) is .None
+    world.chain.frame(mut w, world.chain.id(), 49, [])?
+    assert why(w, [walk]) is .Some(.Expired)
+    assert why(w, [grant_tx("a", 2, "k2", CAN_WALK, 50, 0, 1)]) is .Some(.Expired)
+    assert why(w, [grant_tx("a", 2, "k2", CAN_WALK, 50 + MAX_TERM, 0, 1)]) is .None
+    assert why(w, [grant_tx("a", 2, "k2", CAN_WALK, 51 + MAX_TERM, 0, 1)]) is .Some(.Expired)
+    assert why(w, [grant_tx("a", 2, "k2", 0, 60, 0, 1)]) is .Some(.Forbidden)
+    assert why(w, [grant_tx("a", 2, "k2", CAN_ALL + 1, 60, 0, 1)]) is .Some(.Forbidden)
+    assert why(w, [grant_tx("a", 2, "k2", CAN_WALK, 60, 0, 0)]) is .Some(.OverLimit)
+}
+
+test "a key must agree to be granted, and belongs to one account" {
+    let w = granted(CAN_WALK)?
+    // Bob saw ann's pending key and claims it with her proof, then with none of his own.
+    let stolen = terms("a", "k2", CAN_WALK, 50, 0, 5)
+    let claim = world.chain.sign_tx(world.chain.seed("b"), world.chain.id(), world.chain.AUTHORIZE, 1, stolen)
+    assert why(w, [claim]) is .Some(.BadSignature)
+    assert why(w, [grant_tx("b", 1, "k", CAN_WALK, 50, 0, 5)]) is .Some(.Taken)
+    assert why(w, [grant_tx("a", 2, "k", CAN_WALK, 50, 0, 5)]) is .Some(.Taken)
+    assert why(w, [grant_tx("a", 2, "b", CAN_WALK, 50, 0, 5)]) is .Some(.Taken)
+    assert why(w, [grant_tx("a", 2, "a", CAN_WALK, 50, 0, 5)]) is .Some(.Taken)
+}
+
+test "an account holds eight grants, and spent or expired ones make room" {
+    let w = world.chain.ready()?
+    let names = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"]
+    for i in 0..8u64 {
+        let n = i.to_u32()
+        step(mut w, [grant_tx("a", n + 1, names[i], CAN_WALK, if i == 0 { 20 } else { 50 }, 0, if i == 1 { 1 } else { 5 })])?
+    }
+    assert why(w, [grant_tx("a", 9, "k8", CAN_WALK, 50, 0, 5)]) is .Some(.Full)
+    assert why(w, [grant_tx("b", 1, "k8", CAN_WALK, 50, 0, 5)]) is .None
+    step(mut w, [access_tx("a", 2, "k1", world.chain.WALK, 0, [4]), grant_tx("a", 9, "k8", CAN_WALK, 50, 0, 5)])?
+    assert by_key(w, key("k1")) is .None
+    world.chain.frame(mut w, world.chain.id(), 20, [])?
+    step(mut w, [grant_tx("a", 10, "k9", CAN_WALK, 50, 0, 5)])?
+    assert by_key(w, key("k0")) is .None && w.each(world.schema.ACCESS).len() == 8
+    step(mut w, [revoke_tx("a", 11, 0)])?
+    assert w.each(world.schema.ACCESS).is_empty()
+    assert why(w, [revoke_tx("a", 12, 0)]) is .Some(.NoGrant)
+}
+
+test "a seat opened by an access key plays and settles after the key is revoked" {
+    let w = granted(CAN_PLAY)?
+    let o = world.chain.opening(w)?
+    step(mut w, [open_as(w, "k", 1)?])?
+    assert world.chain.seat_key(w, 2)? == key("k") && world.chain.seat_key(w, 3)? == key("b")
+    assert grant(w, "k")?.actions == 4
+    let lease = w.word(world.schema.SEAT, 2, 0)?
+    step(mut w, [revoke_tx("a", 2, 0)])?
+    let s = world.channel.start(w, lease, move o, world.rules.sample_map())?
+    let refused = try { let _ = s.act(world.chain.seed("a"), 0, 4)?; false } catch { world.codec.Reject { why } => why == .NotMine }
+    assert refused
+    for i in 0..world.rules.TICKS {
+        if i < 2 { s.offer(0, i, 4, s.act(world.chain.seed("k"), 0, 4)?)? }
+        let _ = s.tick(world.chain.seed("hub"))?
+    }
+    step(mut w, [world.chain.witness_tx(world.chain.SETTLE, s.settle()?.encode())])?
+    assert w.word(world.schema.SCORE, 2, 0)? == 1 && !w.has(world.schema.SEAT, 2)
+    // Revoked, it opens nothing new.
+    assert why(w, [open_as(w, "k", 1)?]) is .Some(.NoGrant)
+}
+
+test "an opening accepts only a grant that may play, for that seat, on that signature" {
+    let w = granted(CAN_PLAY)?
+    let o = world.chain.opening(w)?
+    assert why(w, [open_as(w, "k", 1)?]) is .None
+    assert why(granted(CAN_ALL - CAN_PLAY)?, [open_as(w, "k", 1)?]) is .Some(.Forbidden)
+    assert why(w, [open_as(w, "k", 2)?]) is .Some(.NoGrant)
+    assert why(w, [open_as(w, "a", 1)?]) is .Some(.BadSignature)
+    // The bare channel id is what a root signs. It is not enough from an access key.
+    let bare = world.codec.sign(world.chain.seed("k"), o.id())
+    assert why(w, [open_with(w, bare, 1)?]) is .Some(.BadSignature)
+    assert why(w, [open_with(w, bare, 0)?]) is .Some(.BadSignature)
+    // Ann's key cannot take bob's seat.
+    let sigs = [world.codec.sign(world.chain.seed("a"), o.id()), world.codec.sign(world.chain.seed("k"), open_digest(o.id(), 1)), world.codec.sign(world.chain.seed("hub"), o.id())]
+    assert why(w, [open_tx(o, [0, 1], sigs)]) is .Some(.NoGrant)
+    // The form that names access keys must name one, and no other witness has such a form.
+    let empty = o.encode()
+    empty.push_bytes(world.chain.words([0, 0]))
+    for s in sigs { empty.push_bytes(s.b) }
+    assert why(w, [world.chain.witness_tx(world.chain.OPEN | world.chain.DELEGATED, empty)]) is .Some(.BadTag)
+    assert why(w, [world.chain.witness_tx(world.chain.SETTLE | world.chain.DELEGATED, [])]) is .Some(.BadTag)
+    assert why(w, [world.chain.witness_tx(world.chain.FAULT | world.chain.DELEGATED, [])]) is .Some(.BadTag)
+}
+
+test "plans produce what the chain accepts and refuse what it refuses" {
+    let chain = world.chain.id()
+    let w = world.chain.ready()?
+    let sk = world.chain.seed("k")
+    let body = authorize_body(w, key("k"), CAN_WALK | CAN_PLAY, 40, 0, 2, proof("a", "k"))?
+    let steps: Vec<Step> = [Step { kind: world.chain.AUTHORIZE, body: body.clone() }, Step { kind: world.chain.WALK, body: [4] }]
+    let txs: Vec<Vec<u8>> = []
+    let plans = root_plan(w, chain, key("a"), steps)?
+    for i in 0..2u64 { txs.push(world.chain.put_tx(steps[i].kind, key("a"), plans[i].nonce, steps[i].body, world.codec.sign(world.chain.seed("a"), plans[i].digest))) }
+    step(mut w, move txs)?
+    let p = access_plan(w, chain, key("k"), world.chain.WALK, [4])?
+    step(mut w, [world.chain.put_tx(world.chain.WALK | world.chain.DELEGATED, key("k"), p.nonce, [4], world.codec.sign(sk, p.digest))])?
+    let o = world.chain.opening(w)?
+    let seat = open_plan(w, chain, o, world.rules.sample_map(), key("k"))?
+    assert seat.seat == 0 && seat.serial == 1
+    let sig = world.codec.sign(sk, seat.digest)
+    assert seat_signer(w, o.id(), 2, 1, sig)? == key("k")
+    let root = open_plan(w, chain, o, world.rules.sample_map(), key("b"))?
+    assert root.seat == 1 && root.serial == 0 && root.digest == o.id()
+    step(mut w, [open_with(w, sig, 1)?])?
+    // Both actions are used.
+    let spent = try { let _ = access_plan(w, chain, key("k"), world.chain.WALK, [4])?; false } catch { world.codec.Reject { why } => why == .OverLimit }
+    assert spent
+    let stranger = try { let _ = root_plan(w, chain, key("z"), steps)?; false } catch { world.codec.Reject { why } => why == .NoPlayer }
+    assert stranger
+    let long = try { let _ = authorize_body(w, key("k"), CAN_WALK, MAX_TERM + 1, 0, 2, proof("a", "k"))?; false } catch { world.codec.Reject { why } => why == .Expired }
+    assert long
+}
+
+test "the invariant refuses a grant without an owner or a scope" {
+    let w = granted(CAN_WALK)?
+    let .Some(e) = by_key(w, key("k")) else { assert false; return }
+    let g = grant_of(w, e)?
+    for bad in [Grant { account: 4, ..g }, Grant { scopes: 0, ..g }, Grant { scopes: CAN_ALL + 1, ..g }, Grant { serial: 0, ..g }] {
+        let t = w.clone()
+        t.enter(world.schema.S_GRANT)
+        put_grant(mut t, e, bad)?
+        assert why(t, []) is .Some(.BadBlock)
+    }
+}
+
+test "spare grants run out for everyone, and a first grant never does" {
+    let w = world.chain.ready()?
+    let join: Vec<Vec<u8>> = []
+    for i in 0..11u64 { join.push(world.chain.sign_tx(world.chain.seed("p$i"), world.chain.id(), world.chain.JOIN, 0, world.chain.pad("p$i"))) }
+    step(mut w, move join)?
+    // Nine accounts take eight grants, so 63 spare ones. A tenth takes the last.
+    for i in 0..9u64 {
+        let txs: Vec<Vec<u8>> = []
+        for k in 0..8u32 { txs.push(grant_tx("p$i", k + 1, "p$i-$k", CAN_WALK, if i == 0 { 30 } else { 90 }, 0, 5)) }
+        step(mut w, move txs)?
+    }
+    step(mut w, [grant_tx("p9", 1, "x", CAN_WALK, 90, 0, 5), grant_tx("p9", 2, "y", CAN_WALK, 90, 0, 5)])?
+    assert why(w, [grant_tx("p9", 3, "z", CAN_WALK, 90, 0, 5)]) is .Some(.Full)
+    step(mut w, [grant_tx("p10", 1, "z", CAN_WALK, 90, 0, 5)])?
+    assert why(w, [grant_tx("p10", 2, "zz", CAN_WALK, 90, 0, 5)]) is .Some(.Full)
+    // When p0's expire, any account's next grant clears them.
+    world.chain.frame(mut w, world.chain.id(), 30, [])?
+    step(mut w, [grant_tx("p10", 2, "zz", CAN_WALK, 90, 0, 5)])?
+    assert w.each(world.schema.ACCESS).len() == 8 * 8 + 2 + 2
+}
+
+test "a lobby with grants, rooms, seats and leases fits the unfinalized tree" {
+    let w = world.ecs.World.new(.Chain, world.schema.chain())
+    w.enter(world.schema.S_FOUND)
+    for _ in 0..world.chain.MAX_PLAYERS {
+        let e = w.spawn()?
+        for (id, size) in [(world.schema.IDENTITY, 48u64), (world.schema.NONCE, 4), (world.schema.POSITION, 8), (world.schema.SCORE, 12), (world.schema.WALLET, 4)] {
+            w.put(id, e, Vec.zeroed_u8(size))?
+        }
+    }
+    w.enter(world.schema.S_PUBLISH)
+    for e in 1..=world.chain.MAX_PLAYERS { w.put(world.schema.AVATAR, e.to_u32(), Vec.zeroed_u8(40))? }
+    for _ in 0..world.chain.MAX_MAPS {
+        let e = w.spawn()?
+        w.put(world.schema.MAP, e, Vec.zeroed_u8(40))?
+    }
+    w.enter(world.schema.S_GRANT)
+    for _ in 0..(world.chain.MAX_PLAYERS + MAX_SPARE) {
+        let e = w.spawn()?
+        w.put(world.schema.ACCESS, e, Vec.zeroed_u8(60))?
+    }
+    w.enter(world.schema.S_CONVENE)
+    for _ in 0..world.rooms.MAX_ROOMS {
+        let e = w.spawn()?
+        w.put(world.schema.ROOM, e, Vec.zeroed_u8(448))?
+    }
+    w.enter(world.schema.S_OPEN)
+    for i in 1..=world.chain.MAX_PLAYERS {
+        w.put(world.schema.SEAT, i.to_u32(), Vec.zeroed_u8(36))?
+        let e = w.spawn()?
+        w.put(world.schema.LEASE, e, Vec.zeroed_u8(56))?
+    }
+    let out = std.bytes.Writer.new()
+    w.encode(mut out)
+    assert out.len() < 16_777_216 / world.consensus.MAX_TREE
+}

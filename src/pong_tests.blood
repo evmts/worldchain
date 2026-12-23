@@ -1,0 +1,79 @@
+namespace world.pong
+
+test "Pong schema passes Match placement check and initial state matches full ECS root" {
+    schema().check(.Match)?
+    let st = PongState.new(1, DEFAULT_WIN_SCORE)?
+    assert st.scene.incremental_root() == st.scene.world.root()
+    let m = read_match(st.scene.world)?
+    assert m.tick == 0 && m.phase == PHASE_SERVE && m.score_a == 0 && m.score_b == 0
+    assert world.scene.get_i32(st.scene.world, T_TRANSFORM, E_BALL, 0)? == world.physics.fx_from_int(320)
+    assert world.scene.get_i32(st.scene.world, T_TRANSFORM, E_BALL, 1)? == world.physics.fx_from_int(200)
+}
+
+test "paddles move within bounds, ball serves, bounces off walls and paddles, and scores via triggers" {
+    // 1. Paddle movement and clamping.
+    let st = PongState.new(2, DEFAULT_WIN_SCORE)?
+    let y0 = world.scene.get_i32(st.scene.world, T_TRANSFORM, E_LEFT, 1)?
+    st.step(IN_UP, IN_DOWN)?
+    let y1_l = world.scene.get_i32(st.scene.world, T_TRANSFORM, E_LEFT, 1)?
+    let y1_r = world.scene.get_i32(st.scene.world, T_TRANSFORM, E_RIGHT, 1)?
+    assert y1_l < y0 && y1_r > y0
+    // Holding UP for 100 ticks never escapes the top wall.
+    for _ in 0..100 { st.step(IN_UP, IN_IDLE)? }
+    let min_py = world.physics.fx_from_int(WALL_THICK + PADDLE_H / 2)
+    assert world.scene.get_i32(st.scene.world, T_TRANSFORM, E_LEFT, 1)? == min_py
+
+    // 2. Idle right paddle lets a serve score on the right goal.
+    let s2 = PongState.new(2, DEFAULT_WIN_SCORE)? // even seed -> serves right (+1)
+    for _ in 0..120 { s2.step(IN_IDLE, IN_IDLE)? }
+    let m2 = read_match(s2.scene.world)?
+    assert m2.score_a + m2.score_b >= 1
+    assert s2.scene.incremental_root() == s2.scene.world.root()
+
+    // 3. AI vs AI plays real rallies with multiple paddle bounces and wall bounces.
+    let s3 = PongState.new(7, DEFAULT_WIN_SCORE)?
+    for _ in 0..240 { s3.step(IN_AI, IN_AI)? }
+    let m3 = read_match(s3.scene.world)?
+    assert m3.max_rally >= 2
+    assert s3.scene.incremental_root() == s3.scene.world.root()
+}
+
+test "deterministic replay, delta forward/undo scrubbing and encode/decode parity" {
+    let a = PongState.new(42, DEFAULT_WIN_SCORE)?
+    let b = PongState.new(42, DEFAULT_WIN_SCORE)?
+    let roots: Vec<world.codec.Digest> = [a.scene.incremental_root()]
+    let deltas: Vec<world.scene.SceneDelta> = []
+
+    for i in 0..80u32 {
+        let ia: u8 = if i % 7 == 0 { IN_UP } else if i % 5 == 0 { IN_DOWN } else { IN_AI }
+        let ib: u8 = if i % 9 == 0 { IN_DOWN } else { IN_AI }
+        a.step(ia, ib)?
+        let ra = a.scene.incremental_root()
+        assert ra == a.scene.world.root()
+        roots.push(ra)
+        let d = world.scene.SceneDelta.decode(a.scene.delta.encode())?
+        b.apply_delta(d)?
+        assert b.scene.incremental_root() == ra && b.scene.world.root() == ra
+        deltas.push(move d)
+    }
+
+    // Encode/decode round-trip at tick 80 preserves exact state and root.
+    let decoded = PongState.decode(a.encode())?
+    assert decoded.scene.incremental_root() == roots[80]
+
+    // Scrub backward tick-by-tick from tick 80 all the way back to tick 0 using undo deltas!
+    let k = deltas.len()
+    while k > 0 {
+        k -= 1
+        decoded.undo(deltas[k])?
+        assert decoded.scene.tick == k.to_u32()
+        assert decoded.scene.incremental_root() == roots[k]
+        assert decoded.scene.world.root() == roots[k]
+    }
+}
+
+test "Pong rejects invalid input codes cleanly" {
+    let st = PongState.new(1, DEFAULT_WIN_SCORE)?
+    let refused = try { st.step(99, IN_IDLE)?; false } catch { world.codec.Reject { why } => why == .BadInput }
+    assert refused
+}

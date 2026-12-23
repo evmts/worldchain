@@ -34,7 +34,7 @@ export class Runtime {
     if (this.stopped) return [];
     let out;
     try { out = this.node.handle(epochNow(this.epochMs), msg); } catch (e) {
-      if (!(e instanceof Refused) || msg?.[0] === Msg.TX) throw e;
+      if (!msg || !(e instanceof Refused) || msg[0] === Msg.TX) throw e;
       return [];
     }
     for (const b of out.broadcast) {

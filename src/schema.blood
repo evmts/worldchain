@@ -11,14 +11,17 @@ pub const NONCE: u16 = 11 // next nonce
 pub const POSITION: u16 = 12 // x, y in the lobby
 pub const SCORE: u16 = 13 // points, wins, games opened
 pub const WALLET: u16 = 14 // credits
-pub const SEAT: u16 = 15 // lease entity; the row exists only while the player is locked
+pub const SEAT: u16 = 15 // lease entity, then the key that plays; exists only while the player is locked
 pub const BOND: u16 = 16 // credits
 pub const RECORD: u16 = 17 // settled, expired, faults
+pub const ACCESS: u16 = 18 // key 32, account, serial, scopes, expires, nonce, credits, actions
 // Content: length, publisher, digest.
 pub const MAP: u16 = 20
 pub const AVATAR: u16 = 21
 // Leases: channel id 32, hub, seat 0, seat 1, map, deadline, status.
 pub const LEASE: u16 = 30
+// Rooms: four digests, eight words, then eight members of account and key. See `world.rooms`.
+pub const ROOM: u16 = 31
 // Match resources and components.
 pub const TICK: u16 = 40
 pub const QUOTA: u16 = 41 // gems kept on the board
@@ -44,6 +47,11 @@ pub const S_BOND: u16 = 8
 pub const S_OPEN: u16 = 9
 pub const S_SETTLE: u16 = 10
 pub const S_FAULT: u16 = 11
+pub const S_ACCESS: u16 = 20
+pub const S_GRANT: u16 = 21
+pub const S_CONVENE: u16 = 22
+pub const S_CHECKPOINT: u16 = 23
+pub const S_LAPSE: u16 = 24
 // Match systems, in tick order.
 pub const S_SETUP: u16 = 101
 pub const S_STEER: u16 = 102
@@ -68,12 +76,14 @@ pub fn types() -> Vec<world.ecs.TypeDecl> {
         ty(POSITION, "position", .Component, .Shared, 8)
         ty(SCORE, "score", .Component, .Shared, 12)
         ty(WALLET, "wallet", .Component, .Shared, 4)
-        ty(SEAT, "seat", .Component, .Shared, 4)
+        ty(SEAT, "seat", .Component, .Shared, 36)
         ty(BOND, "bond", .Component, .Shared, 4)
         ty(RECORD, "record", .Component, .Shared, 12)
+        ty(ACCESS, "access", .Component, .Shared, 60)
         ty(MAP, "map", .Content, .Committed, 40)
         ty(AVATAR, "avatar", .Content, .Committed, 40)
         ty(LEASE, "lease", .Lease, .Shared, 56)
+        ty(ROOM, "room", .Lease, .Shared, 448)
         ty(TICK, "tick", .Resource, .Channel, 4)
         ty(QUOTA, "quota", .Resource, .Channel, 4)
         ty(SEED, "seed", .Resource, .Channel, 32)
@@ -94,6 +104,7 @@ pub fn chain() -> world.ecs.Schema {
             sys(S_FOUND, "found", true, [SUPPLY, IDENTITY, NONCE, POSITION, SCORE, WALLET])
             sys(S_CLOCK, "clock", false, [CLOCK])
             sys(S_EXPIRE, "expire", true, [LEASE, SEAT, RECORD])
+            sys(S_LAPSE, "lapse", true, [ROOM])
             sys(S_AUTH, "auth", false, [NONCE])
             sys(S_JOIN, "join", true, [IDENTITY, NONCE, POSITION, SCORE, WALLET])
             sys(S_WALK, "walk", false, [POSITION])
@@ -102,6 +113,10 @@ pub fn chain() -> world.ecs.Schema {
             sys(S_OPEN, "open", true, [LEASE, SEAT, SCORE])
             sys(S_SETTLE, "settle", false, [LEASE, SEAT, SCORE, RECORD])
             sys(S_FAULT, "fault", false, [LEASE, SEAT, BOND, WALLET, RECORD])
+            sys(S_ACCESS, "access", false, [ACCESS])
+            sys(S_GRANT, "grant", true, [ACCESS])
+            sys(S_CONVENE, "convene", true, [ROOM])
+            sys(S_CHECKPOINT, "checkpoint", false, [ROOM])
         ]
     }
 }

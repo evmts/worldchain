@@ -7,7 +7,7 @@ export const wasm = fs.readFileSync(new URL('../world.wasm', import.meta.url));
 export const engine = new Engine(new WebAssembly.Module(wasm));
 export const artifact = new Uint8Array(crypto.createHash('sha256').update(wasm).digest());
 
-/** One validator: every block it proposes notarizes at once, so three epochs finalize. */
+/** One validator is its own quorum: a block finalizes in the step that proposes it, one per tick. */
 export function solo() {
   const seed = ref.seedOf('v0');
   const hub = ref.seedOf('hub');
@@ -17,10 +17,10 @@ export function solo() {
   });
   const chain = ref.h('wc/genesis', genesis);
   let node = engine.nodeNew(genesis, 0);
-  let epoch = 0;
+  let now = 0;
   const certs = [];
   const step = (msg) => {
-    const r = engine.nodeStep(node, epoch, msg, seed);
+    const r = engine.nodeStep(node, now, msg, seed);
     node = r.node;
     for (const a of r.actions) if (a.kind === 'final') certs.push(a.cert);
     return r.actions;
@@ -28,7 +28,7 @@ export function solo() {
   return {
     genesis, chain, certs, hub,
     send: (tx) => step(txMessage(tx)),
-    advance: (n) => { while (n--) { epoch++; step(); } },
+    advance: (n) => { while (n--) { now++; step(); } },
     view: () => engine.nodeView(node),
     tx: (who, kind, nonce, body) => engine.signTx(ref.seedOf(who), chain, kind, nonce, body),
   };

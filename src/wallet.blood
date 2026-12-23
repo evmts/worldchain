@@ -1,0 +1,306 @@
+/// Access keys. An account's identity key is its root. The root lets other Ed25519 keys act for
+/// the account, each with its own scopes, expiry, credit ceiling, action count and nonce lane.
+/// Only the root can grant or revoke.
+///
+/// A grant is named by its serial: the root nonce that authorized it. Root nonces never repeat,
+/// and every access signature covers the serial, so a signature dies with its grant even if the
+/// same key is authorized again. A serial is also known before the block is, unlike an entity id.
+namespace world.wallet
+
+// What an access key may do.
+pub const CAN_WALK: u32 = 1
+pub const CAN_AVATAR: u32 = 2
+pub const CAN_MAP: u32 = 4
+pub const CAN_BOND: u32 = 8
+pub const CAN_PLAY: u32 = 16
+pub const CAN_ALL: u32 = 31
+
+pub const MAX_GRANTS: u64 = 8 // per account
+/// Grants beyond each account's first, over the whole chain. A node snapshot holds one world per
+/// unfinalized block, so the table must stay small. The first grant never competes for room.
+pub const MAX_SPARE: u64 = 64
+pub const MAX_TERM: u32 = 172_800 // blocks: one day at 500 ms
+
+@derive(Copy)
+pub struct Grant {
+    pub key: world.codec.Digest
+    pub account: u32
+    pub serial: u32
+    pub scopes: u32
+    /// The first height at which the key no longer works.
+    pub expires: u32
+    /// The next nonce in this key's own lane.
+    pub nonce: u32
+    /// Credits the key may still move out of the wallet.
+    pub credits: u32
+    /// Transactions and openings the key may still sign.
+    pub actions: u32
+}
+
+pub fn grant_of(w: world.ecs.World, e: u32) -> Grant fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(w.row(world.schema.ACCESS, e)?)
+    let key = world.codec.digest(mut r)?
+    let account = world.codec.u32(mut r)?
+    let serial = world.codec.u32(mut r)?
+    let scopes = world.codec.u32(mut r)?
+    let expires = world.codec.u32(mut r)?
+    let nonce = world.codec.u32(mut r)?
+    let credits = world.codec.u32(mut r)?
+    let actions = world.codec.u32(mut r)?
+    world.codec.done(r)?
+    Grant { key, account, serial, scopes, expires, nonce, credits, actions }
+}
+
+fn put_grant(mut w: world.ecs.World, e: u32, g: Grant) fails { world.codec.Reject } {
+    let d: Vec<u8> = std.slice.to_vec(g.key.b[..])
+    for x in [g.account, g.serial, g.scopes, g.expires, g.nonce, g.credits, g.actions] { d.push_u32_le(x) }
+    w.put(world.schema.ACCESS, e, move d)?
+}
+
+/// The entity of the grant that holds `key`. A key has at most one.
+pub fn by_key(w: world.ecs.World, key: world.codec.Digest) -> Option<u32> {
+    for e in w.each(world.schema.ACCESS) {
+        if (grant_of(w, e) ?? continue).key == key { return .Some(e) }
+    }
+    .None
+}
+
+pub fn by_serial(w: world.ecs.World, account: u32, serial: u32) -> Option<u32> {
+    for e in w.each(world.schema.ACCESS) {
+        let g = grant_of(w, e) ?? continue
+        if g.account == account && g.serial == serial { return .Some(e) }
+    }
+    .None
+}
+
+/// Every grant must belong to a player and permit something.
+pub fn check(w: world.ecs.World) fails { world.codec.Reject } {
+    for e in w.each(world.schema.ACCESS) {
+        let g = grant_of(w, e)?
+        if !w.has(world.schema.IDENTITY, g.account) || g.serial == 0 || g.scopes == 0 || g.scopes > CAN_ALL {
+            fail world.codec.Reject { why: .BadBlock }
+        }
+    }
+}
+
+/// What a new access key signs to join an account. Without it, anyone could claim a key they saw
+/// in someone else's pending grant.
+pub fn enroll_digest(chain: world.codec.Digest, root: world.codec.Digest, key: world.codec.Digest) -> world.codec.Digest {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(chain.b)
+    w.push_bytes(root.b)
+    w.push_bytes(key.b)
+    world.codec.hash("wc/enroll", w.view_of())
+}
+
+/// What an access key signs for a transaction: the chain, the account, the grant and the action.
+pub fn access_digest(chain: world.codec.Digest, root: world.codec.Digest, serial: u32, kind: u8, key: world.codec.Digest, nonce: u32, body: [u8]) -> world.codec.Digest {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(chain.b)
+    w.push_bytes(root.b)
+    w.push_u32_le(serial)
+    w.push_u8(kind)
+    w.push_bytes(key.b)
+    w.push_u32_le(nonce)
+    w.push_bytes(body)
+    world.codec.hash("wc/access", w.view_of())
+}
+
+/// What an access key signs to take a seat. The channel id covers the chain and both accounts.
+pub fn open_digest(id: world.codec.Digest, serial: u32) -> world.codec.Digest {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(id.b)
+    w.push_u32_le(serial)
+    world.codec.hash("wc/open-access", w.view_of())
+}
+
+/// The scope a transaction needs. Joining, granting and revoking have none: only a root does them.
+fn scope_of(kind: u8, body: [u8]) -> u32 fails { world.codec.Reject } {
+    if kind == world.chain.WALK { return CAN_WALK }
+    if kind == world.chain.POST_BOND { return CAN_BOND }
+    if kind != world.chain.PUBLISH { fail world.codec.Reject { why: .Forbidden } }
+    let r = std.bytes.Reader.new(body)
+    if world.codec.u8(mut r)? == 0 { CAN_MAP } else { CAN_AVATAR }
+}
+
+/// The credits a transaction takes out of the wallet.
+fn cost_of(kind: u8, body: [u8]) -> u32 fails { world.codec.Reject } {
+    if kind != world.chain.POST_BOND { return 0 }
+    let r = std.bytes.Reader.new(body)
+    world.codec.u32(mut r)?
+}
+
+/// Checks one use against every limit and returns the grant with that use counted.
+fn Grant.charge(g: Grant, now: u32, scope: u32, cost: u32) -> Grant fails { world.codec.Reject } {
+    if now >= g.expires { fail world.codec.Reject { why: .Expired } }
+    if (g.scopes & scope) != scope { fail world.codec.Reject { why: .Forbidden } }
+    let actions = g.actions.checked_sub(1) ?? fail world.codec.Reject { why: .OverLimit }
+    let credits = g.credits.checked_sub(cost) ?? fail world.codec.Reject { why: .OverLimit }
+    Grant { actions, credits, ..g }
+}
+
+/// Admits a transaction signed by an access key, counts it and returns the account it acts for.
+pub fn admit(mut w: world.ecs.World, chain: world.codec.Digest, kind: u8, key: world.codec.Digest, nonce: u32, body: [u8], sig: world.codec.Sig) -> u32 fails { world.codec.Reject } {
+    let .Some(e) = by_key(w, key) else { fail world.codec.Reject { why: .NoGrant } }
+    let g = grant_of(w, e)?
+    let digest = access_digest(chain, world.chain.key_of(w, g.account)?, g.serial, kind, key, nonce, body)
+    if !world.codec.verify(key, digest, sig) { fail world.codec.Reject { why: .BadSignature } }
+    if nonce != g.nonce { fail world.codec.Reject { why: .WrongNonce } }
+    let next = nonce.checked_add(1) ?? fail world.codec.Reject { why: .WrongNonce }
+    let used = g.charge(world.chain.height(w)?, scope_of(kind, body)?, cost_of(kind, body)?)?
+    w.enter(world.schema.S_ACCESS)
+    put_grant(mut w, e, Grant { nonce: next, ..used })?
+    g.account
+}
+
+fn check_terms(now: u32, scopes: u32, expires: u32, actions: u32) fails { world.codec.Reject } {
+    if scopes == 0 || scopes > CAN_ALL { fail world.codec.Reject { why: .Forbidden } }
+    if expires <= now || expires - now > MAX_TERM { fail world.codec.Reject { why: .Expired } }
+    if actions == 0 { fail world.codec.Reject { why: .OverLimit } }
+}
+
+/// The body of a grant that lasts `term` blocks from the height of `w`.
+pub fn authorize_body(w: world.ecs.World, key: world.codec.Digest, scopes: u32, term: u32, credits: u32, actions: u32, proof: world.codec.Sig) -> Vec<u8> fails { world.codec.Reject } {
+    let now = world.chain.height(w)?
+    let expires = now.checked_add(term) ?? fail world.codec.Reject { why: .Expired }
+    check_terms(now, scopes, expires, actions)?
+    let d: Vec<u8> = std.slice.to_vec(key.b[..])
+    for x in [scopes, expires, credits, actions] { d.push_u32_le(x) }
+    d.push_bytes(proof.b)
+    d
+}
+
+/// Grants a key. Body: key, scopes, expiry height, credits, actions, then the key's own proof.
+/// Every account's spent and expired grants make room first.
+pub fn authorize(mut w: world.ecs.World, chain: world.codec.Digest, account: u32, serial: u32, mut b: std.bytes.Reader) fails { world.codec.Reject } {
+    let key = world.codec.digest(mut b)?
+    let scopes = world.codec.u32(mut b)?
+    let expires = world.codec.u32(mut b)?
+    let credits = world.codec.u32(mut b)?
+    let actions = world.codec.u32(mut b)?
+    let proof = world.codec.sig(mut b)?
+    let now = world.chain.height(w)?
+    check_terms(now, scopes, expires, actions)?
+    let digest = enroll_digest(chain, world.chain.key_of(w, account)?, key)
+    if !world.codec.verify(key, digest, proof) { fail world.codec.Reject { why: .BadSignature } }
+    w.enter(world.schema.S_GRANT)
+    let held: u64 = 0
+    let spare: u64 = 0
+    let holders: Vec<u32> = []
+    for e in w.each(world.schema.ACCESS) {
+        let g = grant_of(w, e)?
+        if now >= g.expires || g.actions == 0 {
+            w.despawn(e)?
+            continue
+        }
+        if g.account == account { held += 1 }
+        if holders.contains(g.account) { spare += 1 } else { holders.push(g.account) }
+    }
+    if held >= MAX_GRANTS || held > 0 && spare >= MAX_SPARE { fail world.codec.Reject { why: .Full } }
+    if by_key(w, key) is .Some(_) || world.chain.find(w, key) is .Some(_) { fail world.codec.Reject { why: .Taken } }
+    let e = w.spawn()?
+    put_grant(mut w, e, Grant { key, account, serial, scopes, expires, nonce: 0, credits, actions })?
+}
+
+/// Removes one grant, or every grant of the account. Body: the serial, or 0 for all.
+/// A match that a revoked key already opened keeps that key until the match ends.
+pub fn revoke(mut w: world.ecs.World, account: u32, mut b: std.bytes.Reader) fails { world.codec.Reject } {
+    let serial = world.codec.u32(mut b)?
+    w.enter(world.schema.S_GRANT)
+    let found = false
+    for e in w.each(world.schema.ACCESS) {
+        let g = grant_of(w, e)?
+        if g.account != account || serial != 0 && g.serial != serial { continue }
+        w.despawn(e)?
+        found = true
+    }
+    if !found { fail world.codec.Reject { why: .NoGrant } }
+}
+
+/// The live grant that lets `account` play, with one use counted.
+fn player_grant(w: world.ecs.World, account: u32, serial: u32) -> (u32, Grant) fails { world.codec.Reject } {
+    let .Some(e) = by_serial(w, account, serial) else { fail world.codec.Reject { why: .NoGrant } }
+    (e, grant_of(w, e)?.charge(world.chain.height(w)?, CAN_PLAY, 0)?)
+}
+
+/// Checks one seat's signature on an opening and returns the key that signed. Serial 0 is the root.
+pub fn seat_signer(w: world.ecs.World, id: world.codec.Digest, account: u32, serial: u32, sig: world.codec.Sig) -> world.codec.Digest fails { world.codec.Reject } {
+    let (key, digest) = if serial == 0 {
+        (world.chain.key_of(w, account)?, id)
+    } else {
+        let (_, g) = player_grant(w, account, serial)?
+        (g.key, open_digest(id, serial))
+    }
+    if !world.codec.verify(key, digest, sig) { fail world.codec.Reject { why: .BadSignature } }
+    key
+}
+
+/// Counts an opening against the grant that signed it.
+pub fn charge_open(mut w: world.ecs.World, account: u32, serial: u32) fails { world.codec.Reject } {
+    let (e, used) = player_grant(w, account, serial)?
+    w.enter(world.schema.S_ACCESS)
+    put_grant(mut w, e, used)?
+}
+
+// Signer side. Each plan runs the checks above and returns a digest, so the private key can stay
+// inside a browser's key store and never enter this module.
+
+pub struct Step { pub kind: u8, pub body: Vec<u8> }
+
+@derive(Copy)
+pub struct Plan { pub nonce: u32, pub digest: world.codec.Digest }
+
+/// Consecutive transactions for a root to sign. Only a new account may start, with a join.
+pub fn root_plan(w: world.ecs.World, chain: world.codec.Digest, root: world.codec.Digest, steps: Vec<Step>) -> Vec<Plan> fails { world.codec.Reject } {
+    let nonce: u32 = 0
+    if world.chain.find(w, root) is .Some(e) {
+        nonce = w.word(world.schema.NONCE, e, 0)?
+    } else if steps.is_empty() || steps[0].kind != world.chain.JOIN {
+        fail world.codec.Reject { why: .NoPlayer }
+    }
+    let out: Vec<Plan> = []
+    for s in steps {
+        out.push(Plan { nonce, digest: world.chain.tx_digest(chain, s.kind, root, nonce, s.body) })
+        nonce = nonce.checked_add(1) ?? fail world.codec.Reject { why: .WrongNonce }
+    }
+    out
+}
+
+/// One transaction for an access key to sign.
+pub fn access_plan(w: world.ecs.World, chain: world.codec.Digest, key: world.codec.Digest, kind: u8, body: [u8]) -> Plan fails { world.codec.Reject } {
+    let .Some(e) = by_key(w, key) else { fail world.codec.Reject { why: .NoGrant } }
+    let g = grant_of(w, e)?
+    let _ = g.charge(world.chain.height(w)?, scope_of(kind, body)?, cost_of(kind, body)?)?
+    Plan { nonce: g.nonce, digest: access_digest(chain, world.chain.key_of(w, g.account)?, g.serial, kind, key, g.nonce, body) }
+}
+
+@derive(Copy)
+pub struct SeatPlan { pub seat: u8, pub serial: u32, pub digest: world.codec.Digest }
+
+/// An opening for a seat to sign, checked as `world.channel.accept` checks it. `key` is the
+/// account's root or an access key that may play.
+pub fn open_plan(w: world.ecs.World, chain: world.codec.Digest, o: world.channel.Open, map: [u8], key: world.codec.Digest) -> SeatPlan fails { world.codec.Reject } {
+    world.channel.check_offer(chain, w, o, map)?
+    let id = o.id()
+    let grant = by_key(w, key)
+    for i in 0..2u64 {
+        let seat = i.to_u8()
+        if world.chain.key_of(w, o.seats[i])? == key { return SeatPlan { seat, serial: 0, digest: id } }
+        let .Some(e) = grant else { continue }
+        let g = grant_of(w, e)?
+        if g.account != o.seats[i] { continue }
+        let _ = player_grant(w, g.account, g.serial)?
+        return SeatPlan { seat, serial: g.serial, digest: open_digest(id, g.serial) }
+    }
+    fail world.codec.Reject { why: .NotMine }
+}
+
+/// The opening transaction. Signatures are by seat 0, seat 1 and the hub. The form with serials
+/// is used only when an access key signed, so each opening has one encoding.
+pub fn open_tx(o: world.channel.Open, serials: [u32; 2], sigs: [world.codec.Sig; 3]) -> Vec<u8> {
+    let body = o.encode()
+    let delegated = serials[0] != 0 || serials[1] != 0
+    if delegated { for s in serials { body.push_u32_le(s) } }
+    for s in sigs { body.push_bytes(s.b) }
+    world.chain.witness_tx(if delegated { world.chain.OPEN | world.chain.DELEGATED } else { world.chain.OPEN }, body)
+}

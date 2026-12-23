@@ -12,6 +12,8 @@ build_engine() {
   mkdir "$stage/$1"
   cp -R package.blood src "$stage/$1/"
   (cd "$stage/$1" && blood build world.call --emit cdylib --target wasm32-unknown-unknown -o world.wasm)
+  # Release each independent compiler cache before starting the next build.
+  rm -rf "$stage/$1/.blood"
 }
 build_engine release
 if [ "${1:-}" = --verify ]; then

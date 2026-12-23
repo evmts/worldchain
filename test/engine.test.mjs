@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import * as crypto from 'node:crypto';
-import { LAG, Refused, Tx, cat, hex, unhex, u8, u32, blob, list, name16, publishBody, parseCertified, same } from '../web/world.mjs';
+import { LAG, Refused, Tx, Vote, cat, hex, unhex, u8, u32, blob, list, name16, publishBody, parseCertified, same } from '../web/world.mjs';
 import * as ref from './ref.mjs';
 import { engine, solo, wasm } from './solo.mjs';
 
@@ -73,7 +73,8 @@ test('an independent verifier recomputes every root, hash and vote of a real cha
     const b = parseCertified(cert);
     const hash = ref.blockHash(b);
     assert.deepEqual(b.parent, parent);
-    assert.ok(ref.verify(ref.publicKey(ref.seedOf('v0')), ref.voteDigest(c.chain, b.epoch, hash), b.votes[0].sig));
+    assert.equal(b.kind, Vote.FINALIZE);
+    assert.ok(ref.verify(ref.publicKey(ref.seedOf('v0')), ref.voteDigest(c.chain, b.kind, b.epoch, b.parentView, hash), b.votes[0].sig));
     const raw = engine.call(8, blob(world), blob(b.bytes));
     assert.deepEqual(ref.h('wc/events', raw), b.events);
     world = mirror(world, engine.blockEvents(world, b.bytes));

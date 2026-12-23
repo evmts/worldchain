@@ -1,0 +1,212 @@
+namespace world.scene
+
+const T_TICK: u16 = 10
+const T_POS: u16 = 11
+const T_VEL: u16 = 12
+const T_TAG: u16 = 13
+const S_ALL: u16 = 1
+
+priv fn demo_schema() -> world.ecs.Schema {
+    world.ecs.Schema {
+        types: [
+            world.ecs.TypeDecl { id: T_TICK, name: "tick", kind: .Resource, placement: .Channel, size: 4 }
+            world.ecs.TypeDecl { id: T_POS, name: "pos", kind: .Component, placement: .Channel, size: 8 }
+            world.ecs.TypeDecl { id: T_VEL, name: "vel", kind: .Component, placement: .Channel, size: 8 }
+            world.ecs.TypeDecl { id: T_TAG, name: "tag", kind: .Component, placement: .Channel, size: 4 }
+        ]
+        systems: [
+            world.ecs.SystemDecl { id: S_ALL, name: "all", spawns: true, writes: [T_TICK, T_POS, T_VEL, T_TAG] }
+        ]
+    }
+}
+
+test "typed multi-table queries return canonical ascending entities with exclusions" {
+    let s = Scene.new(.Match, demo_schema())
+    s.enter(S_ALL)
+    let e1 = s.spawn()?
+    let e2 = s.spawn()?
+    let e3 = s.spawn()?
+    let e4 = s.spawn()?
+    s.put_i32s(T_POS, e1, [10, 20])?
+    s.put_i32s(T_VEL, e1, [1, 0])?
+    s.put_i32s(T_POS, e2, [30, 40])?
+    s.put_i32s(T_POS, e3, [50, 60])?
+    s.put_i32s(T_VEL, e3, [-1, 2])?
+    s.put_u32s(T_TAG, e3, [99])?
+    s.put_i32s(T_VEL, e4, [0, 5])?
+
+    let q2 = query_2(s.world, T_POS, T_VEL)
+    assert q2.len() == 2 && q2[0] == e1 && q2[1] == e3
+
+    let q3 = query_3(s.world, T_POS, T_VEL, T_TAG)
+    assert q3.len() == 1 && q3[0] == e3
+
+    let q_ex = query_with(s.world, [T_POS, T_VEL], [T_TAG])
+    assert q_ex.len() == 1 && q_ex[0] == e1
+
+    assert get_i32(s.world, T_POS, e1, 0)? == 10
+    assert get_i32(s.world, T_VEL, e3, 0)? == -1
+    assert get_u32(s.world, T_TAG, e3, 0)? == 99
+}
+
+test "change detection tracks modified components per tick and skips no-op writes" {
+    let s = Scene.new(.Match, demo_schema())
+    s.enter(S_ALL)
+    s.begin_tick(1)
+    let e1 = s.spawn()?
+    let e2 = s.spawn()?
+    s.put_i32s(T_POS, e1, [1, 2])?
+    s.put_i32s(T_POS, e2, [3, 4])?
+
+    s.begin_tick(2)
+    // Identical write to e1 is a no-op; e2 changes.
+    s.put_i32s(T_POS, e1, [1, 2])?
+    s.put_i32s(T_POS, e2, [5, 6])?
+    assert s.delta.ops.len() == 1
+
+    let changed = s.query_changed([T_POS], [T_POS], 1)
+    assert changed.len() == 1 && changed[0] == e2
+    let all_changed = s.query_changed([T_POS], [T_POS], 0)
+    assert all_changed.len() == 2 && all_changed[0] == e1 && all_changed[1] == e2
+}
+
+test "incremental root equals full World.root() and only rehashes dirty tables" {
+    let s = Scene.new(.Match, demo_schema())
+    s.enter(S_ALL)
+    assert s.incremental_root() == s.world.root()
+    assert s.last_rehashed == 0
+
+    let e1 = s.spawn()?
+    s.put_i32s(T_POS, e1, [100, 200])?
+    // Only entities + T_POS should be dirty (2 hashes, not all 5).
+    assert s.incremental_root() == s.world.root()
+    assert s.last_rehashed == 2
+
+    // Second call with no writes rehashes 0 tables.
+    assert s.incremental_root() == s.world.root()
+    assert s.last_rehashed == 0
+
+    // Updating a single resource rehashes only 1 table.
+    s.put_u32s(T_TICK, 0, [7])?
+    assert s.incremental_root() == s.world.root()
+    assert s.last_rehashed == 1
+
+    // Despawning clears rows and matches full root.
+    s.despawn(e1)?
+    assert s.incremental_root() == s.world.root()
+}
+
+test "SceneDelta forward replay and backward undo preserve bit-exact roots across ticks" {
+    let s = Scene.new(.Match, demo_schema())
+    s.enter(S_ALL)
+    let roots: Vec<world.codec.Digest> = [s.world.root()]
+    let deltas: Vec<SceneDelta> = []
+
+    // Tick 1: spawn two entities and set components.
+    s.begin_tick(1)
+    let e1 = s.spawn()?
+    let e2 = s.spawn()?
+    s.put_u32s(T_TICK, 0, [1])?
+    s.put_i32s(T_POS, e1, [10, 20])?
+    s.put_i32s(T_VEL, e1, [3, -4])?
+    s.put_i32s(T_POS, e2, [50, 60])?
+    roots.push(s.incremental_root())
+    assert roots[1] == s.world.root()
+    deltas.push(SceneDelta.decode(s.delta.encode())?)
+
+    // Tick 2: update e1, delete e2's pos, despawn e2, spawn e3.
+    s.begin_tick(2)
+    s.put_u32s(T_TICK, 0, [2])?
+    s.put_i32s(T_POS, e1, [13, 16])?
+    s.despawn(e2)?
+    let e3 = s.spawn()?
+    s.put_u32s(T_TAG, e3, [42])?
+    roots.push(s.incremental_root())
+    assert roots[2] == s.world.root()
+    deltas.push(SceneDelta.decode(s.delta.encode())?)
+
+    // Forward replay onto a fresh mirror Scene reaches exact same root at every tick.
+    let mirror = Scene.new(.Match, demo_schema())
+    assert mirror.incremental_root() == roots[0]
+    mirror.apply_forward(deltas[0])?
+    assert mirror.incremental_root() == roots[1] && mirror.world.root() == roots[1]
+    mirror.apply_forward(deltas[1])?
+    assert mirror.incremental_root() == roots[2] && mirror.world.root() == roots[2]
+
+    // Backward undo from tick 2 -> 1 -> 0 restores exact roots, live entities and `next`.
+    mirror.apply_backward(deltas[1])?
+    assert mirror.tick == 1
+    assert mirror.incremental_root() == roots[1] && mirror.world.root() == roots[1]
+    assert mirror.world.alive(e2) && !mirror.world.alive(e3)
+
+    mirror.apply_backward(deltas[0])?
+    assert mirror.tick == 0
+    assert mirror.incremental_root() == roots[0] && mirror.world.root() == roots[0]
+    assert mirror.world.live.is_empty() && mirror.world.next == 1
+}
+
+priv fn snapshot(s: Scene) -> Vec<u8> {
+    let out = std.bytes.Writer.new()
+    out.push_u32_le(s.tick)
+    s.world.encode(mut out)
+    s.put_stamps(mut out)
+    out.into_vec()
+}
+
+test "SceneDelta undo restores sparse change stamps and unstamped rows" {
+    // Wrapping an existing world creates a row without a change stamp.
+    let w = world.ecs.World.new(.Match, demo_schema())
+    w.enter(S_ALL)
+    let a = w.spawn()?
+    w.put(T_TAG, a, pack_u32s([7]))?
+    let s = Scene.from_world(move w, 0)
+    s.put_u32s(T_TICK, 0, [0])?
+    s.begin_tick(1)
+    let b = s.spawn()?
+    s.put_i32s(T_POS, a, [1, 2])?
+    s.put_i32s(T_POS, b, [3, 4])?
+    s.put_i32s(T_VEL, a, [1, 0])?
+    s.begin_tick(9)
+    let before = snapshot(s)
+
+    s.begin_tick(10)
+    s.put_i32s(T_POS, a, [5, 6])?
+    s.put_i32s(T_POS, a, [7, 8])?
+    s.put_u32s(T_TAG, a, [8])?
+    s.put_u32s(T_TICK, 0, [10])?
+    s.del(T_VEL, a)?
+    s.despawn(b)?
+    let after = snapshot(s)
+    let delta = SceneDelta.decode(s.delta.encode())?
+    assert s.query_changed([T_POS], [T_POS], 5).len() == 1
+
+    s.apply_backward(delta)?
+    assert s.query_changed([T_POS], [T_POS], 5).is_empty()
+    assert s.query_changed([T_POS], [], 5).is_empty()
+    assert s.last_changed(T_POS, a) is .Some(1)
+    assert s.last_changed(T_POS, b) is .Some(1)
+    assert s.last_changed(T_VEL, a) is .Some(1)
+    assert s.last_changed(T_TICK, 0) is .Some(0)
+    assert s.last_changed(T_TAG, a) is .None
+    assert std.slice.eq(snapshot(s), before)
+    s.apply_forward(delta)?
+    assert std.slice.eq(snapshot(s), after)
+}
+
+test "SceneDelta refuses legacy row operations and malformed stamp encodings" {
+    let s = Scene.new(.Match, demo_schema())
+    s.enter(S_ALL)
+    let e = s.spawn()?
+    s.put_u32s(T_TAG, e, [4])?
+    s.begin_tick(1)
+    s.del(T_TAG, e)?
+    let bytes = s.delta.encode()
+    // A deletion ends with the prior stamp's presence byte and little-endian tick.
+    let end = bytes.len()
+    assert try { let _ = SceneDelta.decode(bytes[0..end - 1])?; false } catch { world.codec.Reject { why } => why == .Truncated }
+    bytes[end - 5] = 2
+    assert try { let _ = SceneDelta.decode(bytes)?; false } catch { world.codec.Reject { why } => why == .BadTag }
+    let legacy = bytes.slice(0, end - 5)
+    legacy[12] = 4
+    assert try { let _ = SceneDelta.decode(legacy)?; false } catch { world.codec.Reject { why } => why == .BadTag }
+}

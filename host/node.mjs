@@ -4,13 +4,13 @@
 // Publish snapshot, then journal, then network. A crash can lose messages,
 // never a vote already sent. Recovery completes interrupted journal appends.
 //
-// The node file is written only before this node signs something or finalizes a block. What it
-// learned since then may be lost, because no vote depends on it: everything a vote relied on
-// is in the state saved with that vote.
+// The node file is written only when Blood asks: before a new vote or certificate leaves, and
+// when blocks become final. What the node learned since then may be lost, because no vote
+// depends on it: everything a vote relied on is in the state saved with that vote.
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { Msg, NO_SEED, OBSERVER, Reader, blob, frames, parseCertified, same, unframes } from '../web/world.mjs';
+import { NO_SEED, OBSERVER, Reader, Vote, blob, frames, parseCertified, same, unframes } from '../web/world.mjs';
 
 const sha = (b) => createHash('sha256').update(b).digest();
 
@@ -61,9 +61,9 @@ export class Journal {
   close() { fs.closeSync(this.fd); }
 }
 
-// The magic and role are covered by the checksum. A previous, unchecksummed
-// snapshot is not a trusted vote record. Never replace it with a fresh node.
-const magic = Buffer.from('WCN1');
+// The magic and role are covered by the checksum. WCN1 held Streamlet state, which says
+// nothing about Simplex votes. Never replace an unreadable snapshot with a fresh node.
+const magic = Buffer.from('WCN2');
 function save(file, me, state, tail) {
   const body = Buffer.concat([magic, Buffer.of(me), blob(state), frames(tail)]);
   writeAtomic(file, Buffer.concat([sha(body), body]));
@@ -111,10 +111,10 @@ export class ChainNode {
       const gap = v.height - certs.length;
       if (gap < 0 || gap > tail.length) throw new Error('snapshot and journal heights diverge');
       const missing = tail.slice(tail.length - gap);
-      // Re-execute exactly the finalized prefix through Blood as an observer.
-      // Its tip (not its final point) is the final point of the full node.
+      // Re-execute exactly the finalized prefix through Blood as an observer. Every batch
+      // of appends ends with a finalization, so the observer finalizes the same head.
       const replay = audit(engine, genesis, certs.concat(missing));
-      if (replay.tipHeight !== v.height || !same(replay.tipHash, v.hash) || !same(replay.tip, v.final)) {
+      if (replay.height !== v.height || !same(replay.hash, v.hash) || !same(replay.final, v.final)) {
         throw new Error('snapshot and journal histories diverge');
       }
       for (const cert of missing) this.journal.append(parseCertified(cert).height, cert);
@@ -132,8 +132,7 @@ export class ChainNode {
     const { node, actions } = this.engine.nodeStep(this.state, now, msg, this.seed);
     const out = { broadcast: [], reply: [], notarized: [], finalized: 0 };
     const finals = actions.filter(a => a.kind === 'final');
-    const voted = actions.some(a => a.kind === 'broadcast' && (a.bytes[0] === Msg.PROPOSAL || a.bytes[0] === Msg.VOTE));
-    if (voted || finals.length) {
+    if (actions.some(a => a.kind === 'persist')) {
       this.failed = true;
       this.fail('before journal');
       const tail = finals.length ? finals.map(a => a.cert) : this.journal.certs.slice(-1);
@@ -150,10 +149,18 @@ export class ChainNode {
     for (const a of actions) {
       if (a.kind === 'broadcast') out.broadcast.push(a.bytes);
       if (a.kind === 'reply') out.reply.push(a.bytes);
-      if (a.kind === 'replay') out.reply.push(...this.journal.certs.slice(a.from, Math.min(a.to, a.from + 256)));
+      if (a.kind === 'replay') out.reply.push(...this.replay(a.from, a.to));
       if (a.kind === 'notarized') out.notarized.push(a.cert);
     }
     return out;
+  }
+
+  /** About 256 blocks above `from`, ending with one whose certificate finalizes the rest. */
+  replay(from, to) {
+    const { certs } = this.journal;
+    let end = Math.min(to, from + 256);
+    while (end < to && parseCertified(certs[end - 1]).kind !== Vote.FINALIZE) end++;
+    return certs.slice(from, end);
   }
 
   /** Saves what a clean stop would otherwise relearn. */

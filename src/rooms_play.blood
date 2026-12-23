@@ -1,0 +1,588 @@
+/// The off-chain half of a room. Members hold the state, sign inputs over it and sign the result.
+///
+///   input   a member signs one input over the current state
+///   step    the operator orders the inputs it has and signs the next commitment
+///   ack     each member replays the step and signs the state it reached
+///   proof   all acks together, which is also what the chain accepts
+///
+/// No step begins until every member has signed the state it starts from. A room is therefore at
+/// most one step ahead of a state anyone can record, and an operator who tells members different
+/// things gets no further than that one step.
+///
+/// The host must save the session before it sends anything made from it.
+namespace world.room_play
+
+pub const MAX_INPUT: u64 = 64
+
+// Messages start with kind, epoch and sequence.
+pub const INPUT: u8 = 1
+pub const STEP: u8 = 2
+pub const ACK: u8 = 3
+pub const PROOF: u8 = 4
+
+fn put_blob(mut d: Vec<u8>, xs: [u8]) {
+    d.push_u32_le(xs.len().to_u32())
+    d.push_bytes(xs)
+}
+
+/// What the chain holds instead of a state. The salt keeps a small state from being guessed. Each
+/// epoch has its own, so someone who left cannot test guesses about what happens next.
+pub fn commit(salt: world.codec.Digest, epoch: u32, seq: u32, state: [u8]) -> world.codec.Digest {
+    let d: Vec<u8> = []
+    d.push_bytes(salt.b)
+    d.push_u32_le(epoch)
+    d.push_u32_le(seq)
+    put_blob(mut d, state)
+    world.codec.hash("wc/room-state", d)
+}
+
+// Rules. Content that starts with `RACE` runs the grid race compiled in here. Any other content
+// belongs to rules the host runs. The host then passes each state it computed as `given`, and a
+// session accepts a step only if that matches what the operator signed.
+
+fn external(given: [u8]) -> Vec<u8> fails { world.codec.Reject } {
+    if given.len() == 0 || given.len() > world.chain.MAX_CONTENT.to_u64() { fail world.codec.Reject { why: .BadContent } }
+    std.slice.to_vec(given)
+}
+
+pub fn check_content(content: [u8]) fails { world.codec.Reject } {
+    if content.len() == 0 || content.len() > world.chain.MAX_CONTENT.to_u64() { fail world.codec.Reject { why: .BadContent } }
+    if world.race.is_course(content) { let _ = world.race.Course.decode(content)? }
+}
+
+pub fn check_state(content: [u8], members: Vec<u32>, state: [u8]) fails { world.codec.Reject } {
+    if world.race.is_course(content) {
+        let _ = world.race.State.decode(world.race.Course.decode(content)?, members, state)?
+    } else {
+        let _ = external(state)?
+    }
+}
+
+/// The first state of a room. For a race, `given` is empty or the state of an earlier room to
+/// carry on from, with any roster.
+pub fn begin(content: [u8], members: Vec<u32>, given: [u8]) -> Vec<u8> fails { world.codec.Reject } {
+    check_content(content)?
+    if !world.race.is_course(content) { return external(given)? }
+    let c = world.race.Course.decode(content)?
+    if given.len() == 0 { return world.race.begin(c, members)?.encode() }
+    let old = world.race.State.decode(c, world.race.accounts(given)?, given)?
+    world.race.rebase(c, old, members)?.encode()
+}
+
+fn rebase(content: [u8], state: [u8], old: Vec<u32>, members: Vec<u32>, given: [u8]) -> Vec<u8> fails { world.codec.Reject } {
+    if !world.race.is_course(content) { return external(given)? }
+    let c = world.race.Course.decode(content)?
+    world.race.rebase(c, world.race.State.decode(c, old, state)?, members)?.encode()
+}
+
+fn check_input(content: [u8], data: [u8]) fails { world.codec.Reject } {
+    if data.len() == 0 || data.len() > MAX_INPUT { fail world.codec.Reject { why: .BadInput } }
+    if world.race.is_course(content) && (data.len() != 1 || data[0] > world.rules.RIGHT) { fail world.codec.Reject { why: .BadInput } }
+}
+
+fn advance(content: [u8], state: [u8], members: Vec<u32>, inputs: Vec<Input>, given: [u8]) -> Vec<u8> fails { world.codec.Reject } {
+    if !world.race.is_course(content) { return external(given)? }
+    let c = world.race.Course.decode(content)?
+    let dirs: Vec<u8> = [world.rules.STAY for _ in members]
+    for x in inputs { dirs[x.seat.to_u64()] = x.data[0] }
+    world.race.step(c, world.race.State.decode(c, members, state)?, dirs)?.encode()
+}
+
+pub struct Input { pub seat: u8, pub data: Vec<u8>, pub sig: world.codec.Sig }
+
+pub struct Ack { pub seat: u8, pub last: bool, pub sig: world.codec.Sig }
+
+/// A state and every member's signature on it.
+pub struct Proof { pub seq: u32, pub last: bool, pub state: Vec<u8>, pub sigs: Vec<world.codec.Sig> }
+
+pub struct Session {
+    pub room: u32
+    /// The chain's row when this session last read it.
+    pub row: world.rooms.Room
+    pub content: Vec<u8>
+    pub salt: world.codec.Digest
+    pub seq: u32
+    pub state: Vec<u8>
+    /// Last agreed bytes while the next step is still speculative.
+    pub previous: Vec<u8>
+    /// Inputs over the current state, at most one per seat.
+    pub queue: Vec<Input>
+    /// Signatures over the current state.
+    pub acks: Vec<Ack>
+    pub proof: Option<Proof>
+    /// Set while a signed change of roster could still reach the chain, to the last height at
+    /// which it could. No step may pass a state that a new epoch might start from.
+    pub hold: u32
+}
+
+fn input_digest(s: Session, seat: u8, data: [u8]) -> world.codec.Digest {
+    let d: Vec<u8> = []
+    d.push_bytes(s.row.id.b)
+    d.push_u32_le(s.row.epoch)
+    d.push_u32_le(s.seq)
+    d.push_bytes(s.head().b)
+    d.push(seat)
+    put_blob(mut d, data)
+    world.codec.hash("wc/room-input", d)
+}
+
+fn step_digest(s: Session, inputs: Vec<Input>, next: world.codec.Digest) -> world.codec.Digest {
+    let d: Vec<u8> = []
+    d.push_bytes(s.row.id.b)
+    d.push_u32_le(s.row.epoch)
+    d.push_u32_le(s.seq)
+    d.push_bytes(s.head().b)
+    d.push_bytes(next.b)
+    d.push_u32_le(inputs.len().to_u32())
+    for x in inputs {
+        d.push(x.seat)
+        put_blob(mut d, x.data)
+    }
+    world.codec.hash("wc/room-step", d)
+}
+
+/// Joins a room from the state its members hold, checked against the chain's commitment.
+pub fn start(w: world.ecs.World, room: u32, content: [u8], salt: world.codec.Digest, state: [u8]) -> Session fails { world.codec.Reject } {
+    let row = world.rooms.live(w, room)?
+    if world.codec.hash("wc/bytes", content) != row.game { fail world.codec.Reject { why: .BadContent } }
+    check_content(content)?
+    check_state(content, row.accounts(), state)?
+    if commit(salt, row.epoch, row.seq, state) != row.commit { fail world.codec.Reject { why: .Diverged } }
+    let seq = row.seq
+    Session { room, row: move row, content: std.slice.to_vec(content), salt, seq, previous: [], state: std.slice.to_vec(state), queue: [], acks: [], proof: .None, hold: 0 }
+}
+
+pub fn Session.head(s: Session) -> world.codec.Digest { commit(s.salt, s.row.epoch, s.seq, s.state) }
+
+/// Whether every member has signed the current state, here or on chain.
+pub fn Session.agreed(s: Session) -> bool {
+    if s.seq == s.row.seq { return true }
+    s.proof is .Some(p) && p.seq == s.seq && std.slice.eq(p.state, s.state)
+}
+
+/// Whether anyone here has signed to close. That is a one-way door.
+pub fn Session.closing(s: Session) -> bool {
+    if s.proof is .Some(p) && p.last { return true }
+    for a in s.acks {
+        if a.last { return true }
+    }
+    false
+}
+
+fn Session.steppable(s: Session) fails { world.codec.Reject } {
+    if !s.agreed() { fail world.codec.Reject { why: .NotFinished } }
+    if s.closing() || s.hold != 0 { fail world.codec.Reject { why: .Forbidden } }
+}
+
+fn Session.seat_with(s: Session, key: world.codec.Digest) -> u8 fails { world.codec.Reject } {
+    for i in 0..s.row.members.len() {
+        if s.row.members[i].key == key { return i.to_u8() }
+    }
+    fail world.codec.Reject { why: .NotMine }
+}
+
+fn header(kind: u8, s: Session) -> Vec<u8> {
+    let d: Vec<u8> = [kind]
+    d.push_u32_le(s.row.epoch)
+    d.push_u32_le(s.seq)
+    d
+}
+
+/// An unsigned message and what to sign. The signature goes at the end of the message.
+pub struct Draft { pub message: Vec<u8>, pub digest: world.codec.Digest }
+
+pub fn Session.input(s: Session, key: world.codec.Digest, data: [u8]) -> Draft fails { world.codec.Reject } {
+    let seat = s.seat_with(key)?
+    check_input(s.content, data)?
+    let d = header(INPUT, s)
+    d.push(seat)
+    put_blob(mut d, data)
+    Draft { message: move d, digest: input_digest(s, seat, data) }
+}
+
+/// Operator: close the round with whatever inputs have arrived.
+pub fn Session.step(s: Session, key: world.codec.Digest, given: [u8]) -> Draft fails { world.codec.Reject } {
+    if key != s.row.operator_key { fail world.codec.Reject { why: .NotMine } }
+    s.steppable()?
+    let state = advance(s.content, s.state, s.row.accounts(), s.queue, given)?
+    let next = commit(s.salt, s.row.epoch, s.seq + 1, state)
+    let d = header(STEP, s)
+    d.push_bytes(next.b)
+    d.push_u32_le(s.queue.len().to_u32())
+    for x in s.queue {
+        d.push(x.seat)
+        put_blob(mut d, x.data)
+        d.push_bytes(x.sig.b)
+    }
+    Draft { message: move d, digest: step_digest(s, s.queue, next) }
+}
+
+/// Signs the current state. `last` agrees to close the room on it.
+pub fn Session.ack(s: Session, key: world.codec.Digest, last: bool) -> Draft fails { world.codec.Reject } {
+    let seat = s.seat_with(key)?
+    if last && s.hold != 0 { fail world.codec.Reject { why: .Forbidden } }
+    let d = header(ACK, s)
+    d.push(seat)
+    d.push(if last { 1 } else { 0 })
+    Draft { message: move d, digest: world.rooms.check_digest(s.row.id, s.row.epoch, s.seq, s.head(), last) }
+}
+
+/// The complete proof, for members who miss an ack. It needs no further signature.
+pub fn Session.proof_message(s: Session) -> Vec<u8> fails { world.codec.Reject } {
+    let .Some(p) = s.proof else { fail world.codec.Reject { why: .NotFinished } }
+    let d: Vec<u8> = [PROOF]
+    d.push_u32_le(s.row.epoch)
+    d.push_u32_le(p.seq)
+    d.push(if p.last { 1 } else { 0 })
+    put_blob(mut d, p.state)
+    for x in p.sigs { d.push_bytes(x.b) }
+    d
+}
+
+fn flag(mut r: std.bytes.Reader) -> bool fails { world.codec.Reject } {
+    let x = world.codec.u8(mut r)?
+    if x > 1 { fail world.codec.Reject { why: .BadTag } }
+    x == 1
+}
+
+/// Applies one signed message. `BadTick` means it is for another moment: later if a message is
+/// missing, earlier if this one is late.
+pub fn Session.receive(mut s: Session, message: [u8], given: [u8]) fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(message)
+    let kind = world.codec.u8(mut r)?
+    let epoch = world.codec.u32(mut r)?
+    let seq = world.codec.u32(mut r)?
+    if epoch != s.row.epoch { fail world.codec.Reject { why: .BadTick } }
+    if kind == PROOF {
+        s.adopt(seq, mut r)?
+        return world.codec.done(r)?
+    }
+    if seq != s.seq { fail world.codec.Reject { why: .BadTick } }
+    if kind == INPUT {
+        s.take_input(mut r)?
+    } else if kind == STEP {
+        s.take_step(mut r, given)?
+    } else if kind == ACK {
+        s.take_ack(mut r)?
+    } else {
+        fail world.codec.Reject { why: .BadTag }
+    }
+    world.codec.done(r)?
+}
+
+fn Session.key_at(s: Session, seat: u8) -> world.codec.Digest fails { world.codec.Reject } {
+    if seat.to_u64() >= s.row.members.len() { fail world.codec.Reject { why: .NotMine } }
+    s.row.members[seat.to_u64()].key
+}
+
+fn Session.take_input(mut s: Session, mut r: std.bytes.Reader) fails { world.codec.Reject } {
+    let seat = world.codec.u8(mut r)?
+    let data = world.codec.blob(mut r, MAX_INPUT)?
+    let sig = world.codec.sig(mut r)?
+    let key = s.key_at(seat)?
+    check_input(s.content, data)?
+    if !world.codec.verify(key, input_digest(s, seat, data), sig) { fail world.codec.Reject { why: .BadSignature } }
+    let at: u64 = 0
+    for x in s.queue {
+        if x.seat == seat {
+            // The same input again is a resend. A different one would be a second move.
+            if std.slice.eq(x.data.view_of(), data.view_of()) { return }
+            fail world.codec.Reject { why: .BadInput }
+        }
+        if x.seat < seat { at += 1 }
+    }
+    s.queue.insert(at, Input { seat, data: move data, sig }) ?? fail world.codec.Reject { why: .BadInput }
+}
+
+fn Session.take_step(mut s: Session, mut r: std.bytes.Reader, given: [u8]) fails { world.codec.Reject } {
+    let next = world.codec.digest(mut r)?
+    let inputs = read_inputs(mut r)?
+    let sig = world.codec.sig(mut r)?
+    s.steppable()?
+    if !world.codec.verify(s.row.operator_key, step_digest(s, inputs, next), sig) { fail world.codec.Reject { why: .BadSignature } }
+    for x in inputs {
+        let key = s.key_at(x.seat)?
+        check_input(s.content, x.data)?
+        if !world.codec.verify(key, input_digest(s, x.seat, x.data), x.sig) { fail world.codec.Reject { why: .BadInput } }
+    }
+    let state = advance(s.content, s.state, s.row.accounts(), inputs, given)?
+    if commit(s.salt, s.row.epoch, s.seq + 1, state) != next { fail world.codec.Reject { why: .Diverged } }
+    s.previous = s.state.clone()
+    s.seq += 1
+    s.state = move state
+    s.queue = []
+    s.acks = []
+}
+
+fn Session.take_ack(mut s: Session, mut r: std.bytes.Reader) fails { world.codec.Reject } {
+    let seat = world.codec.u8(mut r)?
+    let last = flag(mut r)?
+    let sig = world.codec.sig(mut r)?
+    let digest = world.rooms.check_digest(s.row.id, s.row.epoch, s.seq, s.head(), last)
+    if !world.codec.verify(s.key_at(seat)?, digest, sig) { fail world.codec.Reject { why: .BadSignature } }
+    for a in s.acks {
+        if a.seat == seat && a.last == last { return }
+    }
+    s.acks.push(Ack { seat, last, sig })
+    let sigs: Vec<world.codec.Sig> = []
+    for i in 0..s.row.members.len() {
+        for a in s.acks {
+            if a.seat.to_u64() == i && a.last == last { sigs.push(a.sig) }
+        }
+    }
+    if sigs.len() == s.row.members.len() { s.keep(s.seq, last, s.state.clone(), move sigs) }
+}
+
+/// Keeps the newer proof. At one sequence number, a proof that closes the room wins.
+fn Session.keep(mut s: Session, seq: u32, last: bool, move state: Vec<u8>, move sigs: Vec<world.codec.Sig>) {
+    if s.proof is .Some(p) && (p.seq > seq || p.seq == seq && (p.last || !last)) { return }
+    s.proof = .Some(Proof { seq, last, state: move state, sigs: move sigs })
+}
+
+/// Takes a state that every member signed. A member who lost its place resumes from one.
+fn Session.adopt(mut s: Session, seq: u32, mut r: std.bytes.Reader) fails { world.codec.Reject } {
+    let last = flag(mut r)?
+    let state = world.codec.blob(mut r, world.chain.MAX_CONTENT.to_u64())?
+    if seq < s.seq { fail world.codec.Reject { why: .BadTick } }
+    let digest = world.rooms.check_digest(s.row.id, s.row.epoch, seq, commit(s.salt, s.row.epoch, seq, state), last)
+    let sigs: Vec<world.codec.Sig> = []
+    for m in s.row.members {
+        let sig = world.codec.sig(mut r)?
+        if !world.codec.verify(m.key, digest, sig) { fail world.codec.Reject { why: .BadSignature } }
+        sigs.push(sig)
+    }
+    check_state(s.content, s.row.accounts(), state)?
+    // A valid certificate about a different branch cannot ratify local bytes.
+    if seq == s.seq && !std.slice.eq(state, s.state) { fail world.codec.Reject { why: .Diverged } }
+    if seq > s.seq {
+        s.seq = seq
+        s.state = state.clone()
+        s.queue = []
+        s.acks = []
+    }
+    s.keep(seq, last, move state, move sigs)
+}
+
+/// The transaction that records the newest proof, or closes the room if the proof does.
+pub fn Session.check_tx(s: Session) -> Vec<u8> fails { world.codec.Reject } {
+    let .Some(p) = s.proof else { fail world.codec.Reject { why: .NotFinished } }
+    if p.seq <= s.row.seq && !p.last { fail world.codec.Reject { why: .StaleOpen } }
+    world.rooms.check_tx(s.room, s.row.epoch, p.seq, commit(s.salt, s.row.epoch, p.seq, p.state), p.last, p.sigs)
+}
+
+/// Reads the chain again. `w` must be final state. `StaleOpen` means a new epoch began, which
+/// starts from its own terms, and `NoChannel` that the room closed or lapsed.
+pub fn Session.sync(mut s: Session, w: world.ecs.World) fails { world.codec.Reject } {
+    let row = world.rooms.live(w, s.room)?
+    if row.id != s.row.id { fail world.codec.Reject { why: .NoChannel } }
+    if row.epoch != s.row.epoch || row.seq > s.seq { fail world.codec.Reject { why: .StaleOpen } }
+    if row.seq == s.seq && row.commit != s.head() { fail world.codec.Reject { why: .Diverged } }
+    if s.hold != 0 && world.chain.height(w)? >= s.hold { s.hold = 0 }
+    s.row = move row
+}
+
+/// Terms and the private state behind their commitment.
+pub struct Offer { pub terms: world.rooms.Terms, pub state: Vec<u8> }
+
+/// An opening for anyone to sign.
+pub fn draft(w: world.ecs.World, chain: world.codec.Digest, parent: u32, operator: u32, members: Vec<u32>, content: [u8], salt: world.codec.Digest, term: u32, given: [u8]) -> Offer fails { world.codec.Reject } {
+    let now = world.chain.height(w)?
+    let end = world.rooms.deadline(w, parent, term)?
+    if end <= now + 1 { fail world.codec.Reject { why: .OutOfBounds } }
+    let window = now + world.chain.OPEN_WINDOW / 2
+    let state = begin(content, members, given)?
+    let terms = world.rooms.Terms {
+        chain
+        room: 0
+        id: world.codec.Digest.zero()
+        epoch: 1
+        seq: 0
+        parent
+        operator
+        members: members.clone()
+        game: world.codec.hash("wc/bytes", content)
+        commit: commit(salt, 1, 0, state)
+        term
+        valid_until: if end <= window { end - 1 } else { window }
+    }
+    let _ = world.rooms.check_terms(w, chain, terms)?
+    Offer { terms: move terms, state: move state }
+}
+
+// Even if a faulty operator split the room, all members can turn from their last agreement.
+// The chain rejects a change from behind a checkpoint that landed in the meantime.
+pub fn Session.base(s: Session) -> (u32, Vec<u8>) fails { world.codec.Reject } {
+    if s.agreed() { return (s.seq, s.state.clone()) }
+    if s.seq == 0 { fail world.codec.Reject { why: .BadTick } }
+    let seq = s.seq - 1
+    if s.proof is .Some(p) && p.seq == seq && !p.last { return (seq, p.state.clone()) }
+    if seq != s.row.seq || commit(s.salt, s.row.epoch, seq, s.previous) != s.row.commit { fail world.codec.Reject { why: .Diverged } }
+    (seq, s.previous.clone())
+}
+
+/// A change of members, operator or term, from the state everyone has signed.
+pub fn Session.turn(s: Session, w: world.ecs.World, chain: world.codec.Digest, operator: u32, members: Vec<u32>, salt: world.codec.Digest, term: u32, given: [u8]) -> Offer fails { world.codec.Reject } {
+    let (seq, base) = s.base()?
+    if s.closing() || salt == s.salt { fail world.codec.Reject { why: .Forbidden } }
+    let state = rebase(s.content, base, s.row.accounts(), members, given)?
+    let epoch = s.row.epoch.checked_add(1) ?? fail world.codec.Reject { why: .OutOfBounds }
+    let terms = world.rooms.Terms {
+        chain
+        room: s.room
+        id: s.row.id
+        epoch
+        seq
+        parent: s.row.parent
+        operator
+        members: members.clone()
+        game: s.row.game
+        commit: commit(salt, epoch, seq, state)
+        term
+        valid_until: world.chain.height(w)? + world.chain.OPEN_WINDOW / 2
+    }
+    let _ = world.rooms.check_terms(w, chain, terms)?
+    Offer { terms: move terms, state: move state }
+}
+
+/// A signer's place in the terms and what it signs. `fresh` is whether the state is the one the
+/// built-in rules start from, so nobody agrees to a head start by accident.
+@derive(Copy)
+pub struct Consent { pub index: u32, pub serial: u32, pub digest: world.codec.Digest, pub fresh: bool }
+
+/// Checks terms, the content and the private state for `key`, then says what to sign. Someone who
+/// leaves is shown no state, so `state` and `salt` go unread for them.
+pub fn consent(w: world.ecs.World, chain: world.codec.Digest, t: world.rooms.Terms, content: [u8], salt: world.codec.Digest, state: [u8], key: world.codec.Digest) -> Consent fails { world.codec.Reject } {
+    let before = world.rooms.check_terms(w, chain, t)?
+    let digest = t.digest()
+    let index: u32 = 0
+    for account in world.rooms.signers(t, before) {
+        let serial: Option<u32> = .None
+        if world.chain.key_of(w, account)? == key {
+            serial = .Some(0)
+        } else if before is .Some(x) && x.seat_of(account) is .Some(i) {
+            if x.members[i].key == key { serial = .Some(0) }
+        } else if world.wallet.by_key(w, key) is .Some(e) {
+            let g = world.wallet.grant_of(w, e)?
+            if g.account == account {
+                let _ = world.wallet.player_grant(w, account, g.serial)?
+                serial = .Some(g.serial)
+            }
+        }
+        let .Some(n) = serial else {
+            index += 1
+            continue
+        }
+        let fresh = false
+        if t.members.contains(account) || t.operator == account {
+            if world.codec.hash("wc/bytes", content) != t.game { fail world.codec.Reject { why: .BadContent } }
+            check_content(content)?
+            check_state(content, t.members, state)?
+            if commit(salt, t.epoch, t.seq, state) != t.commit { fail world.codec.Reject { why: .Diverged } }
+            if world.race.is_course(content) { fresh = std.slice.eq(begin(content, t.members, [])?.view_of(), state) }
+        }
+        return Consent { index, serial: n, digest: if n == 0 { digest } else { world.wallet.open_digest(digest, n) }, fresh }
+    }
+    fail world.codec.Reject { why: .NotMine }
+}
+
+/// Consent by someone already in the room, who can also check that the new state follows from
+/// the old. It stops play until the terms land or go stale.
+pub fn Session.consent(mut s: Session, w: world.ecs.World, chain: world.codec.Digest, t: world.rooms.Terms, salt: world.codec.Digest, state: [u8], key: world.codec.Digest, given: [u8]) -> Consent fails { world.codec.Reject } {
+    if t.room != s.room || t.id != s.row.id { fail world.codec.Reject { why: .NoChannel } }
+    let (seq, base) = s.base()?
+    if t.seq != seq || s.closing() { fail world.codec.Reject { why: .StaleOpen } }
+    let c = world.room_play.consent(w, chain, t, s.content, salt, state, key)?
+    if state.len() > 0 {
+        if salt == s.salt { fail world.codec.Reject { why: .Forbidden } }
+        let want = rebase(s.content, base, s.row.accounts(), t.members, given)?
+        if !std.slice.eq(want.view_of(), state) { fail world.codec.Reject { why: .Diverged } }
+    }
+    if t.valid_until > s.hold { s.hold = t.valid_until }
+    c
+}
+
+fn read_inputs(mut r: std.bytes.Reader) -> Vec<Input> fails { world.codec.Reject } {
+    let out: Vec<Input> = []
+    for _ in 0..world.codec.count(mut r, world.rooms.MAX_MEMBERS)? {
+        let seat = world.codec.u8(mut r)?
+        if out.len() > 0 && out[out.len() - 1].seat >= seat { fail world.codec.Reject { why: .Unsorted } }
+        let data = world.codec.blob(mut r, MAX_INPUT)?
+        out.push(Input { seat, data: move data, sig: world.codec.sig(mut r)? })
+    }
+    out
+}
+
+pub fn Session.encode(s: Session) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u32_le(s.room)
+    put_blob(mut d, s.row.encode())
+    put_blob(mut d, s.content)
+    d.push_bytes(s.salt.b)
+    d.push_u32_le(s.seq)
+    put_blob(mut d, s.state)
+    put_blob(mut d, s.previous)
+    d.push_u32_le(s.hold)
+    d.push_u32_le(s.queue.len().to_u32())
+    for x in s.queue {
+        d.push(x.seat)
+        put_blob(mut d, x.data)
+        d.push_bytes(x.sig.b)
+    }
+    d.push_u32_le(s.acks.len().to_u32())
+    for a in s.acks {
+        d.push(a.seat)
+        d.push(if a.last { 1 } else { 0 })
+        d.push_bytes(a.sig.b)
+    }
+    if s.proof is .Some(p) {
+        d.push(1)
+        d.push_u32_le(p.seq)
+        d.push(if p.last { 1 } else { 0 })
+        put_blob(mut d, p.state)
+        for x in p.sigs { d.push_bytes(x.b) }
+    } else {
+        d.push(0)
+    }
+    d
+}
+
+/// Signatures are not checked again here. A damaged session cannot do harm with them: every
+/// message names the commitment it starts from, and the chain checks what it is given.
+pub fn Session.decode(d: [u8]) -> Session fails { world.codec.Reject } {
+    let max = world.chain.MAX_CONTENT.to_u64()
+    let r = std.bytes.Reader.new(d)
+    let room = world.codec.u32(mut r)?
+    let row = world.rooms.Room.decode(world.codec.blob(mut r, 448)?)?
+    let content = world.codec.blob(mut r, max)?
+    let salt = world.codec.digest(mut r)?
+    let seq = world.codec.u32(mut r)?
+    let state = world.codec.blob(mut r, max)?
+    let previous = world.codec.blob(mut r, max)?
+    let hold = world.codec.u32(mut r)?
+    let queue = read_inputs(mut r)?
+    let n = row.members.len()
+    let acks: Vec<Ack> = []
+    for _ in 0..world.codec.count(mut r, world.rooms.MAX_MEMBERS * 2)? {
+        let seat = world.codec.u8(mut r)?
+        if seat.to_u64() >= n { fail world.codec.Reject { why: .BadTag } }
+        let last = flag(mut r)?
+        acks.push(Ack { seat, last, sig: world.codec.sig(mut r)? })
+    }
+    let proof: Option<Proof> = .None
+    if flag(mut r)? {
+        let at = world.codec.u32(mut r)?
+        let last = flag(mut r)?
+        let signed = world.codec.blob(mut r, max)?
+        let sigs: Vec<world.codec.Sig> = []
+        for _ in 0..n { sigs.push(world.codec.sig(mut r)?) }
+        proof = .Some(Proof { seq: at, last, state: move signed, sigs: move sigs })
+    }
+    world.codec.done(r)?
+    if world.codec.hash("wc/bytes", content) != row.game { fail world.codec.Reject { why: .BadContent } }
+    check_state(content, row.accounts(), state)?
+    for x in queue {
+        if x.seat.to_u64() >= n { fail world.codec.Reject { why: .BadTag } }
+        check_input(content, x.data)?
+    }
+    Session { room, row: move row, content: move content, salt, seq, previous: move previous, state: move state, queue: move queue, acks: move acks, proof: move proof, hold }
+}

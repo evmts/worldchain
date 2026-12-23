@@ -1,58 +1,61 @@
 # Worldchain
 
-A standalone game chain. Walk around a shared lobby, pair up, play a real-time match through a game operator, and bring the result back to the lobby. No Ethereum node, bridge, wallet service or parent chain.
+Build a game in your browser, publish it as WebAssembly, and play it in a state channel. The shared chain is the lobby. During a match, players run the game locally and exchange signed actions through an operator. Validators replay the result at settlement.
 
-![Gem Rush gameplay with a live score overlay. Nova collects 18 gems to Rio’s 11 over 64 ticks.](docs/gem-rush.gif)
+![Worldchain Arcade with the Gem Rush board, games from the network and local practice](docs/arcade.png)
 
-[Play locally](#play-gem-rush) · [How it works](#how-it-works) · [Both players’ screens](#one-match-two-screens) · [Screenshots](#screenshots)
+**Local development network.** Use disposable identities and play credits. The consensus implementation, game interpreter and Blood toolchain are experimental and unaudited. This repository runs a standalone network with four validators. It has no dependency on Ethereum or a hosted wallet provider.
+
+## Play locally
+
+With Node 26, run the included [WASM module](world.wasm) directly from this checkout.
+
+```sh
+node host/demo.mjs data-v2
+```
+
+Open [Worldchain Arcade](http://localhost:7100/). **Practice** works without an account. **Create** opens the editor. For an online match, open two browser profiles, create passkey wallets with different player names, select the same published game and choose **Find match**. Use the arrow keys, WASD or touch controls.
+
+The wallet requires WebAuthn with user verification and PRF support. Keep the encrypted record in this browser. A passkey alone cannot restore the account on another device. In the demo, [Ann](http://127.0.0.1:7100/#auto=ann) and [Bob](http://127.0.0.1:7100/#auto=bob) use disposable test identities and play automatically. Remove the fragment and reload the same tab to take control.
+
+The demo uses loopback ports 7100–7104. Use Ctrl-C to stop and run the same command to resume. **Start fresh for v2.** Streamlet history cannot be read by Simplex. Keep old directories intact. After changing the module, use a new directory and port, for example `PORT=7110 node host/demo.mjs data-next`. Use one writer per directory.
+
+## Make and deploy a game
+
+![Editing Comet Dash, placing gems and playtesting against the bot](docs/create-play.gif)
+
+Start from one of six [studio templates](docs/studio.png). Paint the board, change movement and scoring, then play against a bot. **Export WASM** creates an independent file. **Deploy game** uploads and verifies it, requests a signature and waits for the chain to finalize its publisher and digest. You can install a new game without upgrading validators or changing genesis.
+
+The deployable format supports two players, an 8×8 board, 64 ticks and a bounded integer WASM program up to 512 bytes. Pong and Sky Steps use the separate local 2D physics engine. [Client and CLI guide](docs/arcade.md) · [Game SDK](API.md) · [Physics](docs/physics.md) · [Wallet](docs/wallet.md)
 
 ## How it works
 
-The lobby and each match are worlds in one entity-component-system engine. **Anomaly Blood** implements the engine, consensus, transaction rules, channel protocol and Gem Rush. One import-free `world.wasm` runs in the browser, the hub and all four validators. JavaScript supplies storage, transport, scheduling, matchmaking and rendering. Genesis pins the exact WASM and the schema.
+The [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.19) implementation compiles to one import-free `world.wasm`. It drives the ECS, consensus, wallet authorization, channels, rollback, editor, game compiler and game execution. JavaScript connects these to the DOM, canvas, WebAuthn, WebCrypto, IndexedDB, processes and sockets. Genesis pins the engine and registry.
 
-![The players and hub sign an opening, the chain locks two seats, browsers predict moves, the hub signs ticks, and validators replay the match and record the score.](docs/how-it-works.gif)
+- **Lobby.** A [Simplex BFT implementation](docs/simplex.md) based on [Commonware](https://github.com/commonwarexyz/monorepo/tree/6266975a3acf92e903269e1ec4e3ffbfaff6669a/consensus/src/simplex) replaces Streamlet. Three of four validators form a quorum. Browsers verify the history locally.
+- **State.** The [registry](src/schema.blood) separates shared rows, content commitments, channel state and rendering. Clients verify downloaded content against the chain.
+- **Play.** Signed openings lock the players' seats. The browser [predicts and rolls back](docs/rollback.md). The operator can delay or omit input. Equivocation and incorrect signed roots can cost it bonded credits.
+- **Rooms.** The [room SDK](docs/rooms.md) supports two to eight members. They keep the state private, checkpoint a salted commitment and can replace the operator together. Try the [terminal race](docs/examples/grid-race.mjs). Rooms need a separate message transport.
+- **Wallet.** A [Tempo-inspired](https://github.com/tempoxyz/tempo/blob/main/tips/tip-1049.md) root account gives access keys explicit permissions and limits. These are Worldchain accounts with local passkey protection.
 
-The chain locks both seats at the start. During play, each browser predicts moves immediately and checks the hub’s signed ticks. Either player or the hub can submit the finished match for validators to replay. The chain records the score and releases both seats.
+![Two seats open a channel, play signed ticks and settle the result in the shared world](docs/how-it-works.gif)
 
-**Local experiment only.** Use disposable keys and play credits. [Blood 0.0.19](https://github.com/anomalyco/blood/blob/v0.0.19/README.md) is pre-alpha and its cryptography is unaudited. This network has no public deployment or security audit.
+[Protocol and trust model](docs/design.md) · [Prior art](docs/references.md) · [Panel and review](docs/panel/v2/README.md) · [Original comparison](docs/panel/README.md)
 
-[Protocol and trust model](docs/design.md) · [Research](docs/references.md) · [Panel, candidates and reviews](docs/panel/README.md)
+## Game views
 
-## Play Gem Rush
-
-With Node 26, run the included [WASM module](world.wasm) directly from the checkout. The demo has no npm dependencies.
-
-```sh
-node host/demo.mjs
-```
-
-1. Open [the lobby](http://127.0.0.1:7100/) in two separate browser profiles. Each profile has its own player key in IndexedDB.
-2. Join with different names. Choose **Find match** in both windows.
-3. Move with the arrow keys, WASD or the mobile controls. Your piece is blue. Collect more gems than your opponent in 64 ticks.
-
-For automatic play, open [Ann](http://127.0.0.1:7100/#auto=ann) and [Bob](http://127.0.0.1:7100/#auto=bob) in separate profiles. An ordinary reload restores a saved player. Refresh without the auto fragment to take control.
-
-The demo uses ports 7100–7104 on loopback. Stop with Ctrl-C and restart to reuse `data/`. After a module change, use a new directory and origin, for example `PORT=7110 node host/demo.mjs data-next`. Existing keys and history belong to the old chain. Never start two writers on one data directory.
-
-## One match, two screens
-
-Each player sees their own piece in blue. Watch the same gem disappear on both boards. The browsers can briefly show different positions while a move is waiting for confirmation.
-
-![Nova’s and Rio’s browser recordings side by side, with each player shown in blue on their own screen.](docs/two-views.gif)
-
-## Screenshots
-
-At tick 33, Nova leads 7–6. The lobby still shows zero points for both players while the match is open.
+![The published Comet Dash cartridge in a live match with the rollback inspector](docs/cartridge.png)
 
 <p>
-  <a href="docs/desktop.png"><img src="docs/desktop.png" width="75%" alt="Nova’s desktop view at tick 33 with seven gems, the players table, the hub bond and the chain state."></a>
-  <a href="docs/mobile.png"><img src="docs/mobile.png" width="22%" alt="Rio’s mobile view at tick 33 with six gems and touch controls."></a>
+  <a href="docs/pong.png"><img src="docs/pong.png" width="48%" alt="Local paddle game"></a>
+  <a href="docs/platform.png"><img src="docs/platform.png" width="48%" alt="Sky Steps platformer"></a>
 </p>
 
-<details>
-<summary>After settlement · Nova 18, Rio 11</summary>
+<details><summary>Earlier Gem Rush recordings from the original client</summary>
 
-![The lobby records Nova’s win, both players’ points and one settled match for the hub.](docs/settled.png)
+![Gem Rush gameplay](docs/gem-rush.gif)
+
+![Nova and Rio see the same signed game from opposite seats](docs/two-views.gif)
 
 </details>
 

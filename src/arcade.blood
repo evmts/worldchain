@@ -1,0 +1,149 @@
+/// The local client. The host supplies platform events and draws the returned view.
+/// No local selection grants authority. The wallet and chain still check each transaction.
+namespace world.arcade
+
+pub const LIBRARY: u8 = 0
+pub const CREATE: u8 = 1
+pub const NETWORK: u8 = 2
+pub const WALLET: u8 = 3
+pub const TABLE: u8 = 4
+pub const PRACTICE: u8 = 5
+pub const INSPECT: u8 = 6
+
+pub const SELECT: u8 = 10
+pub const QUEUE: u8 = 11
+pub const LEAVE: u8 = 12
+pub const LIVE: u8 = 13
+pub const FINISH: u8 = 14
+pub const PUBLISH: u8 = 15
+pub const CANCEL: u8 = 16
+pub const CONFIRM: u8 = 17
+pub const SPECTATE: u8 = 18
+
+@derive(Copy)
+pub struct App {
+    pub page: u8
+    pub game: u32
+    pub waiting: bool
+    pub live: bool
+    pub publishing: bool
+    pub watching: bool
+}
+
+priv fn home() -> App {
+    App { page: LIBRARY, game: 0, waiting: false, live: false, publishing: false, watching: false }
+}
+
+/// A signed opening can finalize even after the queue is left. A restored live
+/// lease takes priority over pending UI actions and always reopens its table.
+pub fn dispatch(a: App, action: u8, game: u32) -> App fails { world.codec.Reject } {
+    let out = a
+    if action == LIVE {
+        if game == 0 { fail world.codec.Reject { why: .BadMap } }
+        return App { page: TABLE, game, waiting: false, live: true, publishing: false, watching: false }
+    }
+    if action == FINISH {
+        if !a.live && !a.watching { fail world.codec.Reject { why: .NoChannel } }
+        out.live = false
+        out.watching = false
+        return out
+    }
+    if a.live && action != TABLE && action != INSPECT { fail world.codec.Reject { why: .Seated } }
+    if action <= INSPECT {
+        if a.waiting && action != TABLE { fail world.codec.Reject { why: .Seated } }
+        out.page = action
+        if action != TABLE { out.watching = false }
+    } else if action == SELECT || action == QUEUE || action == SPECTATE {
+        if game == 0 { fail world.codec.Reject { why: .BadMap } }
+        if a.waiting || a.publishing { fail world.codec.Reject { why: .Seated } }
+        out.game = game
+        out.page = TABLE
+        out.waiting = action == QUEUE
+        out.watching = action == SPECTATE
+    } else if action == LEAVE {
+        out.waiting = false
+        out.watching = false
+    } else if action == PUBLISH {
+        if a.page != CREATE || a.publishing || a.waiting { fail world.codec.Reject { why: .BadInput } }
+        out.publishing = true
+    } else if action == CONFIRM {
+        if !a.publishing || game == 0 { fail world.codec.Reject { why: .BadMap } }
+        out.game = game
+        out.publishing = false
+        out.page = LIBRARY
+    } else if action == CANCEL {
+        out.publishing = false
+    } else { fail world.codec.Reject { why: .BadTag } }
+    out
+}
+
+pub fn read(mut r: std.bytes.Reader) -> App fails { world.codec.Reject } {
+    let page = world.codec.u8(mut r)?
+    let game = world.codec.u32(mut r)?
+    let flags = world.codec.u8(mut r)?
+    if page > INSPECT || flags > 15 { fail world.codec.Reject { why: .BadTag } }
+    App { page, game, waiting: flags & 1 != 0, live: flags & 2 != 0, publishing: flags & 4 != 0, watching: flags & 8 != 0 }
+}
+
+pub fn App.write(a: App, mut w: std.bytes.Writer) {
+    let flags: u8 = 0
+    if a.waiting { flags |= 1 }
+    if a.live { flags |= 2 }
+    if a.publishing { flags |= 4 }
+    if a.watching { flags |= 8 }
+    w.push_u8(a.page)
+    w.push_u32_le(a.game)
+    w.push_u8(flags)
+}
+
+/// Find a published game only by its immutable content and publisher. A different
+/// player's earlier upload of the same bytes must never confirm my deployment.
+pub fn find(w: world.ecs.World, publisher: u32, digest: world.codec.Digest) -> u32 fails { world.codec.Reject } {
+    for e in w.each(world.schema.MAP) {
+        if w.word(world.schema.MAP, e, 1)? == publisher && world.chain.content_of(w, world.schema.MAP, e)? == digest { return e }
+    }
+    0
+}
+
+/// Construct exactly the signed publish body. Validate before asking the host
+/// to store anything or the wallet to consume a nonce.
+pub fn publish(game: [u8]) -> Vec<u8> fails { world.codec.Reject } {
+    world.game.check(game)?
+    let body: Vec<u8> = [0]
+    body.push_u32_le(game.len().to_u32())
+    body.push_bytes(world.codec.hash("wc/bytes", game).b)
+    body
+}
+
+/// Queue selection is local consent. A hub cannot substitute a different application.
+pub fn consent(expected: u32, hub: u32, o: world.channel.Open) fails { world.codec.Reject } {
+    if expected == 0 || o.map != expected || hub == 0 || o.hub != hub { fail world.codec.Reject { why: .BadMap } }
+}
+
+/// A spectator or replay inspector starts from the signed opening. Each step
+/// must match the same rules and signatures used by a playing client.
+pub fn replay(start: [u8], mut r: std.bytes.Reader) -> Vec<u8> fails { world.codec.Reject } {
+    let session = world.channel.Session.decode(start)?
+    if session.run.n() != 0 { fail world.codec.Reject { why: .BadTick } }
+    for _ in 0..world.codec.count(mut r, world.rules.TICKS.to_u64())? {
+        session.commit(world.channel.Tick.decode(world.codec.blob(mut r, 230)?)?)?
+    }
+    session.encode()
+}
+
+test "reload, live focus, cancellation and publish confirmation" {
+    let edit = dispatch(home(), CREATE, 0)?
+    let work = dispatch(edit, PUBLISH, 0)?
+    assert work.publishing
+    let ready = dispatch(work, CONFIRM, 4)?
+    assert ready.game == 4 && !ready.publishing
+    let q = dispatch(ready, QUEUE, 4)?
+    let table = dispatch(dispatch(q, LEAVE, 0)?, LIVE, 4)?
+    assert table.page == TABLE && table.live && !table.waiting
+    assert !dispatch(table, FINISH, 0)?.live
+    let bytes = std.bytes.Writer.new()
+    table.write(mut bytes)
+    let r = std.bytes.Reader.new(bytes.view_of())
+    assert read(mut r)?.live
+    world.codec.done(r)?
+}

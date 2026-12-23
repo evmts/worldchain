@@ -4,7 +4,7 @@ The shared lobby advances by blocks. A match advances by signed ticks. Both use 
 
 ![A match moves from the shared lobby into a channel. Players send signed inputs to the hub, verify signed ticks and submit the log for validator replay.](how-it-works.gif)
 
-The game here is Gem Rush. Adding a new game changes the compiled rules and genesis. This keeps the example small. It has no dynamic plugin loader, gas meter, arbitrary user WASM, general physics library or compatibility layer for Bevy games.
+The built-in game is Gem Rush. A new game is content: a WebAssembly file of at most 512 bytes, published as a map row without touching genesis. Blood [compiles](../src/game_build.blood), [checks and interprets](../src/game_wasm.blood) it. The accepted subset has no loops, memory or trapping instructions, so its cost is known before a match and it needs no gas meter. [API.md](../API.md) describes the format and the studio. The [fixed-point 2D engine](physics.md) powers two local practice games. It is separate from the cartridge instruction set. There is no Bevy compatibility layer.
 
 ## What is agreed
 
@@ -12,14 +12,14 @@ The [registry](../src/schema.blood) declares schedules, row sizes, allowed write
 
 | Placement | Examples | Agreement and delivery |
 | --- | --- | --- |
-| Shared | Clock, supply, identity, nonce, position, score, wallet, seat, bond, hub record, lease | Full rows are replicated. A frame advances the clock, expires leases and runs transactions in block order. |
+| Shared | Clock, supply, identity, nonce, position, score, wallet, seat, bond, hub record, access key, lease, [room](rooms.md) | Full rows are replicated. A frame advances the clock, expires leases and runs transactions in block order. |
 | Committed | Map, avatar | A 40-byte row binds length, publisher and digest. Clients verify delivered bytes. An avatar can disappear without affecting execution. |
 | Channel | Tick, quota, seed, tiles, pawns, purses, gems | Participants keep these tables locally. Signed heads commit to match state. Validators reconstruct it during settlement. |
 | Local | Camera, overlays, sprites, easing, input sampling | Type declarations are known. Values have no consensus encoding. |
 
 Each world combines seven roots in order — entities, components, resources, content, leases, systems and placement. The block header also commits to the event log. An indexer can replay writes without running gameplay and compare the reconstructed root. The [reference tests](../test/engine.test.mjs) use a separately encoded registry and Node's cryptography.
 
-**Availability is separate from integrity.** The operator supplies content by hash. Opening requires players to check the map. A settlement or a replay proof carries its own 68-byte map witness, so validators never fetch a missing URL. This reveals that map in historical block data. The chain retains its commitment in world state. The hub keeps a disk copy of blobs and clients verify the content hash before use. Avatar bytes stay outside the chain. Treat the channel as a way to avoid per-tick consensus. It offers no privacy guarantee.
+**Availability is separate from integrity.** The operator supplies content by hash. Opening requires players to check the map. A settlement or a replay proof carries its own witness, a 68-byte map or a game of at most 512 bytes, so validators never fetch a missing URL. This reveals it in historical block data. The chain retains its commitment in world state. The hub keeps a disk copy of blobs and clients verify the content hash before use. Avatar bytes stay outside the chain. Treat the channel as a way to avoid per-tick consensus. It offers no privacy guarantee.
 
 ## From a lobby to a match and back
 
@@ -32,15 +32,19 @@ Each world combines seven roots in order — entities, components, resources, co
 
 ![Two browser views of the same channel. Each browser draws its own player in blue.](two-views.gif)
 
-At tick 33, [Nova’s desktop](desktop.png) and [Rio’s phone layout](mobile.png) both show a 7–6 match. Their lobby points are still zero. In the [settled lobby](settled.png), the final 18–11 score appears in the shared players table. The board frames and scores in the animations come from the same two automated browser sessions. The score overlays and protocol diagram are illustrations.
+In this earlier recording at tick 33, [Nova’s desktop](desktop.png) and [Rio’s phone layout](mobile.png) both show a 7–6 match. Their lobby points are still zero. In the [settled lobby](settled.png), the final 18–11 score appears in the shared players table. The board frames and scores in the animations come from the same two automated browser sessions. The score overlays and protocol diagram are illustrations.
+
+## Multi-party rooms
+
+[Rooms](rooms.md) use unanimous checkpoints. Their roster, operator, deadline, sequence and salted commitment are shared. Each member keeps the bytes behind that commitment. Validators check signatures, sequence and membership. They never replay the private game, so a room cannot change public scores or move balances. Withholding a signature can stop the game.
 
 ## Consensus and recovery
 
-The demo has a fixed set of four keys. The [Streamlet-style step function](../src/consensus.blood) rotates leaders every 500 ms. A validator votes at most once per epoch for a valid extension of a longest notarized history. Votes bind the chain, epoch and block hash. Three signatures notarize a block. Three parent-linked notarizations in consecutive epochs finalize through the middle block. The browser and hub run the observer variant and replay certificates. Finality is distinct from prediction and notarization.
+The demo has a fixed set of four keys and runs [Simplex](simplex.md), ported from Commonware to Blood. Each view has one leader. Three of the four validators must vote to notarize its block, and three must vote again to finalize it. If the view stalls, three votes nullify it and the next leader takes over. No honest validator votes both to finalize and to nullify one view, so a later block cannot skip a final one. Leaders propose at most one block per 500 ms, and a block can become final in the interval that proposes it. The browser and hub run the same node as observers and replay certificates. Finality is distinct from prediction and notarization.
 
 A validator persists its voting state before publishing messages. The engine rejects a transition if credits in wallets and bonds differ from the supply or a hub no longer covers its reserved stake. [Recovery](../host/node.mjs) checks the saved identity, snapshot checksum, chain and finalized journal, and completes a torn append when it has the corresponding certificates. Conflicting durable histories require intervention. Treat the filesystem and clock as trusted. A checksum cannot detect deliberate rollback of the entire directory.
 
-The target fault assumption is at most one Byzantine validator with clocks close relative to one epoch. Tests cover selected partitions, reordering, vote timing and leader faults. **There is no unconditional liveness guarantee.** Predictable leaders, delayed messages or exhaustion of the bounded unfinalized tree can stop progress. The tree supports 256 records and reserves the last two slots for consecutive extensions. The node snapshot is capped at 16 MiB. Two unavailable validators prevent a quorum. Two equivocators can split the chain, which the negative control demonstrates. No view-change service, dynamic validator set or external settlement network rescues it.
+The target fault assumption is at most one Byzantine validator. Safety does not depend on clocks. Tests cover selected partitions, reordering, crashes and leader faults. **There is no unconditional liveness guarantee.** Predictable leaders, delayed messages or a full store of unfinalized blocks can stop progress. Two unavailable validators prevent a quorum. Two equivocators can split the chain, which the negative control demonstrates. No dynamic validator set or external settlement network rescues it. [The consensus notes](simplex.md#limits) list the limits and the differences from Commonware.
 
 ## Hub trust and pricing
 
@@ -53,7 +57,7 @@ For real pricing, let G be the operator's incremental gain from cheating once, p
 ## Operational boundaries
 
 - Loopback only. The transport lacks TLS, authenticated peers and public rate limiting. Use a single writer per data directory and a single active tab per player.
-- The page trusts the initially served JavaScript and first genesis. It pins the chain ID in IndexedDB and checks the WASM digest before compiling. An independent `#chain=<hex>` pins the expected ID for that visit. A malicious origin could replace the verifier itself. Player seeds are unencrypted in browser storage.
+- The page trusts the initially served JavaScript and first genesis. It pins the chain ID in IndexedDB and checks the WASM digest before compiling. An independent `#chain=<hex>` pins the expected ID for that visit. A malicious origin could replace the verifier itself. The [wallet](wallet.md) wraps the player root key using a passkey. Only disposable `#auto` identities use plaintext seeds in session storage.
 - There are 256 player slots, 64 map slots, up to 64 transactions per block and a 2,048-byte transaction limit. Accounts are free. The engine copies and hashes tables, replays whole matches at settlement, and new followers start from genesis. The journal grows with history.
 - One code artifact simplifies parity and shares compiler bugs across all roles. [Blood's upstream warning](https://github.com/anomalyco/blood/blob/v0.0.19/README.md) applies. Use no valuable assets or reused keys.
 
@@ -66,19 +70,23 @@ signature covers one such digest.
 | Value | Bytes |
 | --- | --- |
 | Chain id | `H("wc/genesis", genesis)` |
-| Genesis | name blob, artifact 32, registry 32, epoch ms, list of validator keys, list of (key 32, name 16, credits) |
+| Genesis | name blob, artifact 32, registry 32, consensus version, block interval ms, list of validator keys, list of (key 32, name 16, credits) |
 | World | next entity, list of live entities, then each table in type order |
 | Table | type `u16`, list of (entity, row), a row's size comes from the registry |
 | State root | `H("wc/state", ...)` over the seven roots in the order given above |
 | Component, resource, content and lease roots | `H(d, ...)` over each table's `H("wc/table", table)`, where `d` is `wc/components`, `wc/resources`, `wc/content` or `wc/leases` |
 | Content hash | `H("wc/bytes", bytes)` |
-| Block header | chain 32, height, epoch, parent 32, proposer `u8`, state 32, events 32 |
+| Block header | chain 32, height, view, parent 32, proposer `u8`, state 32, events 32 |
 | Block hash | `H("wc/block", header + H("wc/txs", list of tx blobs))` |
-| Vote | `H("wc/vote", chain, epoch, block hash)` |
+| Vote | see [consensus bytes](simplex.md#bytes) |
 | Transaction | kind `u8`, key 32, nonce, body blob, signature 64 over `H("wc/tx", chain, kind, key, nonce, body)` |
 | Opening | chain 32, hub, seats 2x, games 2x, map, map hash 32, valid until, its id is `H("wc/open", opening)` |
 | Action | `H("wc/input", id, base tick, head before base, action u8)` |
+| Map content | `GEM1` and 64 tiles, or a cartridge as described in [API.md](../API.md) |
 | Tick | `H("wc/tick", id, tick, previous head, code u8 2x, match root)`, a code is `action + 8 * lag` |
+
+Access keys add transaction kinds 16 and 17 and a flag of 128 for their own signatures. See
+[their layout](wallet.md#bytes).
 
 The first head of a match is its id. Settlements and fault proofs are encoded in
 `../src/channel.blood`.

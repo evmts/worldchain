@@ -1,0 +1,196 @@
+/// Grid Race: the example room game. Two to eight runners share a walled grid. Everyone moves at
+/// once, one cell per step, and the first onto a finish cell wins. Runners block each other.
+///
+/// The rules are pure functions over bytes, which is all a room asks of a game.
+namespace world.race
+
+pub const HEADER: u64 = 8
+const MIN_SIDE: u32 = 4
+const MAX_SIDE: u32 = 32
+const MAX_LIMIT: u32 = 1_024
+
+const WALL: u8 = 1
+const START: u8 = 2
+const FINISH: u8 = 3
+
+/// `RACE`, width `u8`, height `u8`, step limit `u16`, then one tile per cell, row by row.
+pub struct Course { pub width: u32, pub height: u32, pub limit: u32, pub tiles: Vec<u8> }
+
+@derive(Copy, Eq)
+pub struct Runner {
+    pub account: u32
+    pub cell: u32
+    /// 0 while running, then 1 for first. Runners who finish on the same step share a place.
+    pub place: u32
+}
+
+pub struct State { pub tick: u32, pub runners: Vec<Runner> }
+
+pub fn is_course(d: [u8]) -> bool { d.len() >= 4 && std.slice.eq(d[..4], b"RACE") }
+
+/// Needs a start cell for each possible member, so a newcomer always finds a free one.
+pub fn Course.decode(d: [u8]) -> Course fails { world.codec.Reject } {
+    if !is_course(d) || d.len() < HEADER { fail world.codec.Reject { why: .BadMap } }
+    let r = std.bytes.Reader.new(d[4..])
+    let width = world.codec.u8(mut r)?.to_u32()
+    let height = world.codec.u8(mut r)?.to_u32()
+    let limit = world.codec.u16(mut r)?.to_u32()
+    if width < MIN_SIDE || width > MAX_SIDE || height < MIN_SIDE || height > MAX_SIDE { fail world.codec.Reject { why: .BadMap } }
+    if limit == 0 || limit > MAX_LIMIT || d.len() != HEADER + (width * height).to_u64() { fail world.codec.Reject { why: .BadMap } }
+    let starts: u64 = 0
+    let finishes: u64 = 0
+    for t in d[HEADER..] {
+        if t > FINISH { fail world.codec.Reject { why: .BadMap } }
+        if t == START { starts += 1 }
+        if t == FINISH { finishes += 1 }
+    }
+    if starts < world.rooms.MAX_MEMBERS || finishes == 0 { fail world.codec.Reject { why: .BadMap } }
+    Course { width, height, limit, tiles: std.slice.to_vec(d[HEADER..]) }
+}
+
+pub fn State.encode(s: State) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u32_le(s.tick)
+    d.push_u32_le(s.runners.len().to_u32())
+    for x in s.runners {
+        for n in [x.account, x.cell, x.place] { d.push_u32_le(n) }
+    }
+    d
+}
+
+/// The members a state was made for.
+pub fn accounts(d: [u8]) -> Vec<u32> fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(d)
+    let _ = world.codec.u32(mut r)?
+    let out: Vec<u32> = []
+    for _ in 0..world.codec.count(mut r, world.rooms.MAX_MEMBERS)? {
+        out.push(world.codec.u32(mut r)?)
+        let _ = world.codec.u64(mut r)?
+    }
+    out
+}
+
+/// Refuses any state the rules could not have produced for these members on this course.
+pub fn State.decode(c: Course, members: Vec<u32>, d: [u8]) -> State fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(d)
+    let tick = world.codec.u32(mut r)?
+    let n = world.codec.count(mut r, world.rooms.MAX_MEMBERS)?
+    if tick > c.limit || n != members.len() { fail world.codec.Reject { why: .BadContent } }
+    let runners: Vec<Runner> = []
+    for i in 0..n {
+        let account = world.codec.u32(mut r)?
+        let cell = world.codec.u32(mut r)?
+        let place = world.codec.u32(mut r)?
+        if account != members[i] || cell.to_u64() >= c.tiles.len() || place > tick { fail world.codec.Reject { why: .BadContent } }
+        let tile = c.tiles[cell.to_u64()]
+        if tile == WALL || (tile == FINISH) != (place > 0) { fail world.codec.Reject { why: .BadContent } }
+        for x in runners {
+            if place == 0 && x.place == 0 && x.cell == cell { fail world.codec.Reject { why: .BadContent } }
+        }
+        runners.push(Runner { account, cell, place })
+    }
+    world.codec.done(r)?
+    State { tick, runners: move runners }
+}
+
+pub fn begin(c: Course, members: Vec<u32>) -> State fails { world.codec.Reject } {
+    rebase(c, State { tick: 0, runners: [] }, members)?
+}
+
+/// Fits the state to a new roster. Runners who stay keep their cell and place. A newcomer takes
+/// the first free start cell in reading order, in roster order.
+pub fn rebase(c: Course, s: State, members: Vec<u32>) -> State fails { world.codec.Reject } {
+    let taken: Vec<u32> = []
+    for x in s.runners {
+        if x.place == 0 && members.contains(x.account) { taken.push(x.cell) }
+    }
+    let runners: Vec<Runner> = []
+    for account in members {
+        let kept: Option<Runner> = .None
+        for x in s.runners {
+            if x.account == account { kept = .Some(x) }
+        }
+        if kept is .Some(x) {
+            runners.push(x)
+            continue
+        }
+        let cell = free_start(c, taken)?
+        taken.push(cell)
+        runners.push(Runner { account, cell, place: 0 })
+    }
+    State { tick: s.tick, runners: move runners }
+}
+
+fn free_start(c: Course, taken: Vec<u32>) -> u32 fails { world.codec.Reject } {
+    for i in 0..c.tiles.len() {
+        if c.tiles[i] == START && !taken.contains(i.to_u32()) { return i.to_u32() }
+    }
+    fail world.codec.Reject { why: .Full }
+}
+
+pub fn State.finished(s: State, c: Course) -> bool {
+    if s.tick >= c.limit { return true }
+    for x in s.runners {
+        if x.place == 0 { return false }
+    }
+    true
+}
+
+fn aim(c: Course, at: u32, dir: u8) -> u32 {
+    let x = at % c.width
+    let y = at / c.width
+    let to = if dir == world.rules.UP && y > 0 {
+        at - c.width
+    } else if dir == world.rules.DOWN && y + 1 < c.height {
+        at + c.width
+    } else if dir == world.rules.LEFT && x > 0 {
+        at - 1
+    } else if dir == world.rules.RIGHT && x + 1 < c.width {
+        at + 1
+    } else {
+        at
+    }
+    if c.tiles[to.to_u64()] == WALL { at } else { to }
+}
+
+/// One step. `dirs` holds one direction per runner, `STAY` for none.
+///
+/// Runners who would share or swap cells stay put, and so does anyone who was moving into a cell
+/// that is then not vacated. Each round judges every pair before it stops anyone, so roster order
+/// gives no advantage. A stopped runner never moves again, so this ends within one round each.
+pub fn step(c: Course, s: State, dirs: [u8]) -> State fails { world.codec.Reject } {
+    if s.finished(c) { fail world.codec.Reject { why: .BadTick } }
+    let n = s.runners.len()
+    if dirs.len() != n { fail world.codec.Reject { why: .BadInput } }
+    let to: Vec<u32> = []
+    for i in 0..n {
+        if dirs[i] > world.rules.RIGHT { fail world.codec.Reject { why: .BadInput } }
+        let x = s.runners[i]
+        to.push(if x.place == 0 { aim(c, x.cell, dirs[i]) } else { x.cell })
+    }
+    loop {
+        let stop: Vec<u64> = []
+        for i in 0..n {
+            for j in 0..n {
+                let a = s.runners[i]
+                let b = s.runners[j]
+                if i == j || a.place != 0 || b.place != 0 || to[i] == a.cell { continue }
+                if to[i] == to[j] || to[i] == b.cell && to[j] == a.cell { stop.push(i) }
+            }
+        }
+        if stop.is_empty() { break }
+        for i in stop { to[i] = s.runners[i].cell }
+    }
+    let best: u32 = 0
+    for x in s.runners {
+        if x.place > best { best = x.place }
+    }
+    let runners: Vec<Runner> = []
+    for i in 0..n {
+        let x = s.runners[i]
+        x.cell = to[i]
+        if x.place == 0 && c.tiles[x.cell.to_u64()] == FINISH { x.place = best + 1 }
+        runners.push(x)
+    }
+    State { tick: s.tick + 1, runners: move runners }
+}

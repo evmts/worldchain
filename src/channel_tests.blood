@@ -140,7 +140,7 @@ test "a session survives encoding mid-match" {
 }
 
 /// `test/engine.test.mjs` drives the WASM build through this same trace and expects this head.
-pub const GOLDEN: str = "095ac6130055f2c1c9792142b000c48c9895783ba8a36fca4d5747bab79b1cb5"
+pub const GOLDEN: str = "56a5d4bc6dbe6d8034c012457e6006fe0a4fc2f2371b1b60d9f7c9fc65c49f71"
 
 test "native golden trace" {
     let hub = sample()?

@@ -1,0 +1,373 @@
+/// Simplex types and bytes: votes, certificates, rounds, messages and the saved node.
+/// `consensus.blood` holds the rules. The layout is specified in docs/simplex.md.
+namespace world.consensus
+
+/// Genesis names this number. Version 1 was Streamlet, whose history cannot be read here.
+pub const VERSION: u32 = 2
+
+pub const OBSERVER: u8 = 255
+
+// Vote kinds, with the tags Commonware Simplex uses.
+pub const NOTARIZE: u8 = 0
+pub const NULLIFY: u8 = 1
+pub const FINALIZE: u8 = 2
+
+// Messages.
+pub const PROPOSAL: u8 = 1
+pub const VOTE: u8 = 2
+/// A block with a certificate for it. Journals and followers use this one.
+pub const CERTIFIED: u8 = 3
+pub const STATUS: u8 = 4
+pub const TX: u8 = 5
+/// A certificate alone.
+pub const CERTIFICATE: u8 = 6
+
+/// Unfinalized blocks held with their post-state.
+pub const MAX_TREE: u64 = 128
+/// Unfinalized views with evidence. See `Node.busy` for what keeps this from filling up.
+pub const MAX_ROUNDS: u64 = 4096
+pub const MAX_POOL: u64 = 128
+pub const MAX_VALIDATORS: u64 = 32
+
+// What this validator has signed in a view. A set bit is never cleared.
+pub const DID_NOTARIZE: u8 = 1
+pub const DID_NULLIFY: u8 = 2
+pub const DID_FINALIZE: u8 = 4
+
+// What a node holds for a view, as reported in a status.
+pub const HAS_NOTARIZED: u8 = 1
+pub const HAS_NULLIFIED: u8 = 2
+pub const HAS_FINALIZED: u8 = 4
+
+/// What a notarize or finalize vote names, together with its view. The block commits to its
+/// parent's hash. The parent's view says which views in between must be nullified.
+@derive(Copy, Eq)
+pub struct Proposal { pub parent: u32, pub hash: world.codec.Digest }
+
+pub fn Proposal.none() -> Proposal { Proposal { parent: 0, hash: world.codec.Digest.zero() } }
+
+pub struct Vote { pub voter: u8, pub sig: world.codec.Sig }
+
+/// A vote with what it names. A `nullify` names nothing, so its proposal is all zeros.
+pub struct Ballot { pub proposal: Proposal, pub vote: Vote }
+
+/// Whether a notarized block may be built on. The answer depends only on the block and its
+/// ancestors, so every honest validator reaches the same one.
+@derive(Copy, Eq)
+pub enum Verdict { Pending, Certified, Rejected }
+
+/// Everything known about one unfinalized view.
+pub struct Round {
+    pub view: u32
+    /// The leader's first proposal, or the one a certificate selected instead.
+    pub slot: Option<Proposal>
+    /// The leader signed two proposals. This validator then casts no further vote for either.
+    pub equivocated: bool
+    /// `DID_*` bits.
+    pub mine: u8
+    pub verdict: Verdict
+    /// Votes by kind, one per validator, until the kind has a certificate.
+    pub votes: [Vec<Ballot>; 3]
+    /// Certificates by kind: a quorum of votes by ascending voter, or empty.
+    pub certs: [Vec<Vote>; 3]
+    /// The slot's block, while its parent's state is unknown.
+    pub body: Option<world.chain.Block>
+}
+
+pub fn Round.new(view: u32) -> Round {
+    Round {
+        view, slot: .None, equivocated: false, mine: 0, verdict: .Pending,
+        votes: [[], [], []], certs: [[], [], []], body: .None,
+    }
+}
+
+/// An executed block above the finalized head. Its view is `block.epoch`.
+pub struct Rec {
+    pub block: world.chain.Block
+    pub hash: world.codec.Digest
+    pub world: world.ecs.World
+}
+
+pub struct Node {
+    pub chain: world.codec.Digest
+    pub validators: Vec<world.codec.Digest>
+    pub me: u8
+    /// The latest tick the host reported. A tick lasts the block interval in genesis.
+    pub now: u32
+    pub view: u32
+    /// The tick in which a block last certified here. A leader waits for the next one.
+    pub paced: u32
+    /// The tick the current view's timers count from. `None` while there is nothing to do.
+    pub armed: Option<u32>
+    /// The tick of the last `nullify` broadcast for the current view.
+    pub retried: u32
+    /// The tick in which this node last asked a peer to fill a gap.
+    pub asked: u32
+    /// The tick each validator was last heard from. A hint for skipping dead leaders.
+    pub heard: Vec<u32>
+    pub final_hash: world.codec.Digest
+    pub final_view: u32
+    pub world: world.ecs.World
+    /// By ascending view, all above `final_view`.
+    pub rounds: Vec<Round>
+    /// Parents always precede children, and every path starts at the finalized head.
+    pub tree: Vec<Rec>
+    pub pool: Vec<Vec<u8>>
+}
+
+/// Effects, in the order a host must perform them.
+pub enum Action {
+    /// Save the returned node before anything that follows. Always first.
+    Persist
+    /// Send to every other validator.
+    Broadcast(Vec<u8>)
+    /// Answer whoever sent the message.
+    Reply(Vec<u8>)
+    /// Answer from the journal: certified blocks above `from`, up to `to`.
+    Replay { from: u32, to: u32 }
+    /// Append to the journal. Heights are consecutive.
+    Final { height: u32, cert: Vec<u8> }
+    /// A block became certified or final. Push it to followers.
+    Certified(Vec<u8>)
+}
+
+pub fn quorum(n: u64) -> u64 { n - (n - 1) / 3 }
+
+/// What a vote signs. The chain id commits to the validators, the artifact and `VERSION`, so it
+/// plays the part of Commonware's namespace and epoch.
+pub fn vote_digest(chain: world.codec.Digest, kind: u8, view: u32, p: Proposal) -> world.codec.Digest {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(chain.b)
+    w.push_u32_le(view)
+    if kind == NULLIFY { return world.codec.hash("wc/simplex/nullify", w.view_of()) }
+    w.push_u32_le(p.parent)
+    w.push_bytes(p.hash.b)
+    world.codec.hash(if kind == NOTARIZE { "wc/simplex/notarize" } else { "wc/simplex/finalize" }, w.view_of())
+}
+
+pub fn put_votes(mut w: std.bytes.Writer, votes: Vec<Vote>) {
+    w.push_u32_le(votes.len().to_u32())
+    for v in votes {
+        w.push_u8(v.voter)
+        w.push_bytes(v.sig.b)
+    }
+}
+
+/// Voters must ascend, so a set of votes has one encoding and nobody counts twice.
+pub fn read_votes(mut r: std.bytes.Reader) -> Vec<Vote> fails { world.codec.Reject } {
+    let out: Vec<Vote> = []
+    let next: u8 = 0
+    for _ in 0..world.codec.count(mut r, MAX_VALIDATORS)? {
+        let voter = world.codec.u8(mut r)?
+        if voter < next || voter.to_u64() >= MAX_VALIDATORS { fail world.codec.Reject { why: .Unsorted } }
+        next = voter + 1
+        out.push(Vote { voter, sig: world.codec.sig(mut r)? })
+    }
+    out
+}
+
+pub fn put_proposal(mut w: std.bytes.Writer, p: Proposal) {
+    w.push_u32_le(p.parent)
+    w.push_bytes(p.hash.b)
+}
+
+pub fn read_proposal(mut r: std.bytes.Reader) -> Proposal fails { world.codec.Reject } {
+    let parent = world.codec.u32(mut r)?
+    Proposal { parent, hash: world.codec.digest(mut r)? }
+}
+
+/// Block, parent view, the leader's `notarize` signature.
+pub fn proposal_message(b: world.chain.Block, parent: u32, sig: world.codec.Sig) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u8(PROPOSAL)
+    b.put(mut w)
+    w.push_u32_le(parent)
+    w.push_bytes(sig.b)
+    w.into_vec()
+}
+
+/// Kind, view, parent view, block hash, voter, signature. A `nullify` names no proposal.
+pub fn vote_message(kind: u8, view: u32, p: Proposal, v: Vote) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u8(VOTE)
+    w.push_u8(kind)
+    w.push_u32_le(view)
+    put_proposal(mut w, p)
+    w.push_u8(v.voter)
+    w.push_bytes(v.sig.b)
+    w.into_vec()
+}
+
+/// Kind, view, parent view, block hash, votes.
+pub fn certificate_message(kind: u8, view: u32, p: Proposal, votes: Vec<Vote>) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u8(CERTIFICATE)
+    w.push_u8(kind)
+    w.push_u32_le(view)
+    put_proposal(mut w, p)
+    put_votes(mut w, votes)
+    w.into_vec()
+}
+
+/// Block, parent view, kind, votes.
+pub fn certified_message(b: world.chain.Block, parent: u32, kind: u8, votes: Vec<Vote>) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u8(CERTIFIED)
+    b.put(mut w)
+    w.push_u32_le(parent)
+    w.push_u8(kind)
+    put_votes(mut w, votes)
+    w.into_vec()
+}
+
+pub fn Node.new(genesis: [u8], me: u8) -> Node fails { world.codec.Reject } {
+    let g = world.chain.Genesis.decode(genesis)?
+    if me != OBSERVER && me.to_u64() >= g.validators.len() { fail world.codec.Reject { why: .BadGenesis } }
+    let chain = world.chain.chain_id(genesis)
+    let w = g.world()?
+    // Genesis finalizes view 0. Voting starts in view 1.
+    Node {
+        chain, validators: g.validators.clone(), me, now: 0, view: 1, paced: 0, armed: .None, retried: 0, asked: 0,
+        heard: [0 for _ in g.validators], final_hash: chain, final_view: 0, world: move w, rounds: [], tree: [], pool: [],
+    }
+}
+
+pub fn Node.encode(n: Node) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(VERSION)
+    w.push_bytes(n.chain.b)
+    w.push_u32_le(n.validators.len().to_u32())
+    for v in n.validators { w.push_bytes(v.b) }
+    w.push_u8(n.me)
+    w.push_u32_le(n.now)
+    w.push_u32_le(n.view)
+    w.push_u32_le(n.paced)
+    w.push_u8(if n.armed is .Some(_) { 1 } else { 0 })
+    w.push_u32_le(n.armed ?? 0)
+    w.push_u32_le(n.retried)
+    w.push_u32_le(n.asked)
+    for t in n.heard { w.push_u32_le(t) }
+    w.push_bytes(n.final_hash.b)
+    w.push_u32_le(n.final_view)
+    n.world.encode(mut w)
+    w.push_u32_le(n.rounds.len().to_u32())
+    for r in n.rounds { put_round(mut w, r) }
+    w.push_u32_le(n.tree.len().to_u32())
+    for x in n.tree {
+        x.block.put(mut w)
+        x.world.encode(mut w)
+    }
+    w.push_u32_le(n.pool.len().to_u32())
+    for t in n.pool { world.codec.put_blob(mut w, t) }
+    w.into_vec()
+}
+
+/// Reads this node's own file. It is trusted to be a past `encode`, so signatures and roots are
+/// not checked again here. A vote record that no run could have produced is still refused.
+pub fn Node.decode(d: [u8]) -> Node fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(d)
+    if world.codec.u32(mut r)? != VERSION { fail world.codec.Reject { why: .BadGenesis } }
+    let chain = world.codec.digest(mut r)?
+    let validators: Vec<world.codec.Digest> = []
+    for _ in 0..world.codec.count(mut r, MAX_VALIDATORS)? { validators.push(world.codec.digest(mut r)?) }
+    let me = world.codec.u8(mut r)?
+    if validators.is_empty() || me != OBSERVER && me.to_u64() >= validators.len() {
+        fail world.codec.Reject { why: .BadGenesis }
+    }
+    let now = world.codec.u32(mut r)?
+    let view = world.codec.u32(mut r)?
+    let paced = world.codec.u32(mut r)?
+    let set = flag(mut r)?
+    let at = world.codec.u32(mut r)?
+    if !set && at != 0 { fail world.codec.Reject { why: .BadTag } }
+    let retried = world.codec.u32(mut r)?
+    let asked = world.codec.u32(mut r)?
+    let heard: Vec<u32> = []
+    for _ in validators { heard.push(world.codec.u32(mut r)?) }
+    let final_hash = world.codec.digest(mut r)?
+    let final_view = world.codec.u32(mut r)?
+    if view <= final_view { fail world.codec.Reject { why: .BadBlock } }
+    let state = world.ecs.World.decode(.Chain, world.schema.chain(), mut r)?
+    let rounds: Vec<Round> = []
+    let last = final_view
+    for _ in 0..world.codec.count(mut r, MAX_ROUNDS + MAX_TREE)? {
+        let x = read_round(mut r)?
+        if x.view <= last { fail world.codec.Reject { why: .Unsorted } }
+        if me == OBSERVER && x.mine != 0 { fail world.codec.Reject { why: .BadBlock } }
+        last = x.view
+        rounds.push(move x)
+    }
+    let tree: Vec<Rec> = []
+    for _ in 0..world.codec.count(mut r, MAX_TREE)? {
+        let block = world.chain.Block.read(mut r)?
+        let after = world.ecs.World.decode(.Chain, world.schema.chain(), mut r)?
+        let hash = block.hash()
+        tree.push(Rec { block: move block, hash, world: move after })
+    }
+    let pool: Vec<Vec<u8>> = []
+    for _ in 0..world.codec.count(mut r, MAX_POOL)? { pool.push(world.codec.blob(mut r, world.chain.MAX_TX)?) }
+    world.codec.done(r)?
+    let armed: Option<u32> = if set { .Some(at) } else { .None }
+    Node {
+        chain, validators: move validators, me, now, view, paced, armed, retried, asked, heard: move heard,
+        final_hash, final_view, world: move state, rounds: move rounds, tree: move tree, pool: move pool,
+    }
+}
+
+fn flag(mut r: std.bytes.Reader) -> bool fails { world.codec.Reject } {
+    let b = world.codec.u8(mut r)?
+    if b > 1 { fail world.codec.Reject { why: .BadTag } }
+    b == 1
+}
+
+fn put_round(mut w: std.bytes.Writer, r: Round) {
+    w.push_u32_le(r.view)
+    w.push_u8(if r.slot is .Some(_) { 1 } else { 0 })
+    if r.slot is .Some(p) { put_proposal(mut w, p) }
+    w.push_u8(if r.equivocated { 1 } else { 0 })
+    w.push_u8(r.mine)
+    w.push_u8(match r.verdict { .Pending => 0, .Certified => 1, .Rejected => 2 })
+    for k in 0..3u64 {
+        put_ballots(mut w, r.votes[k])
+        put_votes(mut w, r.certs[k])
+    }
+    w.push_u8(if r.body is .Some(_) { 1 } else { 0 })
+    if r.body is .Some(b) { b.put(mut w) }
+}
+
+fn read_round(mut r: std.bytes.Reader) -> Round fails { world.codec.Reject } {
+    let x = Round.new(world.codec.u32(mut r)?)
+    if flag(mut r)? { x.slot = .Some(read_proposal(mut r)?) }
+    x.equivocated = flag(mut r)?
+    x.mine = world.codec.u8(mut r)?
+    // The one pair of votes that no honest validator casts in a view.
+    if x.mine > 7 || x.mine & DID_NULLIFY != 0 && x.mine & DID_FINALIZE != 0 { fail world.codec.Reject { why: .BadBlock } }
+    let v = world.codec.u8(mut r)?
+    if v > 2 { fail world.codec.Reject { why: .BadTag } }
+    x.verdict = if v == 0 { .Pending } else if v == 1 { .Certified } else { .Rejected }
+    for k in 0..3u64 {
+        x.votes[k] = read_ballots(mut r)?
+        x.certs[k] = read_votes(mut r)?
+    }
+    if flag(mut r)? { x.body = .Some(world.chain.Block.read(mut r)?) }
+    x
+}
+
+fn put_ballots(mut w: std.bytes.Writer, xs: Vec<Ballot>) {
+    w.push_u32_le(xs.len().to_u32())
+    for x in xs {
+        put_proposal(mut w, x.proposal)
+        w.push_u8(x.vote.voter)
+        w.push_bytes(x.vote.sig.b)
+    }
+}
+
+fn read_ballots(mut r: std.bytes.Reader) -> Vec<Ballot> fails { world.codec.Reject } {
+    let out: Vec<Ballot> = []
+    for _ in 0..world.codec.count(mut r, MAX_VALIDATORS)? {
+        let proposal = read_proposal(mut r)?
+        let voter = world.codec.u8(mut r)?
+        out.push(Ballot { proposal, vote: Vote { voter, sig: world.codec.sig(mut r)? } })
+    }
+    out
+}

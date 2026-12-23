@@ -50,8 +50,14 @@ export class Refused extends Error {
 }
 
 export const STAY = 0, UP = 1, DOWN = 2, LEFT = 3, RIGHT = 4;
-export const Tx = { JOIN: 1, WALK: 2, PUBLISH: 3, BOND: 4, OPEN: 5, SETTLE: 6, FAULT: 7 };
-export const Msg = { PROPOSAL: 1, VOTE: 2, CERTIFIED: 3, STATUS: 4, TX: 5 };
+export const Tx = { JOIN: 1, WALK: 2, PUBLISH: 3, BOND: 4, OPEN: 5, SETTLE: 6, FAULT: 7, AUTHORIZE: 16, REVOKE: 17 };
+/** Added to a transaction's kind when an access key signed it. */
+export const DELEGATED = 128;
+/** What an access key may do. Matches the constants in `world.wallet`. */
+export const Scope = { WALK: 1, AVATAR: 2, MAP: 4, BOND: 8, PLAY: 16 };
+export const Msg = { PROPOSAL: 1, VOTE: 2, CERTIFIED: 3, STATUS: 4, TX: 5, CERTIFICATE: 6 };
+/** What a vote or certificate says about its view. */
+export const Vote = { NOTARIZE: 0, NULLIFY: 1, FINALIZE: 2 };
 export const OBSERVER = 255;
 /** Ticks an action may wait after the head it was signed over. Matches `world.channel.LAG`. */
 export const LAG = 7;
@@ -111,8 +117,9 @@ export class Engine {
 
   nodeView(node) {
     const r = new Reader(this.call(5, blob(node)));
+    const chain = r.take(32), view = r.u32();
     return {
-      chain: r.take(32), epoch: r.u32(), height: r.u32(), hash: r.take(32), tipHeight: r.u32(), tipHash: r.take(32), pool: r.u32(),
+      chain, view, epoch: view, height: r.u32(), hash: r.take(32), tipHeight: r.u32(), tipHash: r.take(32), pool: r.u32(), pendingViews: r.u32(), roundCapacity: r.u32(), treeSize: r.u32(),
       final: r.blob(), tip: r.blob(), predicted: r.blob(),
     };
   }
@@ -153,6 +160,33 @@ export class Engine {
     return Object.fromEntries(names.map((n) => [n, r.take(32)]));
   }
 
+  /** The nonce and digest of each transaction in `steps`, `[{ kind, body }]`, for a root key to sign. */
+  rootPlan(chain, world, key, steps) {
+    const r = new Reader(this.call(60, chain, blob(world), key, list(steps.map((s) => cat(u8(s.kind), blob(s.body))))));
+    return steps.map(() => ({ nonce: r.u32(), digest: r.take(32) }));
+  }
+  sealTx(tag, key, nonce, body, sig) { return this.call(61, u8(tag), key, u32(nonce), blob(body), sig); }
+  /** What a new access key signs to show that it agrees to join `root`'s account. */
+  enrollDigest(chain, root, key) { return this.call(62, chain, root, key); }
+  authorizeBody(world, key, { scopes, blocks, credits, actions }, proof) {
+    return this.call(63, blob(world), key, u32(scopes), u32(blocks), u32(credits), u32(actions), proof);
+  }
+  /** The nonce and digest of one transaction for an access key to sign. Throws if a limit forbids it. */
+  accessPlan(chain, world, key, kind, body) {
+    const r = new Reader(this.call(64, chain, blob(world), key, u8(kind), blob(body)));
+    return { nonce: r.u32(), digest: r.take(32) };
+  }
+  /** Checks an opening as `openSign` does, for a root or access key kept elsewhere. */
+  openPlan(chain, world, opening, map, key) {
+    const r = new Reader(this.call(65, chain, blob(world), blob(opening), blob(map), key));
+    return { seat: r.u8(), serial: r.u32(), digest: r.take(32) };
+  }
+  /** Throws unless `sig` takes `seat` in an opening. `serial` names an access key's grant, 0 the root. */
+  openVerify(world, opening, seat, serial, sig) { this.call(66, blob(world), blob(opening), u8(seat), u32(serial), sig); }
+  /** The opening transaction. `sigs` are by seat 0, seat 1 and the hub. */
+  openTx(opening, serials, sigs) { return this.call(67, blob(opening), ...serials.map(u32), ...sigs); }
+  actPlan(session, key, seat, action) { return this.call(68, blob(session), key, u8(seat), u8(action)); }
+
   /** Throws `BadSignature` unless `sig` is `key`'s signature over `digest`. */
   verify(key, digest, sig) { this.call(24, key, digest, sig); }
 
@@ -190,7 +224,11 @@ export class Engine {
       const [hub, s0, s1, map, deadline, status] = words(d.subarray(32));
       return { entity, id: d.slice(0, 32), hub, seats: [s0, s1], map, deadline, status };
     });
-    return { height: at('clock', 0)[0], supply: at('supply', 0)[0], players, leases, maps: [...t.map].map(([entity, row]) => ({ entity, row })) };
+    const grants = [...t.access.values()].map((d) => {
+      const [account, serial, scopes, expires, nonce, credits, actions] = words(d.subarray(32));
+      return { key: d.slice(0, 32), account, serial, scopes, expires, nonce, credits, actions };
+    });
+    return { height: at('clock', 0)[0], supply: at('supply', 0)[0], players, leases, grants, maps: [...t.map].map(([entity, row]) => ({ entity, row })) };
   }
 
   /** Match state shaped for display. */
@@ -212,13 +250,14 @@ function readAction(r) {
     case 3: return { kind: 'replay', from: r.u32(), to: r.u32() };
     case 4: return { kind: 'final', height: r.u32(), cert: r.blob() };
     case 5: return { kind: 'notarized', cert: r.blob() };
+    case 6: return { kind: 'persist' };
     default: throw new Error('unknown action');
   }
 }
 
 export const txMessage = (tx) => cat(u8(Msg.TX), blob(tx));
 
-/** Epochs count from a fixed instant, so every host with a correct clock names the same one. */
+/** Ticks count from a fixed instant. Clocks set the pace of blocks, never their validity. */
 export const epochNow = (epochMs) => Math.floor((Date.now() - Date.UTC(2026, 0, 1)) / epochMs);
 
 const HEADER = 137;
@@ -237,9 +276,12 @@ export function parseBlock(bytes) {
   return block;
 }
 
+/** `kind` is the `Vote` that its votes cast. `epoch` is the block's view. */
 export function parseCertified(msg) {
   if (msg[0] !== Msg.CERTIFIED) throw new Error('not a certified block');
   const block = parseBlock(msg.subarray(1));
+  block.parentView = block.rest.u32();
+  block.kind = block.rest.u8();
   block.votes = block.rest.many((r) => ({ voter: r.u8(), sig: r.take(64) }));
   return block;
 }
@@ -255,7 +297,7 @@ export function parseOpening(bytes) {
 export function parseGenesis(bytes) {
   const r = new Reader(bytes);
   return {
-    name: untext.decode(r.blob()), artifact: r.take(32), registry: r.take(32), epochMs: r.u32(),
+    name: untext.decode(r.blob()), artifact: r.take(32), registry: r.take(32), consensus: r.u32(), epochMs: r.u32(),
     validators: r.many((r) => r.take(32)),
     grants: r.many((r) => ({ key: r.take(32), name: untext.decode(r.take(16)).replace(/\0+$/, ''), credits: r.u32() })),
   };
@@ -267,8 +309,11 @@ export const name16 = (s) => {
   return cat(b, new Uint8Array(16 - b.length));
 };
 
-export const makeGenesis = ({ name, artifact, registry, epochMs, validators, grants }) =>
-  cat(blob(text.encode(name)), artifact, registry, u32(epochMs), list(validators), list(grants.map((g) => cat(g.key, name16(g.name), u32(g.credits)))));
+/** Matches `world.consensus.VERSION`. A chain written by another version cannot be continued. */
+export const CONSENSUS = 2;
+
+export const makeGenesis = ({ name, artifact, registry, consensus = CONSENSUS, epochMs, validators, grants }) =>
+  cat(blob(text.encode(name)), artifact, registry, u32(consensus), u32(epochMs), list(validators), list(grants.map((g) => cat(g.key, name16(g.name), u32(g.credits)))));
 
 export const publishBody = (engine, kind, bytes) => cat(u8(kind), u32(bytes.length), engine.contentDigest(bytes));
 

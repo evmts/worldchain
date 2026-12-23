@@ -1,0 +1,432 @@
+/// Deterministic fixed-point 2D platformer reference example built on the same
+/// `world.ecs.World`, `world.scene.Scene` and `world.physics` (gravity, AABB solid platforms,
+/// grounded jumps, trigger coins/hazards/goal, and an A*-guided patrol drone).
+namespace world.platformer
+
+pub const WIDTH: u32 = 480
+pub const HEIGHT: u32 = 320
+pub const TILE: i32 = 32
+pub const GRID_W: u32 = 15
+pub const GRID_H: u32 = 10
+
+// Inputs: standard directions plus jump+horizontal chords and autopilot AI.
+pub const IN_IDLE: u8 = 0
+pub const IN_JUMP: u8 = 1
+pub const IN_DOWN: u8 = 2
+pub const IN_LEFT: u8 = 3
+pub const IN_RIGHT: u8 = 4
+pub const IN_JUMP_LEFT: u8 = 5
+pub const IN_JUMP_RIGHT: u8 = 6
+pub const IN_AI: u8 = 255
+
+const PLAYER_W: i32 = 20
+const PLAYER_H: i32 = 24
+const MOVE_SPEED: i32 = 3 * 65536         // 3 px/tick
+const JUMP_VY: i32 = -622592              // -9.5 px/tick
+const GRAVITY_Y: i32 = 39322              // +0.60 px/tick^2
+const MAX_FALL_VY: i32 = 10 * 65536       // 10 px/tick
+const DRONE_SPEED: i32 = 98304            // 1.5 px/tick
+const COYOTE_MAX: u32 = 4
+
+const LAYER_ACTOR: u16 = 1
+const LAYER_SOLID: u16 = 2
+const LAYER_TRIGGER: u16 = 4
+
+pub const E_PLAYER: u32 = 1
+pub const E_DRONE: u32 = 2
+
+// ECS Type IDs (`.Match` realm, `.Channel` placement).
+pub const T_STATE: u16 = 301     // 9 u32 words = 36 bytes (Resource)
+pub const T_TRANSFORM: u16 = 310 // x, y (i32 Q16.16) = 8 bytes
+pub const T_VELOCITY: u16 = 311  // vx, vy (i32 Q16.16) = 8 bytes
+pub const T_BOX: u16 = 312       // kind(u32), hx(i32), hy(i32), layer(u32), mask(u32) = 20 bytes
+pub const T_ROLE: u16 = 313      // role(u32): 1=player, 2=drone, 3=platform, 4=coin, 5=hazard, 6=goal = 4 bytes
+
+pub const ROLE_PLAYER: u32 = 1
+pub const ROLE_DRONE: u32 = 2
+pub const ROLE_PLATFORM: u32 = 3
+pub const ROLE_COIN: u32 = 4
+pub const ROLE_HAZARD: u32 = 5
+pub const ROLE_GOAL: u32 = 6
+
+pub const S_SETUP: u16 = 301
+pub const S_STEP: u16 = 302
+
+priv fn ty(id: u16, name: str, kind: world.ecs.Kind, size: u32) -> world.ecs.TypeDecl {
+    world.ecs.TypeDecl { id, name: name.clone(), kind, placement: .Channel, size }
+}
+
+priv fn sys(id: u16, name: str, spawns: bool, writes: [u16]) -> world.ecs.SystemDecl {
+    world.ecs.SystemDecl { id, name: name.clone(), spawns, writes: std.slice.to_vec(writes) }
+}
+
+pub fn schema() -> world.ecs.Schema {
+    world.ecs.Schema {
+        types: [
+            ty(T_STATE, "plat_state", .Resource, 36)
+            ty(T_TRANSFORM, "plat_transform", .Component, 8)
+            ty(T_VELOCITY, "plat_velocity", .Component, 8)
+            ty(T_BOX, "plat_box", .Component, 20)
+            ty(T_ROLE, "plat_role", .Component, 4)
+        ]
+        systems: [
+            sys(S_SETUP, "plat_setup", true, [T_STATE, T_TRANSFORM, T_VELOCITY, T_BOX, T_ROLE])
+            sys(S_STEP, "plat_step", true, [T_STATE, T_TRANSFORM, T_VELOCITY, T_BOX, T_ROLE])
+        ]
+    }
+}
+
+@derive(Copy, Eq)
+priv struct RunInfo {
+    tick: u32
+    score: u32
+    total_coins: u32
+    deaths: u32
+    grounded: u32
+    coyote: u32
+    finished: u32
+    won: u32
+    seed: u32
+}
+
+priv fn read_info(w: world.ecs.World) -> RunInfo fails { world.codec.Reject } {
+    RunInfo {
+        tick: world.scene.get_u32(w, T_STATE, 0, 0)?
+        score: world.scene.get_u32(w, T_STATE, 0, 1)?
+        total_coins: world.scene.get_u32(w, T_STATE, 0, 2)?
+        deaths: world.scene.get_u32(w, T_STATE, 0, 3)?
+        grounded: world.scene.get_u32(w, T_STATE, 0, 4)?
+        coyote: world.scene.get_u32(w, T_STATE, 0, 5)?
+        finished: world.scene.get_u32(w, T_STATE, 0, 6)?
+        won: world.scene.get_u32(w, T_STATE, 0, 7)?
+        seed: world.scene.get_u32(w, T_STATE, 0, 8)?
+    }
+}
+
+priv fn write_info(mut s: world.scene.Scene, r: RunInfo) fails { world.codec.Reject } {
+    s.put_u32s(T_STATE, 0, [
+        r.tick, r.score, r.total_coins, r.deaths, r.grounded, r.coyote, r.finished, r.won, r.seed,
+    ])?
+}
+
+pub struct PlatformerState {
+    pub scene: world.scene.Scene
+}
+
+priv fn spawn_box(
+    mut s: world.scene.Scene,
+    kind: i32,
+    cx: i32,
+    cy: i32,
+    hx: i32,
+    hy: i32,
+    layer: u16,
+    mask: u16,
+    role: u32,
+) -> u32 fails { world.codec.Reject } {
+    let e = s.spawn()?
+    s.put_i32s(T_TRANSFORM, e, [world.physics.fx_from_int(cx), world.physics.fx_from_int(cy)])?
+    if kind == 1 || kind == 2 { s.put_i32s(T_VELOCITY, e, [0, 0])? }
+    s.put_i32s(T_BOX, e, [kind, world.physics.fx_from_int(hx), world.physics.fx_from_int(hy), layer.to_i32(), mask.to_i32()])?
+    s.put_u32s(T_ROLE, e, [role])?
+    e
+}
+
+/// Builds a compact 15x10 level with floor, stepped ledges, 3 collectible coins, 1 spike hazard,
+/// 1 goal flag and 1 A*-patrolling drone.
+pub fn PlatformerState.new(seed: u32) -> PlatformerState fails { world.codec.Reject } {
+    let sc = schema()
+    sc.check(.Match)?
+    let s = world.scene.Scene.new(.Match, move sc)
+    s.enter(S_SETUP)
+
+    // Entity 1: Player at bottom-left above floor.
+    let _ = spawn_box(mut s, 2, 48, 260, PLAYER_W / 2, PLAYER_H / 2, LAYER_ACTOR, LAYER_SOLID | LAYER_TRIGGER, ROLE_PLAYER)?
+    // Entity 2: A* patrol drone near upper-middle open air.
+    let _ = spawn_box(mut s, 1, 368, 80, 10, 10, LAYER_TRIGGER, LAYER_ACTOR, ROLE_DRONE)?
+
+    // Solid platforms: ground floor + boundary walls + 3 stepped ledges.
+    let _ = spawn_box(mut s, 0, 240, 304, 240, 16, LAYER_SOLID, LAYER_ACTOR, ROLE_PLATFORM)? // floor y:[288..320]
+    let _ = spawn_box(mut s, 0, 8, 160, 8, 160, LAYER_SOLID, LAYER_ACTOR, ROLE_PLATFORM)?    // left wall
+    let _ = spawn_box(mut s, 0, 472, 160, 8, 160, LAYER_SOLID, LAYER_ACTOR, ROLE_PLATFORM)?  // right wall
+    let _ = spawn_box(mut s, 0, 160, 240, 48, 8, LAYER_SOLID, LAYER_ACTOR, ROLE_PLATFORM)?   // ledge 1 y:[232..248]
+    let _ = spawn_box(mut s, 0, 288, 184, 56, 8, LAYER_SOLID, LAYER_ACTOR, ROLE_PLATFORM)?   // ledge 2 y:[176..192]
+    let _ = spawn_box(mut s, 0, 400, 128, 48, 8, LAYER_SOLID, LAYER_ACTOR, ROLE_PLATFORM)?   // goal ledge y:[120..136]
+
+    // Collectible trigger coins.
+    let _ = spawn_box(mut s, 3, 160, 212, 8, 8, LAYER_TRIGGER, LAYER_ACTOR, ROLE_COIN)?
+    let _ = spawn_box(mut s, 3, 288, 156, 8, 8, LAYER_TRIGGER, LAYER_ACTOR, ROLE_COIN)?
+    let _ = spawn_box(mut s, 3, 384, 100, 8, 8, LAYER_TRIGGER, LAYER_ACTOR, ROLE_COIN)?
+
+    // Floor hazard spike on lower right.
+    let _ = spawn_box(mut s, 3, 352, 280, 16, 8, LAYER_TRIGGER, LAYER_ACTOR, ROLE_HAZARD)?
+
+    // Goal flag on top-right ledge.
+    let _ = spawn_box(mut s, 3, 424, 100, 12, 18, LAYER_TRIGGER, LAYER_ACTOR, ROLE_GOAL)?
+
+    write_info(mut s, RunInfo {
+        tick: 0, score: 0, total_coins: 3, deaths: 0, grounded: 0, coyote: 0, finished: 0, won: 0, seed,
+    })?
+    let _ = s.incremental_root()
+    s.delta = world.scene.SceneDelta.empty(0, 0)
+    PlatformerState { scene: move s }
+}
+
+/// Builds a 15x10 navigation grid from solid platform tiles for A* drone pathfinding.
+priv fn nav_grid(w: world.ecs.World) -> world.physics.GridMap fails { world.codec.Reject } {
+    let total = (GRID_W * GRID_H).to_u64()
+    let cells: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0..total { cells.push(0) }
+    for e in world.scene.query_2(w, T_TRANSFORM, T_ROLE) {
+        if world.scene.get_u32(w, T_ROLE, e, 0)? != ROLE_PLATFORM { continue }
+        let cx = world.physics.fx_to_int(world.scene.get_i32(w, T_TRANSFORM, e, 0)?)
+        let cy = world.physics.fx_to_int(world.scene.get_i32(w, T_TRANSFORM, e, 1)?)
+        let hx = world.physics.fx_to_int(world.scene.get_i32(w, T_BOX, e, 1)?)
+        let hy = world.physics.fx_to_int(world.scene.get_i32(w, T_BOX, e, 2)?)
+        let x0 = world.physics.fx_clamp((cx - hx) / TILE, 0, GRID_W.to_i32() - 1).to_u32()
+        let x1 = world.physics.fx_clamp((cx + hx - 1) / TILE, 0, GRID_W.to_i32() - 1).to_u32()
+        let y0 = world.physics.fx_clamp((cy - hy) / TILE, 0, GRID_H.to_i32() - 1).to_u32()
+        let y1 = world.physics.fx_clamp((cy + hy - 1) / TILE, 0, GRID_H.to_i32() - 1).to_u32()
+        for gy in y0..=y1 {
+            for gx in x0..=x1 { cells[(gy * GRID_W + gx).to_u64()] = 1 }
+        }
+    }
+    world.physics.GridMap { width: GRID_W, height: GRID_H, cells: move cells }
+}
+
+priv fn to_cell(x_fx: i32, y_fx: i32) -> world.physics.GridPos {
+    let gx = world.physics.fx_clamp(world.physics.fx_to_int(x_fx) / TILE, 0, GRID_W.to_i32() - 1).to_u32()
+    let gy = world.physics.fx_clamp(world.physics.fx_to_int(y_fx) / TILE, 0, GRID_H.to_i32() - 1).to_u32()
+    world.physics.GridPos { x: gx, y: gy }
+}
+
+/// Simple deterministic autopilot that climbs the ledges to reach the goal flag.
+priv fn auto_input(w: world.ecs.World, info: RunInfo) -> u8 fails { world.codec.Reject } {
+    let px = world.physics.fx_to_int(world.scene.get_i32(w, T_TRANSFORM, E_PLAYER, 0)?)
+    let py = world.physics.fx_to_int(world.scene.get_i32(w, T_TRANSFORM, E_PLAYER, 1)?)
+    let can_jump = info.grounded == 1 || info.coyote > 0
+    // Jump near the left edge of each rising ledge.
+    if can_jump && ((px >= 96 && px <= 122 && py > 240) || (px >= 196 && px <= 228 && py > 180) || (px >= 324 && px <= 356 && py > 130)) {
+        return IN_JUMP_RIGHT
+    }
+    if px < 424 { IN_RIGHT } else { IN_IDLE }
+}
+
+priv fn valid_input(v: u8) -> bool { v <= IN_JUMP_RIGHT || v == IN_AI }
+
+pub fn PlatformerState.step(mut st: PlatformerState, raw_in: u8) fails { world.codec.Reject } {
+    if !valid_input(raw_in) { fail world.codec.Reject { why: .BadInput } }
+    let info = read_info(st.scene.world)?
+    let next_tick = info.tick + 1
+    st.scene.begin_tick(next_tick)
+    st.scene.enter(S_STEP)
+
+    if info.finished != 0 {
+        info.tick = next_tick
+        write_info(mut st.scene, info)?
+        return
+    }
+
+    let act = if raw_in == IN_AI { auto_input(st.scene.world, info)? } else { raw_in }
+    let pvx: i32 = if act == IN_LEFT || act == IN_JUMP_LEFT {
+        -MOVE_SPEED
+    } else if act == IN_RIGHT || act == IN_JUMP_RIGHT {
+        MOVE_SPEED
+    } else {
+        0
+    }
+    let pvy = world.scene.get_i32(st.scene.world, T_VELOCITY, E_PLAYER, 1)?
+    let want_jump = act == IN_JUMP || act == IN_JUMP_LEFT || act == IN_JUMP_RIGHT
+    if want_jump && (info.grounded == 1 || info.coyote > 0) {
+        pvy = JUMP_VY
+        info.grounded = 0
+        info.coyote = 0
+    }
+    st.scene.put_i32s(T_VELOCITY, E_PLAYER, [pvx, pvy])?
+
+    // Guide patrol drone toward oscillating waypoint using deterministic A* pathfinding.
+    let grid = nav_grid(st.scene.world)?
+    let dx_fx = world.scene.get_i32(st.scene.world, T_TRANSFORM, E_DRONE, 0)?
+    let dy_fx = world.scene.get_i32(st.scene.world, T_TRANSFORM, E_DRONE, 1)?
+    let goal_cell = if ((info.tick / 90) & 1) == 0 {
+        world.physics.GridPos { x: 4, y: 2 }
+    } else {
+        world.physics.GridPos { x: 11, y: 2 }
+    }
+    let drone_cell = to_cell(dx_fx, dy_fx)
+    let path = world.physics.find_path(grid, drone_cell, goal_cell)?
+    let dvx: i32 = 0
+    let dvy: i32 = 0
+    if path.len() >= 2 {
+        let next_c = path[1]
+        let tx = world.physics.fx_from_int(next_c.x.to_i32() * TILE + TILE / 2)
+        let ty = world.physics.fx_from_int(next_c.y.to_i32() * TILE + TILE / 2)
+        let dir = world.physics.Vec2.sub(world.physics.Vec2 { x: tx, y: ty }, world.physics.Vec2 { x: dx_fx, y: dy_fx }).normalize_or_zero()
+        dvx = world.physics.fx_mul(dir.x, DRONE_SPEED)
+        dvy = world.physics.fx_mul(dir.y, DRONE_SPEED)
+    }
+    st.scene.put_i32s(T_VELOCITY, E_DRONE, [dvx, dvy])?
+
+    // Build and step physics world.
+    let pw = world.physics.PhysicsWorld.new(
+        world.physics.Vec2 { x: 0, y: GRAVITY_Y }
+        0, 0, world.physics.fx_from_int(64), 8, 6
+    )
+    for e in world.scene.query_2(st.scene.world, T_TRANSFORM, T_BOX) {
+        let px = world.scene.get_i32(st.scene.world, T_TRANSFORM, e, 0)?
+        let py = world.scene.get_i32(st.scene.world, T_TRANSFORM, e, 1)?
+        let vx = if st.scene.world.has(T_VELOCITY, e) { world.scene.get_i32(st.scene.world, T_VELOCITY, e, 0)? } else { 0 }
+        let vy = if st.scene.world.has(T_VELOCITY, e) { world.scene.get_i32(st.scene.world, T_VELOCITY, e, 1)? } else { 0 }
+        let kind_code = world.scene.get_i32(st.scene.world, T_BOX, e, 0)?
+        let kind = match kind_code {
+            0 => world.physics.BodyKind.Static
+            1 => world.physics.BodyKind.Kinematic
+            2 => world.physics.BodyKind.Dynamic
+            _ => world.physics.BodyKind.Trigger
+        }
+        let hx = world.scene.get_i32(st.scene.world, T_BOX, e, 1)?
+        let hy = world.scene.get_i32(st.scene.world, T_BOX, e, 2)?
+        let layer = world.scene.get_i32(st.scene.world, T_BOX, e, 3)?.to_u16()
+        let mask = world.scene.get_i32(st.scene.world, T_BOX, e, 4)?.to_u16()
+        let g_scale = if kind == .Dynamic { world.physics.SCALE } else { 0 }
+        pw.upsert(world.physics.Body {
+            entity: e, kind, shape: .Box
+            pos: world.physics.Vec2 { x: px, y: py }
+            vel: world.physics.Vec2 { x: vx, y: vy }
+            hx, hy, restitution: 0, friction: 0, layer, mask, gravity_scale: g_scale, grounded: false
+        })?
+    }
+
+    let res = pw.step(world.physics.SCALE, 2)?
+    let .Some(pi) = pw.find(E_PLAYER) else { fail world.codec.Reject { why: .NoEntity } }
+    let pb = pw.bodies[pi]
+    pb.vel.y = world.physics.fx_clamp(pb.vel.y, -MAX_FALL_VY, MAX_FALL_VY)
+    if pb.grounded {
+        info.grounded = 1
+        info.coyote = COYOTE_MAX
+    } else {
+        info.grounded = 0
+        if info.coyote > 0 { info.coyote -= 1 }
+    }
+    st.scene.put_i32s(T_TRANSFORM, E_PLAYER, [pb.pos.x, pb.pos.y])?
+    st.scene.put_i32s(T_VELOCITY, E_PLAYER, [pb.vel.x, pb.vel.y])?
+
+    if pw.find(E_DRONE) is .Some(di) {
+        let db = pw.bodies[di]
+        st.scene.put_i32s(T_TRANSFORM, E_DRONE, [db.pos.x, db.pos.y])?
+    }
+
+    // Handle triggers (coins, hazards, goal).
+    let despawn_coins: Vec<u32> = []
+    let hit_hazard = false
+    // The patrol moves as a kinematic body and produces solid contacts.
+    for contact in res.contacts {
+        if contact.a == E_PLAYER && contact.b == E_DRONE { hit_hazard = true }
+    }
+    for tr in res.triggers {
+        if tr.a != E_PLAYER { continue }
+        if !st.scene.world.alive(tr.b) || !st.scene.world.has(T_ROLE, tr.b) { continue }
+        let role = world.scene.get_u32(st.scene.world, T_ROLE, tr.b, 0)?
+        if role == ROLE_COIN {
+            despawn_coins.push(tr.b)
+        } else if role == ROLE_HAZARD {
+            hit_hazard = true
+        } else if role == ROLE_GOAL {
+            info.finished = 1
+            info.won = 1
+        }
+    }
+    for ce in despawn_coins {
+        if st.scene.world.alive(ce) {
+            st.scene.despawn(ce)?
+            info.score += 1
+        }
+    }
+    if hit_hazard && info.won == 0 {
+        info.deaths += 1
+        info.grounded = 0
+        info.coyote = 0
+        st.scene.put_i32s(T_TRANSFORM, E_PLAYER, [world.physics.fx_from_int(48), world.physics.fx_from_int(260)])?
+        st.scene.put_i32s(T_VELOCITY, E_PLAYER, [0, 0])?
+    }
+
+    info.tick = next_tick
+    write_info(mut st.scene, info)?
+}
+
+pub fn PlatformerState.encode(st: PlatformerState) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(st.scene.tick)
+    let wb = std.bytes.Writer.new()
+    st.scene.world.encode(mut wb)
+    world.codec.put_blob(mut w, wb.view_of())
+    st.scene.put_stamps(mut w)
+    w.into_vec()
+}
+
+pub fn PlatformerState.decode(data: [u8]) -> PlatformerState fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(data)
+    let tick = world.codec.u32(mut r)?
+    let wb = world.codec.blob(mut r, 1_048_576)?
+    let wr = std.bytes.Reader.new(wb.view_of())
+    let ew = world.ecs.World.decode(.Match, schema(), mut wr)?
+    world.codec.done(wr)?
+    let stamps = world.scene.read_stamps(mut r)?
+    world.codec.done(r)?
+    let info = read_info(ew)?
+    if info.tick != tick || !ew.alive(E_PLAYER) { fail world.codec.Reject { why: .BadTick } }
+    let sc = world.scene.Scene.from_world(move ew, tick)
+    sc.stamps = move stamps
+    PlatformerState { scene: move sc }
+}
+
+priv fn put_rect(w: world.ecs.World, e: u32, mut out: std.bytes.Writer) fails { world.codec.Reject } {
+    let cx = world.scene.get_i32(w, T_TRANSFORM, e, 0)?
+    let cy = world.scene.get_i32(w, T_TRANSFORM, e, 1)?
+    let hx = world.scene.get_i32(w, T_BOX, e, 1)?
+    let hy = world.scene.get_i32(w, T_BOX, e, 2)?
+    world.physics.put_i32(mut out, world.physics.fx_sub(cx, hx))
+    world.physics.put_i32(mut out, world.physics.fx_sub(cy, hy))
+    world.physics.put_i32(mut out, world.physics.fx_add(hx, hx))
+    world.physics.put_i32(mut out, world.physics.fx_add(hy, hy))
+}
+
+pub fn PlatformerState.put_view(mut st: PlatformerState, mut out: std.bytes.Writer) fails { world.codec.Reject } {
+    let info = read_info(st.scene.world)?
+    out.push_u32_le(WIDTH)
+    out.push_u32_le(HEIGHT)
+    put_rect(st.scene.world, E_PLAYER, mut out)?
+    world.physics.put_i32(mut out, world.scene.get_i32(st.scene.world, T_VELOCITY, E_PLAYER, 0)?)
+    world.physics.put_i32(mut out, world.scene.get_i32(st.scene.world, T_VELOCITY, E_PLAYER, 1)?)
+    out.push_u8(if info.grounded != 0 { 1 } else { 0 })
+    put_rect(st.scene.world, E_DRONE, mut out)?
+
+    let ents = world.scene.query_2(st.scene.world, T_TRANSFORM, T_ROLE)
+    let platforms: Vec<u32> = []
+    let coins: Vec<u32> = []
+    let hazards: Vec<u32> = []
+    let goals: Vec<u32> = []
+    for e in ents {
+        let role = world.scene.get_u32(st.scene.world, T_ROLE, e, 0)?
+        if role == ROLE_PLATFORM { platforms.push(e) }
+        else if role == ROLE_COIN { coins.push(e) }
+        else if role == ROLE_HAZARD { hazards.push(e) }
+        else if role == ROLE_GOAL { goals.push(e) }
+    }
+    out.push_u32_le(platforms.len().to_u32())
+    for e in platforms { put_rect(st.scene.world, e, mut out)? }
+    out.push_u32_le(coins.len().to_u32())
+    for e in coins { put_rect(st.scene.world, e, mut out)? }
+    out.push_u32_le(hazards.len().to_u32())
+    for e in hazards { put_rect(st.scene.world, e, mut out)? }
+    out.push_u32_le(goals.len().to_u32())
+    for e in goals { put_rect(st.scene.world, e, mut out)? }
+
+    out.push_u32_le(info.score)
+    out.push_u32_le(info.total_coins)
+    out.push_u32_le(info.deaths)
+    out.push_u32_le(info.tick)
+    out.push_u8(if info.finished != 0 { 1 } else { 0 })
+    out.push_u8(if info.won != 0 { 1 } else { 0 })
+    out.push_bytes(st.scene.incremental_root().b)
+}

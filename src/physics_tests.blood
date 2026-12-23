@@ -1,0 +1,219 @@
+namespace world.physics
+
+priv fn make_box(entity: u32, kind: BodyKind, x: i32, y: i32, hx: i32, hy: i32) -> Body {
+    Body {
+        entity, kind, shape: .Box
+        pos: Vec2 { x: fx_from_int(x), y: fx_from_int(y) }
+        vel: Vec2.zero()
+        hx: fx_from_int(hx), hy: fx_from_int(hy)
+        restitution: SCALE, friction: 0, layer: 1, mask: 0xffff, gravity_scale: 0, grounded: false
+    }
+}
+
+priv fn make_circle(entity: u32, kind: BodyKind, x: i32, y: i32, r: i32) -> Body {
+    Body {
+        entity, kind, shape: .Circle
+        pos: Vec2 { x: fx_from_int(x), y: fx_from_int(y) }
+        vel: Vec2.zero()
+        hx: fx_from_int(r), hy: fx_from_int(r)
+        restitution: SCALE, friction: 0, layer: 1, mask: 0xffff, gravity_scale: 0, grounded: false
+    }
+}
+
+test "Q16.16 arithmetic, sqrt and Vec2 normalization are exact and overflow-safe" {
+    assert fx_from_int(3) == 3 * SCALE
+    assert fx_to_int(fx_from_int(-5)) == -5
+    assert fx_mul(fx_from_int(6), fx_from_ratio(1, 2)) == fx_from_int(3)
+    assert fx_div(fx_from_int(9), fx_from_int(4)) == fx_from_ratio(9, 4)
+    assert fx_div(fx_from_int(5), 0) == 0
+    assert fx_add(FX_MAX, SCALE) == FX_MAX
+    assert fx_sub(FX_MIN, SCALE) == FX_MIN
+    assert fx_neg(FX_MIN) == FX_MAX
+    assert isqrt_u64(0) == 0
+    assert isqrt_u64(1) == 1
+    assert isqrt_u64(1_000_000) == 1_000
+    assert fx_sqrt(fx_from_int(0)) == 0
+    assert fx_sqrt(fx_from_int(-4)) == 0
+    assert fx_sqrt(fx_from_int(9)) == fx_from_int(3)
+    let v = Vec2 { x: fx_from_int(3), y: fx_from_int(4) }
+    assert v.len() == fx_from_int(5)
+    let n = v.normalize_or_zero()
+    assert fx_abs(n.x - fx_from_ratio(3, 5)) <= 1
+    assert fx_abs(n.y - fx_from_ratio(4, 5)) <= 1
+    assert Vec2.zero().normalize_or_zero() == Vec2.zero()
+}
+
+test "narrow-phase detects Box-Box, Circle-Circle and Circle-Box contacts with consistent normals" {
+    // Box vs Box (horizontal overlap smaller than vertical -> X normal).
+    let a = make_box(1, .Dynamic, 0, 0, 10, 20)
+    let b = make_box(2, .Static, 16, 0, 10, 20)
+    let .Some(c1) = test_pair(a, b) else { assert false; return }
+    assert c1.a == 1 && c1.b == 2 && c1.nx == SCALE && c1.ny == 0 && c1.depth == fx_from_int(4)
+
+    // Circle vs Circle.
+    let c_a = make_circle(1, .Dynamic, 0, 0, 10)
+    let c_b = make_circle(2, .Dynamic, 15, 0, 10)
+    let .Some(c2) = test_pair(c_a, c_b) else { assert false; return }
+    assert c2.nx == SCALE && c2.ny == 0 && c2.depth == fx_from_int(5)
+
+    // Circle vs Box (face hit, outside box).
+    let ball = make_circle(1, .Dynamic, 50, 100, 8)
+    let pad = make_box(2, .Kinematic, 63, 100, 7, 40) // box X is [56..70]
+    let .Some(c3) = test_pair(ball, pad) else { assert false; return }
+    assert c3.nx == SCALE && c3.ny == 0 && c3.depth == fx_from_int(2)
+
+    // Box vs Circle (reversed entity order flips normal).
+    let pad_first = make_box(1, .Kinematic, 63, 100, 7, 40)
+    let ball_second = make_circle(2, .Dynamic, 50, 100, 8)
+    let .Some(c4) = test_pair(pad_first, ball_second) else { assert false; return }
+    assert c4.nx == -SCALE && c4.ny == 0 && c4.depth == fx_from_int(2)
+
+    // Circle center inside Box exits through nearest face.
+    let deep = make_circle(1, .Dynamic, 58, 100, 8)
+    let .Some(c5) = test_pair(deep, pad) else { assert false; return }
+    assert c5.nx == SCALE && c5.ny == 0 && c5.depth == fx_from_int(10)
+}
+
+test "broad-phase SpatialGrid matches brute-force overlap oracle across cell boundaries" {
+    let bodies: Vec<Body> = []
+    let x: i32 = 10
+    for i in 1..=24u32 {
+        let bx = (i.to_i32() * 29) % 300
+        let by = (i.to_i32() * 47) % 240
+        let kind = if i % 4 == 0 { BodyKind.Static } else { BodyKind.Dynamic }
+        bodies.push(make_box(i, kind, bx, by, 18, 14))
+        x += 1
+    }
+    let grid = SpatialGrid.build(0, 0, fx_from_int(48), 10, 8, bodies.view_of())
+    let grid_pairs = grid.candidate_pairs(bodies.view_of())
+
+    // Independent O(n^2) brute-force oracle.
+    let brute: Vec<(u64, u64)> = []
+    for i in 0..bodies.len() {
+        for j in (i + 1)..bodies.len() {
+            let a = bodies[i]
+            let b = bodies[j]
+            if a.kind == .Static && b.kind == .Static { continue }
+            if !a.layers_match(b) { continue }
+            if a.aabb().overlaps(b.aabb()) { brute.push((i, j)) }
+        }
+    }
+    assert grid_pairs.len() == brute.len()
+    for k in 0..brute.len() {
+        assert grid_pairs[k].0 == brute[k].0 && grid_pairs[k].1 == brute[k].1
+    }
+
+    // Verify query_aabb matches brute-force entity filter.
+    let area = Aabb { min_x: fx_from_int(40), min_y: fx_from_int(40), max_x: fx_from_int(160), max_y: fx_from_int(150) }
+    let q = grid.query_aabb(bodies.view_of(), area)
+    let expected: Vec<u32> = []
+    for b in bodies {
+        if b.aabb().overlaps(area) { expected.push(b.entity) }
+    }
+    assert q.len() == expected.len()
+    for k in 0..q.len() { assert q[k] == expected[k] }
+}
+
+test "triggers emit Enter, Stay, Exit and respect layer masks" {
+    let pw = PhysicsWorld.new(Vec2.zero(), 0, 0, fx_from_int(64), 8, 8)
+    let sensor = make_box(1, .Trigger, 100, 100, 20, 20)
+    let mover = make_circle(2, .Dynamic, 60, 100, 8)
+    mover.vel = Vec2 { x: fx_from_int(20), y: 0 }
+    pw.upsert(sensor)?
+    pw.upsert(mover)?
+
+    // Tick 1: x=80 -> touches [80..120] with r=8 -> overlaps -> Enter!
+    let r1 = pw.step(SCALE, 1)?
+    assert r1.triggers.len() == 1 && r1.triggers[0] == TriggerEvent { a: 1, b: 2, phase: .Enter }
+    // Tick 2: x=100 -> still inside -> Stay!
+    let r2 = pw.step(SCALE, 1)?
+    assert r2.triggers.len() == 1 && r2.triggers[0] == TriggerEvent { a: 1, b: 2, phase: .Stay }
+    // Tick 3: x=120 -> still overlapping [80..120] with r=8 -> Stay!
+    let r3 = pw.step(SCALE, 1)?
+    assert r3.triggers.len() == 1 && r3.triggers[0] == TriggerEvent { a: 1, b: 2, phase: .Stay }
+    // Tick 4: x=140 -> clear of box -> Exit!
+    let r4 = pw.step(SCALE, 1)?
+    assert r4.triggers.len() == 1 && r4.triggers[0] == TriggerEvent { a: 1, b: 2, phase: .Exit }
+    // Tick 5: no longer overlapping -> empty.
+    let r5 = pw.step(SCALE, 1)?
+    assert r5.triggers.is_empty()
+}
+
+test "elastic wall bounce, substepping anti-tunneling and grounded gravity resolution" {
+    // Elastic bounce off static wall with substepping.
+    let pw = PhysicsWorld.new(Vec2.zero(), 0, 0, fx_from_int(64), 8, 8)
+    let ball = make_circle(1, .Dynamic, 85, 100, 8)
+    ball.vel = Vec2 { x: fx_from_int(24), y: 0 }
+    let wall = make_box(2, .Static, 104, 100, 4, 100) // wall X is [100..108]
+    pw.upsert(ball)?
+    pw.upsert(wall)?
+    let res = pw.step(SCALE, 4)?
+    assert res.contacts.len() == 1
+    assert pw.bodies[0].vel.x == fx_from_int(-24)
+    assert pw.bodies[0].pos.x < fx_from_int(100)
+
+    // Gravity + inelastic landing sets grounded = true.
+    let gw = PhysicsWorld.new(Vec2 { x: 0, y: fx_from_int(2) }, 0, 0, fx_from_int(64), 8, 8)
+    let player = make_box(1, .Dynamic, 100, 86, 10, 12)
+    player.restitution = 0
+    player.gravity_scale = SCALE
+    let floor = make_box(2, .Static, 100, 110, 100, 10) // floor top is y=100
+    gw.upsert(player)?
+    gw.upsert(floor)?
+    for _ in 0..5 { let _ = gw.step(SCALE, 2)? }
+    assert gw.bodies[0].grounded
+    assert fx_abs(gw.bodies[0].pos.y - fx_from_int(88)) <= SCALE
+}
+
+test "deterministic A* pathfinding routes around walls and Bresenham LOS matches obstacles" {
+    // 6x5 grid with a vertical wall blocking x=2 except at y=4.
+    let cells: Vec<u8> = [
+        0, 0, 1, 0, 0, 0,
+        0, 0, 1, 0, 1, 0,
+        0, 0, 1, 0, 1, 0,
+        0, 0, 1, 0, 1, 0,
+        0, 0, 0, 0, 0, 0,
+    ]
+    let map = GridMap { width: 6, height: 5, cells: move cells }
+    let path = find_path(map, GridPos { x: 0, y: 0 }, GridPos { x: 5, y: 0 })?
+    assert !path.is_empty()
+    assert path[0] == GridPos { x: 0, y: 0 }
+    assert path[path.len() - 1] == GridPos { x: 5, y: 0 }
+    // Verify every step is walkable and Manhattan-adjacent.
+    for i in 0..path.len() {
+        assert !map.blocked(path[i].x, path[i].y)
+        if i > 0 {
+            let d = manhattan(path[i - 1].x, path[i - 1].y, path[i].x, path[i].y)
+            assert d == 1
+        }
+    }
+    // Shortest path must go down to y=4, right to x=5, and up to y=0: length 4 + 5 + 4 + 1 = 14 cells.
+    assert path.len() == 14
+    // Determinism: repeating yields identical path.
+    let path2 = find_path(map, GridPos { x: 0, y: 0 }, GridPos { x: 5, y: 0 })?
+    assert path.len() == path2.len()
+    for i in 0..path.len() { assert path[i] == path2[i] }
+
+    // Line of sight blocked across wall, clear along bottom corridor.
+    assert !line_of_sight(map, GridPos { x: 0, y: 0 }, GridPos { x: 5, y: 0 })?
+    assert line_of_sight(map, GridPos { x: 0, y: 4 }, GridPos { x: 5, y: 4 })?
+
+    // Seal bottom corridor -> unreachable returns empty path.
+    map.cells[4u64 * 6 + 2] = 1
+    assert find_path(map, GridPos { x: 0, y: 0 }, GridPos { x: 5, y: 0 })?.is_empty()
+}
+
+test "PhysicsWorld canonical encode/decode round-trip and malformed input refusal" {
+    let pw = PhysicsWorld.new(Vec2 { x: 0, y: fx_from_int(1) }, 0, 0, fx_from_int(64), 10, 8)
+    pw.upsert(make_box(1, .Static, 100, 200, 100, 10))?
+    pw.upsert(make_circle(2, .Dynamic, 100, 150, 8))?
+    let bytes = pw.encode()
+    let decoded = PhysicsWorld.decode(bytes)?
+    assert std.slice.eq(decoded.encode().view_of(), bytes.view_of())
+
+    // Trailing byte must fail cleanly.
+    let bad = bytes.clone()
+    bad.push(0)
+    let refused = try { let _ = PhysicsWorld.decode(bad)?; false } catch { world.codec.Reject { why } => why == .Trailing }
+    assert refused
+}

@@ -1,0 +1,210 @@
+namespace world.room_play
+
+// Ann 2 and bob 3 race. Bob also operates. `ready` is the chain from the chain tests.
+
+priv fn sd(name: str) -> world.codec.Digest { world.chain.seed(name) }
+priv fn key(name: str) -> world.codec.Digest { world.codec.public(sd(name)) }
+
+priv fn send(name: str, d: Draft) -> Vec<u8> {
+    let m = d.message.clone()
+    m.push_bytes(world.codec.sign(sd(name), d.digest).b)
+    m
+}
+
+priv fn why(s: Session, m: Vec<u8>) -> Option<world.codec.Why> {
+    try {
+        // Each message meets a session that went through its encoding, as it does in a host.
+        let t = Session.decode(s.encode())?
+        t.receive(m, [])?
+        .None
+    } catch { world.codec.Reject { why } => .Some(why) }
+}
+
+priv fn block(mut w: world.ecs.World, tx: Vec<u8>) fails { world.codec.Reject } {
+    world.chain.frame(mut w, world.chain.id(), world.chain.height(w)? + 1, [tx.clone()])?
+}
+
+priv fn opened() -> (world.ecs.World, Session) fails { world.codec.Reject } {
+    let w = world.chain.ready()?
+    let course = world.race.sample()
+    let o = draft(w, world.chain.id(), 0, 3, [2, 3], course, sd("salt 1"), 100, [])?
+    let sigs: Vec<world.codec.Sig> = []
+    for name in ["a", "b"] {
+        let c = consent(w, world.chain.id(), o.terms, course, sd("salt 1"), o.state, key(name))?
+        assert c.serial == 0 && c.index == sigs.len().to_u32() && c.fresh
+        sigs.push(world.codec.sign(sd(name), c.digest))
+    }
+    block(mut w, world.rooms.terms_tx(o.terms, [0, 0], sigs)?)?
+    let .Some(e) = world.rooms.find(w, o.terms.digest()) else { fail world.codec.Reject { why: .NoChannel } }
+    let s = start(w, e, course, sd("salt 1"), o.state)?
+    (move w, move s)
+}
+
+/// One full round: ann moves, bob steps, both sign.
+priv fn round(mut s: Session, dir: u8) fails { world.codec.Reject } {
+    s.receive(send("a", s.input(key("a"), [dir])?), [])?
+    s.receive(send("b", s.step(key("b"), [])?), [])?
+    assert !s.agreed()
+    s.receive(send("a", s.ack(key("a"), false)?), [])?
+    s.receive(send("b", s.ack(key("b"), false)?), [])?
+    assert s.agreed()
+}
+
+test "a round is input, step and acks, and the proof is what the chain takes" {
+    let (w, s) = opened()?
+    round(mut s, world.rules.STAY)?
+    round(mut s, world.rules.DOWN)?
+    assert s.seq == 2
+    block(mut w, s.check_tx()?)?
+    let x = world.rooms.room_of(w, s.room)?
+    assert x.seq == 2 && x.commit == s.head()
+    s.sync(w)?
+    let stale = try { let _ = s.check_tx()?; false } catch { world.codec.Reject { why } => why == .StaleOpen }
+    assert stale
+}
+
+test "inputs bind their seat, state and round" {
+    let (_, s) = opened()?
+    let right = send("a", s.input(key("a"), [world.rules.RIGHT])?)
+    assert why(s, right) is .None
+    assert why(s, send("b", s.input(key("a"), [4])?)) is .Some(.BadSignature)
+    assert why(s, send("a", s.input(key("a"), [4])?)) is .None
+    let refused = try { let _ = s.input(key("a"), [5])?; false } catch { world.codec.Reject { why } => why == .BadInput }
+    assert refused
+    s.receive(right, [])?
+    assert why(s, right) is .None
+    assert why(s, send("a", s.input(key("a"), [world.rules.DOWN])?)) is .Some(.BadInput)
+    round(mut s, world.rules.RIGHT)?
+    assert why(s, right) is .Some(.BadTick)
+}
+
+test "an operator cannot forge an input, a result or a second history" {
+    let (w, s) = opened()?
+    let idle = send("b", s.step(key("b"), [])?)
+    let forged = s.clone()
+    // An input ann never signed.
+    forged.queue.push(Input { seat: 0, data: [world.rules.DOWN], sig: world.codec.Sig.zero() })
+    assert why(s, send("b", forged.step(key("b"), [])?)) is .Some(.BadInput)
+    // A commitment the rules do not reach.
+    let wrong = header(STEP, s)
+    let lie = sd("lie")
+    wrong.push_bytes(lie.b)
+    wrong.push_u32_le(0)
+    let none: Vec<Input> = []
+    wrong.push_bytes(world.codec.sign(sd("b"), step_digest(s, none, lie)).b)
+    assert why(s, wrong) is .Some(.Diverged)
+    assert why(s, send("a", s.step(key("b"), [])?)) is .Some(.BadSignature)
+    // Two valid steps from one state split the members. Neither side can then collect every
+    // signature, and neither side takes another step without them.
+    let other = s.clone()
+    other.receive(send("a", other.input(key("a"), [world.rules.DOWN])?), [])?
+    other.receive(send("b", other.step(key("b"), [])?), [])?
+    let mine = s.clone()
+    mine.receive(idle, [])?
+    assert why(mine, send("b", other.ack(key("b"), false)?)) is .Some(.BadSignature)
+    let stuck = try { let _ = mine.step(key("b"), [])?; false } catch { world.codec.Reject { why } => why == .NotFinished }
+    assert stuck
+    let recovered = Session.decode(mine.encode())?
+    let salt = sd("new operator")
+    let o = recovered.turn(w, world.chain.id(), 2, [2, 3], salt, 100, [])?
+    assert o.terms.seq == s.seq && std.slice.eq(o.state, s.state)
+    let a = recovered.consent(w, world.chain.id(), o.terms, salt, o.state, key("a"), [])?
+    let b = other.consent(w, world.chain.id(), o.terms, salt, o.state, key("b"), [])?
+    block(mut w, world.rooms.terms_tx(o.terms, [0, 0], [world.codec.sign(sd("a"), a.digest), world.codec.sign(sd("b"), b.digest)])?)?
+    let resumed = start(w, s.room, s.content, salt, o.state)?
+    assert resumed.row.operator == 2 && resumed.row.epoch == 2
+    resumed.receive(send("a", resumed.step(key("a"), [])?), [])?
+}
+
+test "closing is one-way, and one signature to close already stops play" {
+    let (w, s) = opened()?
+    round(mut s, 0)?
+    let next = send("b", s.step(key("b"), [])?)
+    s.receive(send("a", s.ack(key("a"), true)?), [])?
+    assert s.closing() && why(s, next) is .Some(.Forbidden)
+    // The checkpoint everyone signed is still there to record.
+    let open = w.clone()
+    block(mut open, s.check_tx()?)?
+    assert world.rooms.room_of(open, s.room)?.status == world.rooms.LIVE
+    s.receive(send("b", s.ack(key("b"), true)?), [])?
+    block(mut w, s.check_tx()?)?
+    let x = world.rooms.room_of(w, s.room)?
+    assert x.status == world.rooms.CLOSED && x.commit == s.head()
+}
+
+test "a member who missed an ack or lost its place resumes from a proof" {
+    let (_, s) = opened()?
+    let behind = s.clone()
+    round(mut s, 0)?
+    round(mut s, world.rules.DOWN)?
+    let proof = s.proof_message()?
+    behind.receive(proof, [])?
+    assert behind.seq == 2 && behind.agreed() && behind.head() == s.head()
+    let bent = proof.clone()
+    bent[14] = bent[14] ^ 1
+    assert why(s, bent) is .Some(.BadSignature)
+    round(mut s, 0)?
+    assert why(s, proof) is .Some(.BadTick)
+}
+
+test "a turn moves the state to a new roster and holds play until it lands or goes stale" {
+    let (w, s) = opened()?
+    block(mut w, world.chain.sign_tx(sd("c"), world.chain.id(), world.chain.JOIN, 0, world.chain.pad("cat")))?
+    round(mut s, 0)?
+    // Cat 6 replaces bob as a runner. Ann takes over as operator.
+    let salt = sd("salt 2")
+    let o = s.turn(w, world.chain.id(), 2, [2, 6], salt, 100, [])?
+    let same = try { let _ = s.turn(w, world.chain.id(), 2, [2, 6], sd("salt 1"), 100, [])?; false } catch { world.codec.Reject { why } => why == .Forbidden }
+    assert same
+    let quiet = s.clone()
+    let a = s.consent(w, world.chain.id(), o.terms, salt, o.state, key("a"), [])?
+    // Bob leaves, so nobody shows him the new state.
+    let b = quiet.consent(w, world.chain.id(), o.terms, world.codec.Digest.zero(), [], key("b"), [])?
+    let c = consent(w, world.chain.id(), o.terms, world.race.sample(), salt, o.state, key("c"))?
+    assert a.index == 0 && b.index == 1 && c.index == 2 && !c.fresh
+    let held = try { let _ = s.step(key("b"), [])?; false } catch { world.codec.Reject { why } => why == .Forbidden }
+    assert held && s.hold == o.terms.valid_until
+    // Stale terms release the hold.
+    let later = w.clone()
+    world.chain.frame(mut later, world.chain.id(), o.terms.valid_until, [])?
+    let freed = s.clone()
+    freed.sync(later)?
+    assert freed.hold == 0
+    // A state that does not follow from the old one is refused.
+    let bent = o.state.clone()
+    bent[12] = 2
+    let t = world.rooms.Terms { commit: commit(salt, 2, 1, bent), ..o.terms.clone() }
+    let off = try { let _ = s.consent(w, world.chain.id(), t, salt, bent, key("a"), [])?; false } catch { world.codec.Reject { why } => why == .Diverged }
+    assert off
+    let sigs: Vec<world.codec.Sig> = [world.codec.sign(sd("a"), a.digest), world.codec.sign(sd("b"), b.digest), world.codec.sign(sd("c"), c.digest)]
+    block(mut w, world.rooms.terms_tx(o.terms, [0, 0, 0], sigs)?)?
+    let turned = try { s.sync(w)?; false } catch { world.codec.Reject { why } => why == .StaleOpen }
+    assert turned
+    let n = start(w, s.room, world.race.sample(), salt, o.state)?
+    assert n.row.epoch == 2 && n.seq == 1 && n.agreed() && n.row.operator_key == key("a")
+    let old = send("a", s.ack(key("a"), false)?)
+    assert why(n, old) is .Some(.BadTick)
+}
+
+test "a lapsed race carries on in a new room without the member who vanished" {
+    let (w, s) = opened()?
+    round(mut s, world.rules.DOWN)?
+    block(mut w, world.chain.sign_tx(sd("c"), world.chain.id(), world.chain.JOIN, 0, world.chain.pad("cat")))?
+    let .Some(p) = s.proof else { fail world.codec.Reject { why: .NotFinished } }
+    let o = draft(w, world.chain.id(), 0, 2, [2, 6], s.content, sd("salt 3"), 100, p.state)?
+    let c = consent(w, world.chain.id(), o.terms, s.content, sd("salt 3"), o.state, key("c"))?
+    assert !c.fresh
+    let now = world.race.State.decode(world.race.Course.decode(s.content)?, [2, 6], o.state)?
+    let was = world.race.State.decode(world.race.Course.decode(s.content)?, [2, 3], p.state)?
+    assert now.tick == was.tick && now.runners[0].cell == was.runners[0].cell
+}
+
+test "same sequence proof cannot mark another private state agreed" {
+    let (_, a) = opened()?
+    let b = a.clone()
+    round(mut a, world.rules.STAY)?
+    b.receive(send("a", b.input(key("a"), [world.rules.DOWN])?), [])?
+    b.receive(send("b", b.step(key("b"), [])?), [])?
+    assert !b.agreed() && a.seq == b.seq && a.head() != b.head()
+    assert why(b, a.proof_message()?) is .Some(.Diverged)
+}

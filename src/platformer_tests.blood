@@ -1,0 +1,57 @@
+namespace world.platformer
+
+test "platformer gravity, grounded jump, A* drone, coin collection and winning run" {
+    schema().check(.Match)?
+    let st = PlatformerState.new(1)?
+    let r0 = st.scene.incremental_root()
+    assert r0 == st.scene.world.root()
+
+    // Player falls onto the floor and becomes grounded.
+    for _ in 0..10 { st.step(IN_IDLE)? }
+    let i1 = read_info(st.scene.world)?
+    assert i1.grounded == 1
+
+    // Jump launches player upward and clears grounded.
+    let y_ground = world.scene.get_i32(st.scene.world, T_TRANSFORM, E_PLAYER, 1)?
+    st.step(IN_JUMP)?
+    let y_air = world.scene.get_i32(st.scene.world, T_TRANSFORM, E_PLAYER, 1)?
+    assert y_air < y_ground
+
+    // Autopilot completes the level, collecting coins and reaching the goal flag deterministically.
+    let a = PlatformerState.new(1)?
+    let b = PlatformerState.new(1)?
+    let deltas: Vec<world.scene.SceneDelta> = []
+    let roots: Vec<world.codec.Digest> = [a.scene.incremental_root()]
+    for _ in 0..220 {
+        a.step(IN_AI)?
+        b.step(IN_AI)?
+        let ra = a.scene.incremental_root()
+        assert ra == a.scene.world.root()
+        assert ra == b.scene.incremental_root()
+        roots.push(ra)
+        deltas.push(world.scene.SceneDelta.decode(a.scene.delta.encode())?)
+    }
+    let fin = read_info(a.scene.world)?
+    assert fin.finished == 1 && fin.won == 1 && fin.score >= 2
+
+    // Encode/decode round-trip + backward delta undo (including respawning collected coins!).
+    let dec = PlatformerState.decode(a.encode())?
+    assert dec.scene.incremental_root() == roots[roots.len() - 1]
+    let k = deltas.len()
+    while k > 0 {
+        k -= 1
+        dec.scene.apply_backward(deltas[k])?
+        assert dec.scene.incremental_root() == roots[k]
+    }
+    assert read_info(dec.scene.world)?.score == 0
+}
+
+test "a patrol contact costs one life and resets the player" {
+    let st = PlatformerState.new(1)?
+    st.scene.enter(S_STEP)
+    st.scene.put_i32s(T_TRANSFORM, E_PLAYER, [world.physics.fx_from_int(368), world.physics.fx_from_int(80)])?
+    st.step(IN_IDLE)?
+    assert read_info(st.scene.world)?.deaths == 1
+    assert world.scene.get_i32(st.scene.world, T_TRANSFORM, E_PLAYER, 0)? == world.physics.fx_from_int(48)
+    assert world.scene.get_i32(st.scene.world, T_TRANSFORM, E_PLAYER, 1)? == world.physics.fx_from_int(260)
+}

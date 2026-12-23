@@ -1,0 +1,453 @@
+/// Rooms: persistent state channels for two to eight members. The chain holds the roster, the
+/// operator, a sequence number and one 32-byte commitment. It never sees the state behind it.
+///
+/// Every change needs every sitting member's signature. The operator orders play and relays
+/// messages, but signs nothing the chain acts on, so replacing it needs only the members. Without
+/// their cooperation a room keeps its last checkpoint until its deadline and then disappears.
+///
+/// A room moves no credits, scores or bonds. It cannot touch the two-seat protocol, whose seats
+/// and leases live in other tables.
+namespace world.rooms
+
+pub const MAX_MEMBERS: u64 = 8
+/// Over the whole chain. A node snapshot holds one world per unfinalized block, so the table
+/// must stay small.
+pub const MAX_ROOMS: u64 = 16
+/// Live rooms one account may be a member of.
+pub const MAX_JOINED: u64 = 4
+pub const MAX_TERM: u32 = 7_200 // blocks: one hour at 500 ms
+/// How long a closed room stays readable. Its opening must go stale first, or it could open again.
+pub const GRACE: u32 = 61
+
+// Room status.
+pub const LIVE: u32 = 0
+pub const CLOSED: u32 = 1
+
+@derive(Copy)
+pub struct Member {
+    pub account: u32
+    /// The key that signs for this member: its root, or the access key it joined with.
+    pub key: world.codec.Digest
+}
+
+pub struct Room {
+    /// The digest of the terms that opened it. It covers the chain, so every signature below does.
+    pub id: world.codec.Digest
+    /// Commits to the state at `seq`. See `world.room_play.commit`.
+    pub commit: world.codec.Digest
+    /// The hash of the rules' content, as in a content row.
+    pub game: world.codec.Digest
+    /// The room this one is nested in, or 0.
+    pub parent: u32
+    pub operator: u32
+    pub operator_key: world.codec.Digest
+    /// Counts rosters, from 1.
+    pub epoch: u32
+    pub seq: u32
+    /// Blocks that each accepted signature round adds from its own height.
+    pub term: u32
+    pub deadline: u32
+    pub status: u32
+    /// Ascending by account.
+    pub members: Vec<Member>
+}
+
+pub fn Room.encode(x: Room) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_bytes(x.id.b)
+    d.push_bytes(x.commit.b)
+    d.push_bytes(x.game.b)
+    d.push_bytes(x.operator_key.b)
+    for n in [x.parent, x.operator, x.epoch, x.seq, x.term, x.deadline, x.status, x.members.len().to_u32()] { d.push_u32_le(n) }
+    for i in 0..MAX_MEMBERS {
+        let m = if i < x.members.len() { x.members[i] } else { Member { account: 0, key: world.codec.Digest.zero() } }
+        d.push_u32_le(m.account)
+        d.push_bytes(m.key.b)
+    }
+    d
+}
+
+pub fn Room.decode(d: [u8]) -> Room fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(d)
+    let id = world.codec.digest(mut r)?
+    let commit = world.codec.digest(mut r)?
+    let game = world.codec.digest(mut r)?
+    let operator_key = world.codec.digest(mut r)?
+    let parent = world.codec.u32(mut r)?
+    let operator = world.codec.u32(mut r)?
+    let epoch = world.codec.u32(mut r)?
+    let seq = world.codec.u32(mut r)?
+    let term = world.codec.u32(mut r)?
+    let deadline = world.codec.u32(mut r)?
+    let status = world.codec.u32(mut r)?
+    let n = world.codec.count(mut r, MAX_MEMBERS)?
+    let members: Vec<Member> = []
+    for i in 0..MAX_MEMBERS {
+        let account = world.codec.u32(mut r)?
+        let key = world.codec.digest(mut r)?
+        if i < n {
+            members.push(Member { account, key })
+        } else if account != 0 || key != world.codec.Digest.zero() {
+            fail world.codec.Reject { why: .BadTag }
+        }
+    }
+    world.codec.done(r)?
+    if status > CLOSED { fail world.codec.Reject { why: .BadTag } }
+    Room { id, commit, game, parent, operator, operator_key, epoch, seq, term, deadline, status, members: move members }
+}
+
+/// The member's position in signing order.
+pub fn Room.seat_of(x: Room, account: u32) -> Option<u64> {
+    for i in 0..x.members.len() {
+        if x.members[i].account == account { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Room.accounts(x: Room) -> Vec<u32> { [m.account for m in x.members] }
+
+pub fn room_of(w: world.ecs.World, e: u32) -> Room fails { world.codec.Reject } {
+    if !w.has(world.schema.ROOM, e) { fail world.codec.Reject { why: .NoChannel } }
+    Room.decode(w.row(world.schema.ROOM, e)?)?
+}
+
+pub fn live(w: world.ecs.World, e: u32) -> Room fails { world.codec.Reject } {
+    let x = room_of(w, e)?
+    if x.status != LIVE { fail world.codec.Reject { why: .NoChannel } }
+    x
+}
+
+/// The room that `id` opened.
+pub fn find(w: world.ecs.World, id: world.codec.Digest) -> Option<u32> {
+    for e in w.each(world.schema.ROOM) {
+        if (room_of(w, e) ?? continue).id == id { return .Some(e) }
+    }
+    .None
+}
+
+/// What a roster agrees to: an opening, or the next epoch of a live room.
+pub struct Terms {
+    pub chain: world.codec.Digest
+    /// The live room, or 0 to open one.
+    pub room: u32
+    /// The live room's id, or zero to open one.
+    pub id: world.codec.Digest
+    /// The epoch these terms begin. An opening begins epoch 1.
+    pub epoch: u32
+    pub seq: u32
+    pub parent: u32
+    pub operator: u32
+    pub members: Vec<u32>
+    pub game: world.codec.Digest
+    pub commit: world.codec.Digest
+    pub term: u32
+    pub valid_until: u32
+}
+
+pub fn Terms.encode(t: Terms) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_bytes(t.chain.b)
+    d.push_u32_le(t.room)
+    d.push_bytes(t.id.b)
+    for n in [t.epoch, t.seq, t.parent, t.operator, t.members.len().to_u32()] { d.push_u32_le(n) }
+    for m in t.members { d.push_u32_le(m) }
+    d.push_bytes(t.game.b)
+    d.push_bytes(t.commit.b)
+    d.push_u32_le(t.term)
+    d.push_u32_le(t.valid_until)
+    d
+}
+
+pub fn Terms.read(mut r: std.bytes.Reader) -> Terms fails { world.codec.Reject } {
+    let chain = world.codec.digest(mut r)?
+    let room = world.codec.u32(mut r)?
+    let id = world.codec.digest(mut r)?
+    let epoch = world.codec.u32(mut r)?
+    let seq = world.codec.u32(mut r)?
+    let parent = world.codec.u32(mut r)?
+    let operator = world.codec.u32(mut r)?
+    let members = read_members(mut r)?
+    let game = world.codec.digest(mut r)?
+    let commit = world.codec.digest(mut r)?
+    let term = world.codec.u32(mut r)?
+    let valid_until = world.codec.u32(mut r)?
+    Terms { chain, room, id, epoch, seq, parent, operator, members: move members, game, commit, term, valid_until }
+}
+
+/// What everyone in the terms signs. For an opening this is also the room's id.
+pub fn Terms.digest(t: Terms) -> world.codec.Digest { world.codec.hash("wc/room-terms", t.encode()) }
+
+/// What every member signs over a state. `last` closes the room.
+pub fn check_digest(id: world.codec.Digest, epoch: u32, seq: u32, commit: world.codec.Digest, last: bool) -> world.codec.Digest {
+    let d: Vec<u8> = []
+    d.push_bytes(id.b)
+    d.push_u32_le(epoch)
+    d.push_u32_le(seq)
+    d.push_bytes(commit.b)
+    d.push(if last { 1 } else { 0 })
+    world.codec.hash("wc/room-check", d)
+}
+
+/// Every account whose signature the terms need, in signing order: the sitting members, then
+/// newcomers, then an operator who is neither. An operator who only stays in place signs nothing.
+pub fn signers(t: Terms, now: Option<Room>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let kept: u32 = 0
+    if now is .Some(x) {
+        out = x.accounts()
+        kept = x.operator
+    }
+    for m in t.members {
+        if !out.contains(m) { out.push(m) }
+    }
+    if t.operator != kept && !out.contains(t.operator) { out.push(t.operator) }
+    out
+}
+
+fn within(xs: Vec<u32>, all: Vec<u32>) -> bool {
+    for x in xs {
+        if !all.contains(x) { return false }
+    }
+    true
+}
+
+/// The height at which a room signed now lapses. A child never outlives its parent.
+pub fn deadline(w: world.ecs.World, parent: u32, term: u32) -> u32 fails { world.codec.Reject } {
+    let end = world.chain.height(w)?.checked_add(term) ?? fail world.codec.Reject { why: .OutOfBounds }
+    if parent == 0 { return end }
+    let cap = live(w, parent)?.deadline
+    if cap < end { cap } else { end }
+}
+
+/// Renewing never shortens a room, so a parent cannot drop below its children.
+fn later(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+
+/// Checks terms against chain state, without signatures, and returns the room they change.
+/// Members run this before they sign.
+pub fn check_terms(w: world.ecs.World, chain: world.codec.Digest, t: Terms) -> Option<Room> fails { world.codec.Reject } {
+    if t.chain != chain { fail world.codec.Reject { why: .WrongChain } }
+    let now = world.chain.height(w)?
+    if t.valid_until < now || t.valid_until - now > world.chain.OPEN_WINDOW { fail world.codec.Reject { why: .StaleOpen } }
+    if t.term == 0 || t.term > MAX_TERM { fail world.codec.Reject { why: .OutOfBounds } }
+    for m in t.members {
+        if !w.has(world.schema.IDENTITY, m) { fail world.codec.Reject { why: .NoPlayer } }
+    }
+    if !w.has(world.schema.IDENTITY, t.operator) { fail world.codec.Reject { why: .NoPlayer } }
+    if t.parent != 0 {
+        let p = live(w, t.parent)?
+        if p.parent != 0 { fail world.codec.Reject { why: .Forbidden } }
+        if !within(t.members, p.accounts()) { fail world.codec.Reject { why: .NotMine } }
+    }
+    let before: Option<Room> = .None
+    let sitting: Vec<u32> = []
+    if t.room == 0 {
+        if t.id != world.codec.Digest.zero() || t.epoch != 1 || t.seq != 0 { fail world.codec.Reject { why: .BadTag } }
+        if find(w, t.digest()) is .Some(_) { fail world.codec.Reject { why: .Taken } }
+        if w.each(world.schema.ROOM).len() >= MAX_ROOMS { fail world.codec.Reject { why: .Full } }
+        // The room must outlast its opening. Otherwise a lapsed room could be opened again.
+        if deadline(w, t.parent, t.term)? <= t.valid_until { fail world.codec.Reject { why: .StaleOpen } }
+    } else {
+        let x = live(w, t.room)?
+        let next = x.epoch.checked_add(1) ?? fail world.codec.Reject { why: .OutOfBounds }
+        if t.id != x.id { fail world.codec.Reject { why: .NoChannel } }
+        if t.epoch != next || t.seq < x.seq { fail world.codec.Reject { why: .StaleOpen } }
+        if t.parent != x.parent || t.game != x.game { fail world.codec.Reject { why: .BadTag } }
+        // Nobody leaves a room while they still sit in one of its children.
+        for e in w.each(world.schema.ROOM) {
+            let c = room_of(w, e)?
+            if c.parent == t.room && c.status == LIVE && !within(c.accounts(), t.members) { fail world.codec.Reject { why: .NotFinished } }
+        }
+        sitting = x.accounts()
+        before = .Some(move x)
+    }
+    for m in t.members {
+        if !sitting.contains(m) && joined(w, m)? >= MAX_JOINED { fail world.codec.Reject { why: .Seated } }
+    }
+    before
+}
+
+fn joined(w: world.ecs.World, account: u32) -> u64 fails { world.codec.Reject } {
+    let n: u64 = 0
+    for e in w.each(world.schema.ROOM) {
+        let x = room_of(w, e)?
+        if x.status == LIVE && x.seat_of(account) is .Some(_) { n += 1 }
+    }
+    n
+}
+
+/// A sitting member signs with the key it joined with. Its root always works too, so losing or
+/// revoking an access key never costs an account its place.
+fn signed(w: world.ecs.World, m: Member, digest: world.codec.Digest, sig: world.codec.Sig) -> bool fails { world.codec.Reject } {
+    world.codec.verify(m.key, digest, sig) || world.codec.verify(world.chain.key_of(w, m.account)?, digest, sig)
+}
+
+// A pinned key can finish its term, but cannot extend authority beyond revocation.
+fn renewable(w: world.ecs.World, m: Member) -> bool fails { world.codec.Reject } {
+    if m.key == world.chain.key_of(w, m.account)? { return true }
+    let .Some(e) = world.wallet.by_key(w, m.key) else { return false }
+    let g = world.wallet.grant_of(w, e)?
+    g.account == m.account && g.expires > world.chain.height(w)? && (g.scopes & world.wallet.CAN_PLAY) != 0
+}
+
+/// Opens a room or begins its next epoch. Body: the terms, then a grant serial and a signature
+/// for each of `signers`. Serial 0 is a root or a sitting member. `delegated` must say whether
+/// any serial is not 0, so one agreement has one encoding.
+pub fn convene(mut w: world.ecs.World, chain: world.codec.Digest, body: [u8], delegated: bool) fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(body)
+    let t = Terms.read(mut r)?
+    let before = check_terms(w, chain, t)?
+    let digest = t.digest()
+    let keys: Vec<Member> = []
+    let charges: Vec<(u32, u32)> = []
+    for account in signers(t, before) {
+        let serial = world.codec.u32(mut r)?
+        let sig = world.codec.sig(mut r)?
+        let sitting: Option<Member> = .None
+        if before is .Some(x) {
+            if x.seat_of(account) is .Some(i) { sitting = .Some(x.members[i]) }
+        }
+        if sitting is .Some(m) {
+            if serial != 0 { fail world.codec.Reject { why: .BadTag } }
+            let root = world.chain.key_of(w, account)?
+            if world.codec.verify(root, digest, sig) {
+                keys.push(Member { account, key: root })
+            } else {
+                if !world.codec.verify(m.key, digest, sig) { fail world.codec.Reject { why: .BadSignature } }
+                if !renewable(w, m)? { fail world.codec.Reject { why: .NoGrant } }
+                keys.push(m)
+            }
+            continue
+        }
+        keys.push(Member { account, key: world.wallet.seat_signer(w, digest, account, serial, sig)? })
+        if serial != 0 { charges.push((account, serial)) }
+    }
+    world.codec.done(r)?
+    if delegated == charges.is_empty() { fail world.codec.Reject { why: .BadTag } }
+    let end = deadline(w, t.parent, t.term)?
+    let operator_key = world.codec.Digest.zero()
+    if before is .Some(x) {
+        end = later(end, x.deadline)
+        operator_key = x.operator_key
+    }
+    // An operator who had to sign is in `keys`. One who only stays keeps its key.
+    for k in keys {
+        if k.account == t.operator { operator_key = k.key }
+    }
+    let members: Vec<Member> = []
+    for account in t.members {
+        for k in keys {
+            if k.account == account { members.push(k) }
+        }
+    }
+    for (account, serial) in charges { world.wallet.charge_open(mut w, account, serial)? }
+    w.enter(world.schema.S_CONVENE)
+    let e = if t.room == 0 { w.spawn()? } else { t.room }
+    let id = if t.room == 0 { digest } else { t.id }
+    let x = Room { id, commit: t.commit, game: t.game, parent: t.parent, operator: t.operator, operator_key, epoch: t.epoch, seq: t.seq, term: t.term, deadline: end, status: LIVE, members: move members }
+    w.put(world.schema.ROOM, e, x.encode())?
+}
+
+/// The transaction for `convene`. One serial and signature per signer, in order.
+pub fn terms_tx(t: Terms, serials: Vec<u32>, sigs: Vec<world.codec.Sig>) -> Vec<u8> fails { world.codec.Reject } {
+    if serials.len() != sigs.len() { fail world.codec.Reject { why: .BadSignature } }
+    let body = t.encode()
+    let delegated = false
+    for i in 0..sigs.len() {
+        body.push_u32_le(serials[i])
+        body.push_bytes(sigs[i].b)
+        if serials[i] != 0 { delegated = true }
+    }
+    world.chain.witness_tx(if delegated { world.chain.ROOM_TERMS | world.chain.DELEGATED } else { world.chain.ROOM_TERMS }, body)
+}
+
+/// Records a state that every member signed and renews the deadline, or closes the room.
+/// Body: room, epoch, sequence, commitment, last, then a signature per member.
+pub fn record(mut w: world.ecs.World, body: [u8]) fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(body)
+    let e = world.codec.u32(mut r)?
+    let epoch = world.codec.u32(mut r)?
+    let seq = world.codec.u32(mut r)?
+    let commit = world.codec.digest(mut r)?
+    let flag = world.codec.u8(mut r)?
+    if flag > 1 { fail world.codec.Reject { why: .BadTag } }
+    let last = flag == 1
+    let x = live(w, e)?
+    if epoch != x.epoch || seq < x.seq || seq == x.seq && !last { fail world.codec.Reject { why: .StaleOpen } }
+    // The chain already holds the state at this sequence number. Closing cannot replace it.
+    if seq == x.seq && commit != x.commit { fail world.codec.Reject { why: .Diverged } }
+    let digest = check_digest(x.id, epoch, seq, commit, last)
+    let extend = true
+    for m in x.members {
+        if !last && !renewable(w, m)? { extend = false }
+        if !signed(w, m, digest, world.codec.sig(mut r)?)? { fail world.codec.Reject { why: .BadSignature } }
+    }
+    world.codec.done(r)?
+    if last {
+        for c in w.each(world.schema.ROOM) {
+            let child = room_of(w, c)?
+            if child.parent == e && child.status == LIVE { fail world.codec.Reject { why: .NotFinished } }
+        }
+        x.status = CLOSED
+        x.deadline = world.chain.height(w)?.checked_add(GRACE) ?? fail world.codec.Reject { why: .OutOfBounds }
+    } else if extend {
+        x.deadline = later(deadline(w, x.parent, x.term)?, x.deadline)
+    }
+    x.seq = seq
+    x.commit = commit
+    w.enter(world.schema.S_CHECKPOINT)
+    w.put(world.schema.ROOM, e, x.encode())?
+}
+
+pub fn check_tx(e: u32, epoch: u32, seq: u32, commit: world.codec.Digest, last: bool, sigs: Vec<world.codec.Sig>) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u32_le(e)
+    d.push_u32_le(epoch)
+    d.push_u32_le(seq)
+    d.push_bytes(commit.b)
+    d.push(if last { 1 } else { 0 })
+    for s in sigs { d.push_bytes(s.b) }
+    world.chain.witness_tx(world.chain.ROOM_CHECK, d)
+}
+
+/// Whether a frame at `height` removes any room.
+pub fn any_due(w: world.ecs.World, height: u32) -> bool fails { world.codec.Reject } {
+    for e in w.each(world.schema.ROOM) {
+        if room_of(w, e)?.deadline <= height { return true }
+    }
+    false
+}
+
+/// Removes rooms at their deadline. Nothing else changes, because a room holds nothing else.
+pub fn lapse(mut w: world.ecs.World, height: u32) fails { world.codec.Reject } {
+    w.enter(world.schema.S_LAPSE)
+    for e in w.each(world.schema.ROOM) {
+        if room_of(w, e)?.deadline <= height { w.despawn(e)? }
+    }
+}
+
+/// Every room must have a sorted roster of players and, if nested, a live parent that contains it.
+pub fn check(w: world.ecs.World) fails { world.codec.Reject } {
+    for e in w.each(world.schema.ROOM) {
+        let x = room_of(w, e)?
+        if x.members.len() < 2 || x.epoch == 0 || !w.has(world.schema.IDENTITY, x.operator) { fail world.codec.Reject { why: .BadBlock } }
+        let prev: u32 = 0
+        for m in x.members {
+            if m.account <= prev || !w.has(world.schema.IDENTITY, m.account) { fail world.codec.Reject { why: .BadBlock } }
+            prev = m.account
+        }
+        if x.status != LIVE || x.parent == 0 { continue }
+        let p = room_of(w, x.parent)?
+        if p.status != LIVE || p.parent != 0 || p.deadline < x.deadline || !within(x.accounts(), p.accounts()) { fail world.codec.Reject { why: .BadBlock } }
+    }
+}
+
+pub fn read_members(mut r: std.bytes.Reader) -> Vec<u32> fails { world.codec.Reject } {
+    let members: Vec<u32> = []
+    for _ in 0..world.codec.count(mut r, MAX_MEMBERS)? {
+        let m = world.codec.u32(mut r)?
+        if members.len() > 0 && members[members.len() - 1] >= m { fail world.codec.Reject { why: .Unsorted } }
+        members.push(m)
+    }
+    if members.len() < 2 { fail world.codec.Reject { why: .NoPlayer } }
+    members
+}

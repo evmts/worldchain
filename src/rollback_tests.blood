@@ -1,0 +1,105 @@
+namespace world.rollback
+
+priv fn roundtrip(p: State) -> State fails { world.codec.Reject } { State.decode(p.encode())? }
+
+priv fn sign_pending(mut p: State, s: world.channel.Session, seed: world.codec.Digest) -> bool fails { world.codec.Reject } {
+    let action = p.request()
+    if action == 0 { return false }
+    let copy = s.clone()
+    p.signed(mut copy, s.run.n(), action, s.act(seed, p.seat, action)?)?
+}
+
+test "a late input rewinds eight predicted frames and the remote motion repeats" {
+    let hub = world.channel.sample()?
+    let seat = world.channel.sample()?
+    let a = world.channel.seed("a")
+    let b = world.channel.seed("b")
+    let p = State.new(seat, 0, 8)?
+    for _ in 0..8 { p.advance()? }
+    assert p.lead() == 8 && p.frames.len() == 9
+    hub.offer(1, 0, 3, hub.act(b, 1, 3)?)?
+    seat.commit(hub.tick(world.channel.seed("hub"))?)?
+    p.confirm(seat)?
+    assert !sign_pending(mut p, seat, a)?
+    assert p.rollbacks == 1 && p.replayed == 8 && p.max_depth == 8 && p.lead() == 7
+    let reference = seat.run.world.clone()
+    for i in 1..8u64 {
+        world.rules.step(mut reference, 0, 3)?
+        assert p.frames[i].world.root() == reference.root()
+    }
+    assert p.scrub(seat, 0)?.root() == world.channel.sample()?.run.world.root()
+    assert p.scrub(seat, 1)?.root() == seat.run.world.root()
+    assert p.scrub(seat, 8)?.root() == reference.root()
+}
+
+test "ordered local inputs acquire exactly one signature on each confirmed head" {
+    let hub = world.channel.sample()?
+    let seat = world.channel.sample()?
+    let a = world.channel.seed("a")
+    let p = State.new(seat, 0, 3)?
+    p.input(4)?
+    assert sign_pending(mut p, seat, a)?
+    p.input(4)?
+    assert !sign_pending(mut p, seat, a)?
+    p.input(2)?
+    assert !sign_pending(mut p, seat, a)?
+    p.input(3)?
+    assert !sign_pending(mut p, seat, a)?
+    p.input(1)?
+    assert !sign_pending(mut p, seat, a)?
+    assert p.lead() == 3 && p.pending.len() == 1 && p.drafts.len() == 2 && p.dropped == 1
+    p.advance()?
+    assert p.stalls == 1 && p.lead() == 3
+    let goal = p.scrub(seat, 3)?.root()
+    for i in 0..3u32 {
+        p = roundtrip(p)?
+        let o = p.pending[0]
+        assert o.base == i
+        hub.offer(0, o.base, o.action, o.sig)?
+        seat.commit(hub.tick(world.channel.seed("hub"))?)?
+        p.confirm(seat)?
+        let promoted = sign_pending(mut p, seat, a)?
+        assert promoted == (i < 2)
+    }
+    assert p.length() == 0 && p.rollbacks == 0 && p.lead() == 0
+    assert seat.run.world.root() == goal
+}
+
+test "a lost local action expires and the predictor agrees with signed replay at closure" {
+    let hub = world.channel.sample()?
+    let seat = world.channel.sample()?
+    let b = world.channel.seed("b")
+    let p = State.new(seat, 1, 8)?
+    p.input(3)?
+    assert sign_pending(mut p, seat, b)?
+    for i in 0..world.rules.TICKS {
+        for _ in 0..(i % 4) { p.advance()? }
+        if i % 3 == 0 {
+            let action = (1 + i % 4).to_u8()
+            hub.offer(0, i, action, hub.act(world.channel.seed("a"), 0, action)?)?
+        }
+        seat.commit(hub.tick(world.channel.seed("hub"))?)?
+        p.confirm(seat)?
+        assert !sign_pending(mut p, seat, b)?
+        assert p.frames[0].world.root() == seat.run.world.root()
+        assert p.lead() <= 8
+        if i == world.channel.LAG { assert p.dropped == 1 && p.pending.is_empty() }
+    }
+    assert p.closed && p.lead() == 0
+    p.advance()?
+    p.input(4)?
+    assert !sign_pending(mut p, seat, b)?
+    assert p.frames[0].world.root() == hub.run.world.root() && p.length() == 0
+}
+
+test "ignore stale confirmation and reject a damaged checkpoint" {
+    let seat = world.channel.sample()?
+    let p = State.new(seat, 1, 2)?
+    p.advance()?
+    let refused = try { p.confirm(seat)?; false } catch { world.codec.Reject { why } => why == .BadTick }
+    assert refused
+    let bytes = p.encode()
+    bytes[10] ^= 1
+    let rejected = try { let _ = State.decode(bytes)?; false } catch { world.codec.Reject { why } => why == .BadLog }
+    assert rejected
+}

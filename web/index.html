@@ -2,69 +2,68 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Worldchain · Gem Rush</title>
-<style>
-  :root {color-scheme:dark; font:15px/1.45 system-ui,sans-serif; color:#edf4ff; background:#0b101b; --mint:#72f1c0; --line:#29344a; --muted:#9aacc8}
-  * {box-sizing:border-box}
-  body {margin:0 auto; max-width:1032px; padding:0 24px 36px; font-variant-numeric:tabular-nums}
-  header,form,#controls,.caption {display:flex; align-items:center; gap:10px}
-  header {height:76px; border-bottom:1px solid var(--line); margin-bottom:24px}
-  h1,h2,p {margin:0}
-  h1 {font-size:21px;letter-spacing:-.7px}
-  header svg {color:var(--mint)}
-  header span,.tag,h2 {font:600 11px ui-monospace,monospace;text-transform:uppercase;letter-spacing:1.4px;color:var(--muted)}
-  header span {margin-left:auto; color:var(--mint)}
-  main {display:grid;grid-template-columns:minmax(0,1fr) 316px;gap:24px}
-  section,aside {min-width:0}
-  section,article {border:1px solid var(--line);border-radius:18px;background:#121a2a;padding:18px}
-  aside {display:flex; flex-direction:column; gap:14px}
-  h2 {margin-bottom:12px}
-  .caption {justify-content:space-between;margin-bottom:14px}
-  #mode {font-size:19px;font-weight:650}
-  canvas {width:100%;display:block;border-radius:10px;background:#182238;touch-action:none; outline:1px solid #394766}
-  button,input {font:inherit;color:inherit;min-width:0;background:#222f47;border:1px solid #3d4c68;border-radius:9px;padding:10px 13px;min-height:44px}
-  button {cursor:pointer;font-weight:600}
-  button:disabled {opacity:.5;cursor:default}
-  button:enabled:hover{filter:brightness(1.14)}
-  button:focus-visible,input:focus-visible,canvas:focus-visible {outline:3px solid #ffc951;outline-offset:3px}
-  #join button,#play {background:var(--mint);color:#0a2924;border-color:transparent}
-  input,#play {flex:1}
-  #status {color:#c9d6ec;margin-top:14px;min-height:1.5em}
-  table {width:100%;border-collapse:collapse}
-  td,th {text-align:right;padding:6px 0;overflow-wrap:anywhere}
-  th,td:first-child {color:var(--muted);font-size:13px}
-  td:first-child,th:first-child {text-align:left}
-  #players td:first-child {max-width:95px;font-size:14px;color:white}
-  #chain td:nth-child(2) {font:13px ui-monospace,monospace;color:var(--mint)}
-  tr+tr {border-top:1px solid #202c40}
-  #pad {display:flex;gap:8px;margin-top:12px}
-  #pad button {flex:1}
-  [hidden] {display:none!important}
-  @media(max-width:780px) {main {display:flex;flex-direction:column;gap:12px} aside {display:contents} #actions {order:-1} header {height:56px;margin-bottom:12px} body {padding:0 12px 28px} section,article {padding:14px} #pad {display:flex}}
-</style>
-<header>
-  <svg width="27" height="27" viewBox="0 0 28 28" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M14 0 28 8v12l-14 8L0 20V8zm0 4L5 9l9 5 9-5zm-2 13-8-5v6l8 5zm4 0v6l8-5v-6z"/></svg>
-  <h1>Worldchain</h1><span>Gem Rush</span>
-</header>
+<title>Worldchain Arcade</title>
+<link rel="stylesheet" href="/arcade.css">
+<header><nav>
+<button data-page="0" class="logo"><svg width="28" height="30" viewBox="0 0 28 30" aria-hidden="true"><path fill="#ff693c" d="M0 7 14 0 28 7 14 14Z"/><path fill="#cd411e" d="M0 9 13 16V30L0 23Z"/><path fill="#f25b2a" d="M15 16 28 9V23L15 30Z"/></svg>Worldchain</button>
+<div class="tabs"><button data-page="0">Play</button><button data-page="1">Create</button><button data-page="2">Network</button></div>
+<button id="search" title="Find games and actions">⌘ K</button>
+<button data-page="3" id="account">Wallet</button>
+</nav></header>
 <main>
-  <section>
-    <div class="caption"><strong id="mode">Lobby</strong><span class="tag" id="height"></span></div>
-    <canvas id="board" width="640" height="640" tabindex="0" aria-label="Game board. Use arrow keys or WASD to move."></canvas>
-    <p id="status" role="status">Connecting…</p>
-    <div id="pad" hidden>
-      <button aria-label="Left" data-move="3">←</button><button aria-label="Up" data-move="1">↑</button>
-      <button aria-label="Down" data-move="2">↓</button><button aria-label="Right" data-move="4">→</button>
-    </div>
-  </section>
-  <aside>
-    <article id="actions">
-      <form id="join" hidden><input id="name" maxlength="16" pattern="[!-~]+" placeholder="Name" required aria-label="Name"><button>Join</button></form>
-      <div id="controls" hidden><button id="play">Find match</button><button id="face">New avatar</button></div>
-    </article>
-    <article><h2>Players</h2><table id="players"></table></article>
-    <article><h2>Hub</h2><table id="hub"></table></article>
-    <article><h2>Chain</h2><table id="chain"></table></article>
-  </aside>
+<section id="library" hidden>
+<div class="line"><h1>Arcade</h1><button class="link" data-page="2"><i></i><span id="height">Syncing</span></button></div>
+<div id="hero">
+<div><small>Featured game</small><h2>Gem Rush</h2><p>Two players. One maze. Grab the most gems in 64 ticks.</p>
+<div class="row"><button class="primary" id="featured">Play online</button><button id="solo">Practice</button></div></div>
+<canvas width="940" height="584" id="art" aria-label="A floating maze with gems and two players"></canvas>
+</div>
+<div class="line"><h3>Games</h3><button data-page="1" class="link">＋ Create game</button></div>
+<div class="shelf" id="games"></div>
+<div id="spectate" hidden><h3>Live now</h3><div class="row" id="matches"></div></div>
+</section>
+<section id="create" hidden>
+<div class="line"><h1>Create game</h1><button id="import">Import WASM</button><input type="file" id="file" accept=".wasm" hidden></div>
+<div class="split">
+<div class="panel"><canvas id="editor" width="576" height="576" tabindex="0" aria-label="8 by 8 arena. Move with arrows, paint with space."></canvas>
+<div class="row" id="tools"></div></div>
+<aside><article><h3>Game rules</h3>
+<label>Template<select id="template"></select></label>
+<div id="fields"></div><p id="custom" hidden></p>
+<output id="validation"></output>
+<div class="row"><button id="preview">Playtest</button><button id="download">Export WASM</button></div></article>
+<article><h3>Release</h3><code id="digest"></code>
+<button id="deploy" class="primary">Deploy game</button><p id="receipt" role="status"></p><button id="dismiss" hidden>Stop waiting</button></article></aside>
+</div></section>
+<section id="network" hidden>
+<div class="line"><h1>Network</h1><button id="lobby">Open lobby</button></div>
+<div class="split"><article><h3>Connected network</h3><p id="origin"></p><code id="genesis"></code><table id="chain"></table>
+<form id="connect"><h3>Switch network</h3><label>Trusted hub URL<input id="url" type="url" required placeholder="http://127.0.0.1:7100"></label>
+<label>Expected chain ID<input id="pin" required pattern="[0-9a-f]{64}" placeholder="64 hex characters"></label>
+<p>Open the hub in a new tab. Only connect to a host you trust to serve the app.</p><button>Connect ↗</button></form>
+</article><aside><article><h3>Hub</h3><table id="hub"></table></article><article><h3>Network simulator</h3>
+<label>Incoming delay (ms)<input id="delay" type="number" min="0" max="5000" value="0"></label>
+<label>Drop every N ticks (0 disables)<input id="drop" type="number" min="0" max="1000" value="0"></label>
+<button id="apply">Apply to this client</button></article></aside></div></section>
+<section id="wallet" hidden><div class="line"><h1>Wallet</h1></div><div class="split" id="keys"></div></section>
+<section id="table" hidden>
+<div class="line"><h1 id="mode">Lobby</h1><button id="back">Back to games</button></div>
+<div class="split"><div class="panel">
+<canvas id="board" width="640" height="640" tabindex="0" aria-label="Game board. Use arrow keys or WASD to move."></canvas>
+<p id="status" role="status">Connecting…</p>
+<div id="pad" hidden><button aria-label="Left" data-move="3">←</button><button aria-label="Up" data-move="1">↑</button><button aria-label="Down" data-move="2">↓</button><button aria-label="Right" data-move="4">→</button></div></div>
+<aside><article id="release" hidden><h3 id="game-name"></h3><p id="game-rules"></p>
+<details><summary>Release details</summary><p id="publisher"></p><code id="game-hash"></code></details>
+<div class="row"><button id="practice-map">Practice</button><button id="remix">Remix</button></div></article>
+<article id="actions">
+<form id="join" hidden><input id="name" maxlength="16" pattern="[!-~]+" placeholder="Name" required aria-label="Name"><button>Join</button></form>
+<div class="row" id="controls" hidden><button class="primary" id="play">Find match</button><button id="face">New avatar</button><button id="leave" hidden>Leave queue</button></div>
+<button id="again" hidden>Play again</button></article>
+<article id="inspector" hidden><div class="line"><h3>Replay</h3><button class="link" id="resume">Live</button></div><label id="moment" for="tick"></label><input type="range" min="0" value="0" id="tick"><table id="metrics"></table></article>
+<article id="roster"><h3>Players</h3><table id="players"></table></article>
+</aside></div></section>
+<p id="notice" role="status">Connecting…</p>
+<dialog id="commands"><input type="search" placeholder="Find games and actions" aria-label="Search"><div></div></dialog>
 </main>
 <script type="module" src="/ui.mjs"></script>
 </html>

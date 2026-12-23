@@ -1,0 +1,121 @@
+namespace world.game
+
+/// Starts in opposite corners, four walls and four marks, unchanged by a half turn.
+fn sample_tiles() -> Vec<u8> {
+    [match i { 0 => 2, 63 => 3, 9 | 54 | 26 | 37 => 1, 5 | 58 | 28 | 35 => 4, _ => 0 } for i in 0..64u64]
+}
+
+fn sample_spec(options: world.spec.Options) -> world.spec.Spec {
+    world.spec.Spec { version: 1, name: std.slice.to_vec(b"Sixteen letters!"), tiles: sample_tiles(), options }
+}
+
+/// Every combination of rules, with the numbers that take the most bytes in half of them.
+fn all_options() -> Vec<world.spec.Options> {
+    let out: Vec<world.spec.Options> = []
+    for i in 0..864u64 {
+        let marks = (i / 9 % 3).to_u8()
+        let refill = (i / 27 % 2).to_u8()
+        if refill == 1 && marks != 0 { continue }
+        let meet = (i / 3 % 3).to_u8()
+        out.push(world.spec.Options {
+            motion: (i % 3).to_u8(), meet, marks, refill
+            points: if i / 432 == 0 { 1 } else { 5 }
+            rival: (i / 54 % 2).to_u8()
+            caught: if meet == world.spec.CHASE { 5 } else { 0 }
+            finale: (i / 108 % 2 * 32).to_u8()
+            target: (i / 216 % 2 * 99).to_u8()
+        })
+    }
+    out
+}
+
+test "every rule combination compiles to an admitted game that names its own options" {
+    let all = all_options()
+    assert all.len() == 576
+    for o in all {
+        let s = sample_spec(o)
+        assert s.faults().is_empty()
+        assert world.spec.Options.unpack(o.pack()) == o
+        let d = s.compile()
+        assert d.len() <= world.wasm.MAX_LEN && good_len(d.len())
+        let c = Cart.decode(d)?
+        assert c.tiles() == s.tiles && c.module.cost <= world.wasm.MAX_COST
+        if c.options is .Some(back) { assert back == o } else { assert false }
+    }
+}
+
+priv fn refused(d: [u8]) -> bool {
+    try { check(d)?; false } catch { world.codec.Reject { why } => why == .BadMap }
+}
+
+test "every truncation, extension and altered instruction is refused without a trap" {
+    let d = sample_spec(world.spec.Options.new()).compile()
+    check(d)?
+    for n in 0..d.len() { assert refused(d.view_of()[..n]) }
+    let long = d.clone()
+    long.push(0)
+    assert refused(long)
+    for i in (10 + d[9].to_u64())..d.len() {
+        for x in 0..=255u8 {
+            if x == d[i] { continue }
+            let bad = d.clone()
+            bad[i] = x
+            assert refused(bad)
+        }
+    }
+}
+
+test "a cell, a score and a mark outside the rules become legal ones" {
+    let c = Cart.decode(sample_spec(world.spec.Options.new()).compile())?
+    let wild = Board { tick: 9, p: std.u32.MAX, q: 64, s: std.u32.MAX, t: 5000, marks: std.u64.MAX }
+    let b = c.step(wild, 255, 255, std.u64.MAX)
+    assert b.tick == 10 && b.p < 64 && b.q < 64 && b.s <= MAX_SCORE && b.t <= MAX_SCORE
+    assert b.marks & c.walls == 0
+}
+
+test "any play of any rules keeps the board legal and the count of refilled marks" (seed: u64) {
+    let x = seed * 7919 + 1
+    for o in all_options() {
+        let c = Cart.decode(sample_spec(o).compile())?
+        let b = c.start()
+        for _ in 0..TICKS {
+            x = (x * 48271) % 2147483647
+            let next = c.step(b, (x % 5).to_u8(), (x / 5 % 5).to_u8(), x * 2654435761)
+            assert !has(c.walls, next.p) && !has(c.walls, next.q)
+            assert next.s >= b.s && next.t >= b.t
+            if o.meet == world.spec.BLOCK { assert next.p != next.q }
+            if o.refill == 1 || o.marks != world.spec.COLLECT { assert next.marks.popcount() == 4 }
+            if o.target > 0 && (b.s >= 99 || b.t >= 99) { assert Board { tick: b.tick, ..next } == b }
+            b = next
+        }
+    }
+}
+
+/// The parties and moves of the classic trace in `channel_tests.blood`, on another map.
+/// `test/games-chain.test.mjs` drives the WASM build through this and expects this head.
+pub const GOLDEN: str = "c3bf42a6e826d0693619e60bc478a65238d669876e130a7700ee4376f2b26f8d"
+
+test "native golden trace of a cartridge" {
+    let map = world.studio.templates()[1].compile()
+    let open = world.channel.Open {
+        chain: world.channel.seed("chain")
+        hub: 1
+        seats: [2, 3]
+        games: [0, 0]
+        map: 4
+        map_digest: world.codec.hash("wc/bytes", map)
+        valid_until: 9
+    }
+    let keys = [world.codec.public(world.channel.seed("a")), world.codec.public(world.channel.seed("b")), world.codec.public(world.channel.seed("hub"))]
+    let hub = world.channel.Session.new(move open, 5, keys, move map)?
+    let a = hub.clone()
+    let b = hub.clone()
+    for i in 0..TICKS { world.channel.play(mut hub, mut a, mut b, (i % 5).to_u8(), (i * 3 % 5).to_u8())? }
+    let again = world.channel.Session.decode(hub.encode())?
+    assert again.run.head() == hub.run.head()
+    let s = world.channel.Settlement.decode(a.settle()?.encode())?
+    let _ = world.channel.judge(a.run.id, keys[2], [keys[0], keys[1]], s)?
+    let hex = std.bytes.Bytes.new()
+    for x in hub.run.head().b { hex.push_hex(x.to_u64(), 2, .Lower) }
+    assert hex.to_str()? == GOLDEN
+}

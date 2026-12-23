@@ -1,218 +1,152 @@
-/// Streamlet as a pure step function over an encoded node.
+/// Simplex consensus as a pure step function over an encoded node.
 ///
-/// An epoch has one leader. It proposes a block on the longest notarized chain it knows. Each
-/// validator votes once per epoch, only for a valid block that extends a longest notarized
-/// chain it knows. A quorum of votes notarizes a block. Three notarized blocks in a row with
-/// consecutive epochs finalize everything up to the middle one.
+/// A view has one leader and ends with a certificate. The leader proposes a block. Validators
+/// notarize it, and each one that then holds the block and its notarization votes to finalize
+/// it. A quorum of `finalize` votes makes the block and its ancestors final. If the view stalls,
+/// validators nullify it. A validator never casts both `nullify` and `finalize` in one view, so
+/// a finalized view cannot also be nullified, and no later block can skip it.
 ///
-/// A host persists the returned node before it performs any returned action. A crash can then
-/// lose messages, which is safe, but cannot make a validator vote twice in an epoch.
+/// This follows Commonware Simplex with a term of one view. docs/simplex.md specifies the rules,
+/// the differences and the limits.
+///
+/// `Persist` comes first in a step that signs, certifies or finalizes. The host saves the node
+/// before it performs any other action, so a crash can lose messages but never a vote.
 /// Hubs and browsers run this same node as observers: they verify and follow but never vote.
 namespace world.consensus
 
-pub const OBSERVER: u8 = 255
-// Bound early votes separately. Trim speculative leaves under pressure,
-// but retain certified ancestors through long gaps between three-chains.
-const MAX_EARLY: u64 = 64
-const TRIM_AT: u64 = 64
-const MAX_TREE: u64 = 256
-const MAX_NODE_BYTES: u64 = 16_777_216
-const MAX_POOL: u64 = 128
-const KEEP_EPOCHS: u32 = 8
+// Timers, in ticks. A tick is the block interval from genesis.
+/// How long a view waits for its leader's proposal.
+const LEADER: u32 = 2
+/// How long a view waits for a certified block.
+const ADVANCE: u32 = 3
+/// How often a stuck validator repeats its `nullify`.
+const RETRY: u32 = 2
+/// Silence after which a leader is skipped, while a quorum is still heard.
+const SILENT: u32 = 10
 
-pub struct Vote { pub voter: u8, pub sig: world.codec.Sig }
+/// Views past the current one whose votes are kept.
+const AHEAD: u32 = 8
+/// Views an uncertified block is kept.
+const KEEP: u32 = 8
+/// Unfinalized views that make an otherwise idle chain finalize a block, which prunes them.
+const TIDY: u32 = 16
+/// Certificates sent in answer to one status.
+const MAX_ANSWERS: u64 = 64
 
-/// An unfinalized block with its post-state and the votes seen for it.
-pub struct Rec {
-    pub block: world.chain.Block
-    pub hash: world.codec.Digest
-    pub votes: Vec<Vote>
-    pub world: world.ecs.World
+/// What one step has decided to do.
+struct Turn {
+    seed: world.codec.Digest
+    /// The node must be saved before the rest of `out`. Otherwise the leading `Persist` goes.
+    persist: bool
+    /// The step recorded a block or a certificate.
+    learned: bool
+    /// The step saw a proposal too far ahead to keep.
+    behind: bool
+    out: Vec<Action>
 }
 
-/// A vote that arrived before its block.
-pub struct Early { pub epoch: u32, pub hash: world.codec.Digest, pub vote: Vote }
-
-pub struct Node {
-    pub chain: world.codec.Digest
-    pub validators: Vec<world.codec.Digest>
-    pub me: u8
-    pub epoch: u32
-    /// The last epoch this validator voted in.
-    pub voted: u32
-    pub final_hash: world.codec.Digest
-    pub final_epoch: u32
-    pub world: world.ecs.World
-    /// Parents always precede children.
-    pub tree: Vec<Rec>
-    pub early: Vec<Early>
-    pub pool: Vec<Vec<u8>>
-}
-
-pub enum Action {
-    /// Send to every other validator.
-    Broadcast(Vec<u8>)
-    /// Answer whoever sent the message.
-    Reply(Vec<u8>)
-    /// Answer from the journal: certified blocks above `from`, up to `to`.
-    Replay { from: u32, to: u32 }
-    /// Append to the journal. Heights are consecutive.
-    Final { height: u32, cert: Vec<u8> }
-    /// A block became notarized. Push it to followers.
-    Notarized(Vec<u8>)
-}
-
-// Messages.
-pub const PROPOSAL: u8 = 1
-pub const VOTE: u8 = 2
-pub const CERTIFIED: u8 = 3
-pub const STATUS: u8 = 4
-pub const TX: u8 = 5
-
-pub fn quorum(n: u64) -> u64 { n - (n - 1) / 3 }
-
-pub fn vote_digest(chain: world.codec.Digest, epoch: u32, hash: world.codec.Digest) -> world.codec.Digest {
-    let w = std.bytes.Writer.new()
-    w.push_bytes(chain.b)
-    w.push_u32_le(epoch)
-    w.push_bytes(hash.b)
-    world.codec.hash("wc/vote", w.view_of())
-}
-
-pub fn Node.new(genesis: [u8], me: u8) -> Node fails { world.codec.Reject } {
-    let g = world.chain.Genesis.decode(genesis)?
-    if me != OBSERVER && me.to_u64() >= g.validators.len() { fail world.codec.Reject { why: .BadGenesis } }
-    let chain = world.chain.chain_id(genesis)
-    let w = g.world()?
-    Node { chain, validators: g.validators.clone(), me, epoch: 0, voted: 0, final_hash: chain, final_epoch: 0, world: move w, tree: [], early: [], pool: [] }
-}
-
-pub fn Node.encode(n: Node) -> Vec<u8> {
-    let w = std.bytes.Writer.new()
-    w.push_bytes(n.chain.b)
-    w.push_u32_le(n.validators.len().to_u32())
-    for v in n.validators { w.push_bytes(v.b) }
-    w.push_u8(n.me)
-    w.push_u32_le(n.epoch)
-    w.push_u32_le(n.voted)
-    w.push_bytes(n.final_hash.b)
-    w.push_u32_le(n.final_epoch)
-    n.world.encode(mut w)
-    w.push_u32_le(n.tree.len().to_u32())
-    for x in n.tree {
-        x.block.put(mut w)
-        put_votes(mut w, x.votes)
-        x.world.encode(mut w)
+/// Handles one message, or only the passage of time when `msg` is empty. `now` is the tick the
+/// host reads from its clock. `seed` is the validator's signing seed; observers pass zero.
+///
+/// Whichever call first enters a tick does that tick's work. A message that beats the host's
+/// timer must not cost the leader its turn. A refusal means that nothing happened.
+pub fn Node.step(mut n: Node, seed: world.codec.Digest, now: u32, msg: [u8]) -> Vec<Action> fails { world.codec.Reject } {
+    let t = Turn { seed, persist: false, learned: false, behind: false, out: [.Persist] }
+    // A wall-clock correction must not strand the pacemaker at its old high water mark.
+    if now < n.now {
+        n.paced = now
+        n.retried = now
+        n.asked = now
+        n.armed = .None
+        n.heard = [now for _ in n.validators]
+        n.now = now
     }
-    w.push_u32_le(n.early.len().to_u32())
-    for e in n.early {
-        w.push_u32_le(e.epoch)
-        w.push_bytes(e.hash.b)
-        w.push_u8(e.vote.voter)
-        w.push_bytes(e.vote.sig.b)
+    let tick = now > n.now
+    if tick {
+        // After a pause, silence says nothing about the others.
+        if now - n.now > SILENT {
+            n.heard = [now for _ in n.validators]
+            n.armed = .None
+        }
+        n.now = now
+        n.forget_blocks()
+        if n.me != OBSERVER { n.repeat_votes(mut t) }
     }
-    w.push_u32_le(n.pool.len().to_u32())
-    for t in n.pool { world.codec.put_blob(mut w, t) }
-    w.into_vec()
+    if msg.len() != 0 { receive(mut n, msg, mut t)? }
+    progress(mut n, mut t)?
+    if tick && n.me == OBSERVER { repeat_pool(n, mut t) }
+    if tick || msg.len() == 0 && n.me == OBSERVER { t.out.push(.Broadcast(status(n)?)) }
+    if n.asked < n.now && (t.behind || t.learned && n.has_gap()) {
+        n.asked = n.now
+        t.out.push(.Reply(status(n)?))
+    }
+    if !t.persist { let _ = t.out.try_remove(0) }
+    t.out
 }
 
-/// Reads this node's own file. It is trusted to be a past `encode`, so signatures and roots are
-/// not checked again here.
-pub fn Node.decode(d: [u8]) -> Node fails { world.codec.Reject } {
-    let r = std.bytes.Reader.new(d)
-    let chain = world.codec.digest(mut r)?
-    let validators: Vec<world.codec.Digest> = []
-    for _ in 0..world.codec.count(mut r, 32)? { validators.push(world.codec.digest(mut r)?) }
-    let me = world.codec.u8(mut r)?
-    if validators.is_empty() || me != OBSERVER && me.to_u64() >= validators.len() {
-        fail world.codec.Reject { why: .BadGenesis }
-    }
-    let epoch = world.codec.u32(mut r)?
-    let voted = world.codec.u32(mut r)?
-    if voted > epoch { fail world.codec.Reject { why: .BadBlock } }
-    let final_hash = world.codec.digest(mut r)?
-    let final_epoch = world.codec.u32(mut r)?
-    let state = world.ecs.World.decode(.Chain, world.schema.chain(), mut r)?
-    let tree: Vec<Rec> = []
-    for _ in 0..world.codec.count(mut r, MAX_TREE)? {
-        let block = world.chain.Block.read(mut r)?
-        let votes = read_votes(mut r)?
-        let after = world.ecs.World.decode(.Chain, world.schema.chain(), mut r)?
-        let hash = block.hash()
-        tree.push(Rec { block: move block, hash, votes: move votes, world: move after })
-    }
-    let early: Vec<Early> = []
-    for _ in 0..world.codec.count(mut r, MAX_EARLY)? {
-        let e = world.codec.u32(mut r)?
-        let hash = world.codec.digest(mut r)?
-        let voter = world.codec.u8(mut r)?
-        early.push(Early { epoch: e, hash, vote: Vote { voter, sig: world.codec.sig(mut r)? } })
-    }
-    let pool: Vec<Vec<u8>> = []
-    for _ in 0..world.codec.count(mut r, MAX_POOL)? { pool.push(world.codec.blob(mut r, world.chain.MAX_TX)?) }
-    world.codec.done(r)?
-    Node { chain, validators: move validators, me, epoch, voted, final_hash, final_epoch, world: move state, tree: move tree, early: move early, pool: move pool }
-}
-
-fn put_votes(mut w: std.bytes.Writer, votes: Vec<Vote>) {
-    w.push_u32_le(votes.len().to_u32())
-    for v in votes {
-        w.push_u8(v.voter)
-        w.push_bytes(v.sig.b)
+fn receive(mut n: Node, msg: [u8], mut t: Turn) fails { world.codec.Reject } {
+    let r = std.bytes.Reader.new(msg)
+    let tag = world.codec.u8(mut r)?
+    if tag == PROPOSAL {
+        on_proposal(mut n, mut r, mut t)?
+    } else if tag == VOTE {
+        on_vote(mut n, mut r, mut t)?
+    } else if tag == CERTIFIED {
+        on_certified(mut n, mut r, mut t)?
+    } else if tag == CERTIFICATE {
+        on_certificate(mut n, mut r, mut t)?
+    } else if tag == STATUS {
+        on_status(mut n, mut r, mut t)?
+    } else if tag == TX {
+        on_tx(mut n, msg, mut r, mut t)?
+    } else {
+        fail world.codec.Reject { why: .BadTag }
     }
 }
 
-fn read_votes(mut r: std.bytes.Reader) -> Vec<Vote> fails { world.codec.Reject } {
-    let out: Vec<Vote> = []
-    for _ in 0..world.codec.count(mut r, 32)? {
-        let voter = world.codec.u8(mut r)?
-        out.push(Vote { voter, sig: world.codec.sig(mut r)? })
-    }
-    out
-}
+// Lookups.
 
-fn certificate(x: Rec) -> Vec<u8> {
-    let w = std.bytes.Writer.new()
-    w.push_u8(CERTIFIED)
-    x.block.put(mut w)
-    put_votes(mut w, x.votes)
-    w.into_vec()
-}
+pub fn Node.leader(n: Node, view: u32) -> u8 { (view.to_u64() % n.validators.len()).to_u8() }
 
-fn Node.leader(n: Node, epoch: u32) -> u8 { (epoch.to_u64() % n.validators.len()).to_u8() }
+pub fn Node.final_height(n: Node) -> u32 fails { world.codec.Reject } { world.chain.height(n.world)? }
 
 fn Node.index(n: Node, hash: world.codec.Digest) -> Option<u64> { n.tree.find_index { x => x.hash == hash } }
 
-fn Node.notarized(n: Node, x: Rec) -> bool { x.votes.len() >= quorum(n.validators.len()) }
+fn Node.round(n: Node, view: u32) -> Option<u64> { n.rounds.find_index { x => x.view == view } }
 
-fn Node.final_height(n: Node) -> u32 fails { world.codec.Reject } { world.chain.height(n.world)? }
-
-/// The tip of a longest notarized chain: a tree index, or `None` for the finalized head.
-pub fn Node.tip(n: Node) -> Option<u64> {
-    let best: Option<u64> = .None
-    let top: u32 = 0
-    // Parents precede children. Check the newest candidates first, then
-    // skip shorter paths. Prefer the earlier record for equal heights.
-    let i = n.tree.len()
-    while i > 0 {
-        i -= 1
-        if n.tree[i].block.height >= top && n.notarized(n.tree[i]) && n.rooted(i) {
-            top = n.tree[i].block.height
-            best = .Some(i)
-        }
-    }
-    best
+/// The round for a view above the finalized one, created if needed. `None` when storage is full.
+fn Node.open(mut n: Node, view: u32) -> Option<u64> {
+    n.open_slot(view, MAX_ROUNDS)
 }
 
-/// Whether every ancestor down to the finalized head is notarized too.
-fn Node.rooted(n: Node, i: u64) -> bool {
-    let at = n.tree[i].block.parent
-    while at != n.final_hash {
-        let .Some(p) = n.index(at) else { return false }
-        if !n.notarized(n.tree[p]) { return false }
-        at = n.tree[p].block.parent
+// Leave extra space for certified blocks arriving during journal repair.
+fn Node.open_slot(mut n: Node, view: u32, limit: u64) -> Option<u64> {
+    let at = n.rounds.len()
+    while at > 0 && n.rounds[at - 1].view > view { at -= 1 }
+    if at > 0 && n.rounds[at - 1].view == view { return .Some(at - 1) }
+    if n.rounds.len() >= limit { return .None }
+    n.rounds.insert(at, Round.new(view)) ?? return .None
+    .Some(at)
+}
+
+fn Round.has(r: Round, kind: u8) -> bool { !r.certs[kind.to_u64()].is_empty() }
+
+fn Round.did(r: Round, bits: u8) -> bool { r.mine & bits != 0 }
+
+/// Whether this block is the certified one of its view.
+fn Node.certified(n: Node, x: Rec) -> bool {
+    let .Some(i) = n.round(x.block.epoch) else { return false }
+    n.rounds[i].verdict == .Certified && n.rounds[i].slot is .Some(p) && p.hash == x.hash
+}
+
+/// The newest certified block: a tree index, or `None` for the finalized head.
+pub fn Node.tip(n: Node) -> Option<u64> {
+    let i = n.rounds.len()
+    while i > 0 {
+        i -= 1
+        if n.rounds[i].verdict == .Certified && n.rounds[i].slot is .Some(p) && n.index(p.hash) is .Some(j) { return .Some(j) }
     }
-    true
+    .None
 }
 
 pub fn Node.tip_hash(n: Node) -> world.codec.Digest {
@@ -223,254 +157,600 @@ pub fn Node.tip_world(n: Node) -> world.ecs.World {
     if n.tip() is .Some(i) { n.tree[i].world.clone() } else { n.world.clone() }
 }
 
-fn status(n: Node) -> Vec<u8> fails { world.codec.Reject } {
-    let w = std.bytes.Writer.new()
-    w.push_u8(STATUS)
-    w.push_u32_le(n.final_height()?)
-    w.push_bytes(n.tip_hash().b)
-    w.into_vec()
+/// What a leader of `view` builds on: the newest certified or finalized view, provided this node
+/// can show that every view in between was nullified.
+fn Node.parent_for(n: Node, view: u32) -> Option<Proposal> {
+    let at = view - 1
+    while at > n.final_view {
+        let .Some(i) = n.round(at) else { return .None }
+        if n.rounds[i].verdict == .Certified && n.rounds[i].slot is .Some(p) {
+            return .Some(Proposal { parent: at, hash: p.hash })
+        }
+        if !n.rounds[i].has(NULLIFY) { return .None }
+        at -= 1
+    }
+    .Some(Proposal { parent: n.final_view, hash: n.final_hash })
 }
 
-/// Handles one message, or only the passage of time when `msg` is empty. `now` is the epoch
-/// the host reads from its clock. `seed` is the validator's signing seed; observers pass zero.
-///
-/// Whichever call first enters an epoch does that epoch's opening work. A message that beats
-/// the host's timer must not cost the leader its turn.
-pub fn Node.step(mut n: Node, seed: world.codec.Digest, now: u32, msg: [u8]) -> Vec<Action> fails { world.codec.Reject } {
-    let actions = n.receive(seed, now, msg)?
-    // The ABI caps its node input blob. A step that would emit an unreadable
-    // snapshot must return no actions, including locally produced votes.
-    if n.tree.len() > MAX_TREE || n.encode().len() > MAX_NODE_BYTES {
-        fail world.codec.Reject { why: .Full }
+/// Whether a proposal for `view` has an executed block, a certified parent and a nullification
+/// for every view it skips.
+fn Node.extends(n: Node, view: u32, p: Proposal) -> bool {
+    let .Some(j) = n.index(p.hash) else { return false }
+    let parent = n.tree[j].block.parent
+    for v in p.parent + 1..view {
+        let .Some(k) = n.round(v) else { return false }
+        if !n.rounds[k].has(NULLIFY) { return false }
     }
-    actions
+    if p.parent == n.final_view { return parent == n.final_hash }
+    let .Some(k) = n.round(p.parent) else { return false }
+    n.rounds[k].verdict == .Certified && n.rounds[k].slot is .Some(q) && q.hash == parent
 }
 
-fn Node.receive(mut n: Node, seed: world.codec.Digest, now: u32, msg: [u8]) -> Vec<Action> fails { world.codec.Reject } {
-    let out: Vec<Action> = []
-    if now > n.epoch {
-        n.epoch = now
-        n.early.retain { e => e.epoch >= now - 1 }
-        let q = quorum(n.validators.len())
-        // A child can be certified before its parent's votes arrive locally.
-        // Keep that dependency in place for a late certificate to complete it.
-        let parents = [x.block.parent for x in n.tree]
-        n.tree.retain { x => x.votes.len() >= q || x.block.epoch.to_u64() + KEEP_EPOCHS.to_u64() >= now.to_u64() || parents.contains(x.hash) }
-        if n.me == OBSERVER { repeat_pool(n, mut out) } else { propose(mut n, seed, mut out)? }
-        out.push(.Broadcast(status(n)?))
-    } else if msg.len() == 0 && n.me == OBSERVER {
-        out.push(.Broadcast(status(n)?))
-    }
-    if msg.len() == 0 { return out }
-    let r = std.bytes.Reader.new(msg)
-    let tag = world.codec.u8(mut r)?
-    if tag == PROPOSAL {
-        on_proposal(mut n, seed, mut r, mut out)?
-    } else if tag == VOTE {
-        on_vote(mut n, mut r, mut out)?
-    } else if tag == CERTIFIED {
-        on_certified(mut n, mut r, mut out)?
-    } else if tag == STATUS {
-        on_status(n, mut r, mut out)?
-    } else if tag == TX {
-        on_tx(mut n, msg, mut r, mut out)?
-    } else {
-        fail world.codec.Reject { why: .BadTag }
-    }
-    out
+/// Whether this node knows of something that it cannot connect without help.
+fn Node.has_gap(n: Node) -> bool {
+    n.parent_for(n.view) is .None || n.rounds.view_of().any({ x =>
+        x.verdict == .Pending && (x.body is .Some(_) || x.has(NOTARIZE) || x.has(FINALIZE))
+    })
 }
 
-/// A follower repeats its unconfirmed transactions, since any one host may have lost them.
-fn repeat_pool(n: Node, mut out: Vec<Action>) {
-    for t in n.pool {
-        let w = std.bytes.Writer.new()
-        w.push_u8(TX)
-        world.codec.put_blob(mut w, t)
-        out.push(.Broadcast(w.into_vec()))
-    }
-}
+/// Unfinalized views behind the current one.
+fn Node.gap(n: Node) -> u32 { n.view - n.final_view - 1 }
 
 /// An idle chain stops growing. Blocks continue while a transaction waits for finality, and
-/// while the tip or the finalized state holds a lease: the first needs heights to pass so that
+/// while the tip or the finalized state holds a lease or a room: the first needs heights to pass so that
 /// the lease can expire, the second needs the block that expired it to become final.
-fn Node.busy(n: Node, tip: world.ecs.World) -> bool {
+fn Node.busy(n: Node) -> bool {
     !n.pool.is_empty()
-        || !tip.each(world.schema.LEASE).is_empty()
+        || n.gap() >= TIDY
+        || !n.world.each(world.schema.ROOM).is_empty()
+        || n.tip() is .Some(j) && !n.tree[j].world.each(world.schema.ROOM).is_empty()
         || !n.world.each(world.schema.LEASE).is_empty()
-        || n.tree.view_of().any({ x => !x.block.txs.is_empty() })
+        || n.tip() is .Some(i) && !n.tree[i].world.each(world.schema.LEASE).is_empty()
+        || n.tree.view_of().any({ x => !x.block.txs.is_empty() && n.certified(x) })
 }
 
-// At capacity a leader still processes votes and requested certificates.
-// Only speculative leaves may be discarded. A certified path can safely
-// shrink only by finalization. Do not guess the winner to free space.
-fn Node.make_room(mut n: Node, parent: world.codec.Digest, epoch: u32) -> bool {
-    if n.tree.len() < TRIM_AT { return true }
-    for i in 0..n.tree.len() {
-        if n.notarized(n.tree[i]) || n.tree[i].hash == parent { continue }
-        let hash = n.tree[i].hash
-        if n.tree.view_of().any({ x => x.block.parent == hash }) { continue }
-        let _ = n.tree.remove(i) ?? return false
-        return true
+// Messages.
+
+fn check_vote(n: Node, kind: u8, view: u32, p: Proposal, v: Vote) fails { world.codec.Reject } {
+    if v.voter.to_u64() >= n.validators.len() { fail world.codec.Reject { why: .BadTag } }
+    if !world.codec.verify(n.validators[v.voter.to_u64()], vote_digest(n.chain, kind, view, p), v.sig) {
+        fail world.codec.Reject { why: .BadSignature }
     }
-    // Reserve the last two slots for a consecutive extension that can
-    // finalize this backlog. With no such extension, wait for certificates.
-    if n.tree.len() < MAX_TREE - 2 { return true }
-    if n.tree.len() >= MAX_TREE { return false }
-    let .Some(p) = n.index(parent) else { return false }
-    if !n.notarized(n.tree[p]) || !n.rooted(p) || n.tree[p].block.epoch.to_u64() + 1 != epoch.to_u64() { return false }
-    if n.tree.len() == MAX_TREE - 2 { return true }
-    let gp = n.tree[p].block.parent
-    let previous = if n.index(gp) is .Some(g) { n.tree[g].block.epoch } else { n.final_epoch }
-    previous.to_u64() + 2 == epoch.to_u64()
 }
 
-fn propose(mut n: Node, seed: world.codec.Digest, mut out: Vec<Action>) fails { world.codec.Reject } {
-    if n.leader(n.epoch) != n.me || n.voted >= n.epoch { return }
-    if world.codec.public(seed) != n.validators[n.me.to_u64()] { fail world.codec.Reject { why: .NotMine } }
-    let tip = n.tip_world()
-    if !n.busy(tip) { return }
-    let parent = n.tip_hash()
-    if !n.make_room(parent, n.epoch) { return }
-    let (block, after) = world.chain.build(tip, n.chain, parent, n.epoch, n.me, n.pool)?
-    let hash = block.hash()
-    let vote = Vote { voter: n.me, sig: world.codec.sign(seed, vote_digest(n.chain, n.epoch, hash)) }
-    n.voted = n.epoch
-    let w = std.bytes.Writer.new()
-    w.push_u8(PROPOSAL)
-    block.put(mut w)
-    w.push_bytes(vote.sig.b)
-    out.push(.Broadcast(w.into_vec()))
-    n.tree.push(Rec { block: move block, hash, votes: [], world: move after })
-    n.count(hash, vote, mut out)?
+fn check_kind(kind: u8, p: Proposal) fails { world.codec.Reject } {
+    if kind > FINALIZE || kind == NULLIFY && p != Proposal.none() { fail world.codec.Reject { why: .BadTag } }
 }
 
-/// Verifies a block against its parent and adds it to the tree. Returns false when the parent
-/// is unknown, which means this node is behind and should ask for help.
-fn Node.add(mut n: Node, move block: world.chain.Block) -> bool fails { world.codec.Reject } {
-    let hash = block.hash()
-    if n.index(hash) is .Some(_) { return true }
-    if block.chain != n.chain { fail world.codec.Reject { why: .WrongChain } }
-    if block.proposer != n.leader(block.epoch) { fail world.codec.Reject { why: .BadBlock } }
-    let at = n.index(block.parent)
-    if at is .None && block.parent != n.final_hash { return false }
-    let parent_epoch = if at is .Some(i) { n.tree[i].block.epoch } else { n.final_epoch }
-    let parent = if at is .Some(i) { n.tree[i].world.clone() } else { n.world.clone() }
-    if block.epoch <= parent_epoch || block.height != world.chain.height(parent)? + 1 { fail world.codec.Reject { why: .BadBlock } }
-    if !n.make_room(block.parent, block.epoch) { fail world.codec.Reject { why: .Full } }
-    let after = world.chain.execute(parent, block)?
-    n.tree.push(Rec { block: move block, hash, votes: [], world: move after })
-    true
+fn check_header(n: Node, b: world.chain.Block) fails { world.codec.Reject } {
+    if b.chain != n.chain { fail world.codec.Reject { why: .WrongChain } }
+    if b.proposer != n.leader(b.epoch) { fail world.codec.Reject { why: .BadBlock } }
 }
 
-fn on_proposal(mut n: Node, seed: world.codec.Digest, mut r: std.bytes.Reader, mut out: Vec<Action>) fails { world.codec.Reject } {
+fn Node.hear(mut n: Node, voter: u8, view: u32) {
+    if view.to_u64() + AHEAD.to_u64() >= n.view.to_u64() { n.heard[voter.to_u64()] = n.now }
+}
+
+fn Node.in_window(n: Node, view: u32) -> bool { view > n.final_view && view.to_u64() <= n.view.to_u64() + AHEAD.to_u64() }
+
+fn on_proposal(mut n: Node, mut r: std.bytes.Reader, mut t: Turn) fails { world.codec.Reject } {
     let block = world.chain.Block.read(mut r)?
-    let sig = world.codec.sig(mut r)?
+    let p = Proposal { parent: world.codec.u32(mut r)?, hash: block.hash() }
+    let vote = Vote { voter: block.proposer, sig: world.codec.sig(mut r)? }
     world.codec.done(r)?
-    let epoch = block.epoch
-    let parent = block.parent
-    let height = block.height
-    let hash = block.hash()
-    if epoch != n.epoch { fail world.codec.Reject { why: .BadBlock } }
-    let from = Vote { voter: n.leader(epoch), sig }
-    check_vote(n, epoch, hash, from)?
-    // A leader that proposes twice gets one slot in the tree. The second block can still
-    // arrive with a certificate.
-    if n.index(hash) is .None && n.tree.view_of().any({ x => x.block.epoch == epoch }) { fail world.codec.Reject { why: .BadBlock } }
-    if !n.add(move block)? {
-        out.push(.Reply(status(n)?))
+    check_header(n, block)?
+    let view = block.epoch
+    check_vote(n, NOTARIZE, view, p, vote)?
+    n.hear(vote.voter, view)
+    if !n.in_window(view) {
+        t.behind = view > n.view
         return
     }
-    let longest = if n.tip() is .Some(i) { n.tree[i].block.height } else { n.final_height()? }
-    let extends = parent == n.final_hash || n.index(parent) is .Some(p) && n.notarized(n.tree[p]) && n.rooted(p)
-    let vote_now = n.me != OBSERVER && n.voted < epoch && extends && height == longest + 1
-    n.count(hash, from, mut out)?
-    for e in n.early.clone() {
-        if e.epoch == epoch && e.hash == hash { n.count(hash, e.vote, mut out)? }
-    }
-    n.early.retain { e => e.hash != hash }
-    if !vote_now { return }
-    if world.codec.public(seed) != n.validators[n.me.to_u64()] { fail world.codec.Reject { why: .NotMine } }
-    let vote = Vote { voter: n.me, sig: world.codec.sign(seed, vote_digest(n.chain, epoch, hash)) }
-    n.voted = epoch
-    let w = std.bytes.Writer.new()
-    w.push_u8(VOTE)
-    w.push_u32_le(epoch)
-    w.push_bytes(hash.b)
-    w.push_u8(vote.voter)
-    w.push_bytes(vote.sig.b)
-    out.push(.Broadcast(w.into_vec()))
-    n.count(hash, vote, mut out)?
+    let .Some(i) = n.open(view) else { fail world.codec.Reject { why: .Full } }
+    tally(mut n, i, NOTARIZE, p, vote, mut t)?
+    n.supply(i, p, move block, mut t)
 }
 
-fn check_vote(n: Node, epoch: u32, hash: world.codec.Digest, v: Vote) fails { world.codec.Reject } {
-    if v.voter.to_u64() >= n.validators.len() { fail world.codec.Reject { why: .BadTag } }
-    if !world.codec.verify(n.validators[v.voter.to_u64()], vote_digest(n.chain, epoch, hash), v.sig) { fail world.codec.Reject { why: .BadSignature } }
-}
-
-fn on_vote(mut n: Node, mut r: std.bytes.Reader, mut out: Vec<Action>) fails { world.codec.Reject } {
-    let epoch = world.codec.u32(mut r)?
-    let hash = world.codec.digest(mut r)?
+fn on_vote(mut n: Node, mut r: std.bytes.Reader, mut t: Turn) fails { world.codec.Reject } {
+    let kind = world.codec.u8(mut r)?
+    let view = world.codec.u32(mut r)?
+    let p = read_proposal(mut r)?
     let voter = world.codec.u8(mut r)?
     let vote = Vote { voter, sig: world.codec.sig(mut r)? }
     world.codec.done(r)?
-    check_vote(n, epoch, hash, vote)?
-    if n.index(hash) is .Some(i) {
-        if n.tree[i].block.epoch != epoch { fail world.codec.Reject { why: .BadTag } }
-        n.count(hash, vote, mut out)?
-        return
-    }
-    if epoch.to_u64() + 1 < n.epoch.to_u64() || epoch.to_u64() > n.epoch.to_u64() + 1 || n.early.len() >= MAX_EARLY { return }
-    if !n.early.view_of().any({ e => e.epoch == epoch && e.hash == hash && e.vote.voter == voter }) { n.early.push(Early { epoch, hash, vote }) }
+    check_kind(kind, p)?
+    check_vote(n, kind, view, p, vote)?
+    n.hear(voter, view)
+    if !n.in_window(view) { return }
+    let .Some(i) = n.open(view) else { fail world.codec.Reject { why: .Full } }
+    tally(mut n, i, kind, p, vote, mut t)?
 }
 
-/// Records a verified vote. On the vote that completes a quorum, announces the block and
-/// finalizes what it can.
-fn Node.count(mut n: Node, hash: world.codec.Digest, vote: Vote, mut out: Vec<Action>) fails { world.codec.Reject } {
-    let .Some(i) = n.index(hash) else { return }
-    if n.tree[i].votes.view_of().any({ v => v.voter == vote.voter }) { return }
-    let before = n.notarized(n.tree[i])
-    n.tree[i].votes.push(vote.clone())
-    if before || !n.notarized(n.tree[i]) { return }
-    out.push(.Notarized(certificate(n.tree[i])))
-    n.finalize(mut out)?
-}
-
-fn on_certified(mut n: Node, mut r: std.bytes.Reader, mut out: Vec<Action>) fails { world.codec.Reject } {
-    let block = world.chain.Block.read(mut r)?
+fn on_certificate(mut n: Node, mut r: std.bytes.Reader, mut t: Turn) fails { world.codec.Reject } {
+    let kind = world.codec.u8(mut r)?
+    let view = world.codec.u32(mut r)?
+    let p = read_proposal(mut r)?
     let votes = read_votes(mut r)?
     world.codec.done(r)?
-    if block.height <= n.final_height()? { return }
-    let hash = block.hash()
-    if n.index(hash) is .Some(i) && n.notarized(n.tree[i]) { return }
-    let seen: Vec<u8> = []
-    for v in votes {
-        if seen.contains(v.voter) { fail world.codec.Reject { why: .BadTag } }
-        check_vote(n, block.epoch, hash, v)?
-        seen.push(v.voter)
-    }
-    if seen.len() < quorum(n.validators.len()) { fail world.codec.Reject { why: .BadSignature } }
-    if !n.add(move block)? {
-        out.push(.Reply(status(n)?))
-        return
-    }
-    for v in votes { n.count(hash, v, mut out)? }
+    check_kind(kind, p)?
+    if view <= n.final_view { return }
+    learn(mut n, kind, view, p, move votes, true, mut t)?
 }
 
-/// Sends a peer what it lacks: finalized blocks from the journal, then the notarized tree.
-fn on_status(n: Node, mut r: std.bytes.Reader, mut out: Vec<Action>) fails { world.codec.Reject } {
-    let have = world.codec.u32(mut r)?
-    let tip = world.codec.digest(mut r)?
+fn on_certified(mut n: Node, mut r: std.bytes.Reader, mut t: Turn) fails { world.codec.Reject } {
+    let block = world.chain.Block.read(mut r)?
+    let p = Proposal { parent: world.codec.u32(mut r)?, hash: block.hash() }
+    let kind = world.codec.u8(mut r)?
+    let votes = read_votes(mut r)?
     world.codec.done(r)?
-    let mine = n.final_height()?
-    if tip == n.tip_hash() && have == mine { return }
-    if have < mine { out.push(.Replay { from: have, to: mine }) }
+    if kind != NOTARIZE && kind != FINALIZE { fail world.codec.Reject { why: .BadTag } }
+    check_header(n, block)?
+    let view = block.epoch
+    if view <= n.final_view { return }
+    learn(mut n, kind, view, p, move votes, false, mut t)?
+    let .Some(i) = n.round(view) else { return }
+    n.supply(i, p, move block, mut t)
+}
+
+/// Checks a certificate and records it, unless this node has one already.
+/// `relay` passes it on: peers that see each certificate once all reach the next view.
+fn learn(mut n: Node, kind: u8, view: u32, p: Proposal, move votes: Vec<Vote>, relay: bool, mut t: Turn) fails { world.codec.Reject } {
+    if n.round(view) is .Some(i) && n.rounds[i].has(kind) {
+        if kind != NULLIFY && n.rounds[i].slot is .Some(q) && q != p { fail world.codec.Reject { why: .BadBlock } }
+        return
+    }
+    if votes.len() < quorum(n.validators.len()) { fail world.codec.Reject { why: .BadSignature } }
+    for v in votes { check_vote(n, kind, view, p, v)? }
+    for v in votes { n.hear(v.voter, view) }
+    let limit = if kind == NULLIFY { MAX_ROUNDS } else { MAX_ROUNDS + MAX_TREE }
+    let .Some(i) = n.open_slot(view, limit) else { fail world.codec.Reject { why: .Full } }
+    settle(mut n, i, kind, p, move votes, relay, mut t)?
+}
+
+/// Keeps the block that a round's proposal names, if the round still needs it.
+fn Node.supply(mut n: Node, i: u64, p: Proposal, move block: world.chain.Block, mut t: Turn) {
+    let wanted = n.rounds[i].slot is .Some(q) && q == p
+    if !wanted || n.rounds[i].verdict != .Pending || n.rounds[i].body is .Some(_) || n.index(p.hash) is .Some(_) { return }
+    n.rounds[i].body = .Some(move block)
+    t.learned = true
+}
+
+// Evidence.
+
+/// Counts one verified vote. The vote that completes a quorum becomes a certificate.
+fn tally(mut n: Node, i: u64, kind: u8, p: Proposal, v: Vote, mut t: Turn) fails { world.codec.Reject } {
+    if kind == NOTARIZE && v.voter == n.leader(n.rounds[i].view) {
+        if n.rounds[i].slot is .Some(q) {
+            // The leader signed two proposals. Neither gets another vote from here.
+            if q != p && !n.rounds[i].equivocated {
+                n.rounds[i].equivocated = true
+                if n.me != OBSERVER { t.persist = true }
+            }
+        } else {
+            n.rounds[i].slot = .Some(p)
+        }
+    }
+    let k = kind.to_u64()
+    if n.rounds[i].has(kind) || n.rounds[i].votes[k].view_of().any({ b => b.vote.voter == v.voter }) { return }
+    n.rounds[i].votes[k].push(Ballot { proposal: p, vote: v.clone() })
+    let votes = [b.vote.clone() for b in n.rounds[i].votes[k] if b.proposal == p]
+    if votes.len() < quorum(n.validators.len()) { return }
+    votes.sort_by_key { x => x.voter }
+    settle(mut n, i, kind, p, move votes, true, mut t)?
+}
+
+/// Records a certificate whose votes have been checked. It decides which proposal the view is
+/// about, whatever the leader said here first.
+fn settle(mut n: Node, i: u64, kind: u8, p: Proposal, move votes: Vec<Vote>, relay: bool, mut t: Turn) fails { world.codec.Reject } {
+    if kind != NULLIFY {
+        if n.rounds[i].slot is .Some(q) && q != p {
+            // Two quorums for two blocks: more validators are faulty than the protocol allows.
+            if n.rounds[i].has(NOTARIZE) || n.rounds[i].has(FINALIZE) { fail world.codec.Reject { why: .BadBlock } }
+            n.rounds[i].equivocated = true
+            n.rounds[i].verdict = .Pending
+            n.rounds[i].body = .None
+        }
+        n.rounds[i].slot = .Some(p)
+    }
+    if n.me != OBSERVER {
+        t.persist = true
+        if relay { t.out.push(.Broadcast(certificate_message(kind, n.rounds[i].view, p, votes))) }
+    }
+    n.rounds[i].votes[kind.to_u64()] = []
+    n.rounds[i].certs[kind.to_u64()] = move votes
+    t.learned = true
+}
+
+// Rules. Each returns whether it changed the node, and `progress` repeats them until none does.
+
+fn progress(mut n: Node, mut t: Turn) fails { world.codec.Reject } {
+    while true {
+        connect(mut n, mut t)
+        commit(mut n, mut t)?
+        if n.enter() { continue }
+        if n.me == OBSERVER { return }
+        if propose(mut n, mut t)? || notarize(mut n, mut t)? || finalize(mut n, mut t)? || nullify(mut n, mut t)? { continue }
+        return
+    }
+}
+
+/// Executes blocks whose parent is known, then certifies those with a certificate. Parents have
+/// lower views, so one pass in view order reaches everything.
+fn connect(mut n: Node, mut t: Turn) {
+    for i in 0..n.rounds.len() {
+        if n.rounds[i].verdict != .Pending { continue }
+        let .Some(p) = n.rounds[i].slot else { continue }
+        if n.rounds[i].body.take() is .Some(block) {
+            n.attach(i, p, move block)
+            if n.me != OBSERVER && n.rounds[i].verdict == .Rejected { t.persist = true }
+        }
+        if !n.rounds[i].has(NOTARIZE) && !n.rounds[i].has(FINALIZE) { continue }
+        let .Some(j) = n.index(p.hash) else { continue }
+        n.rounds[i].verdict = .Certified
+        if n.me != OBSERVER { t.persist = true }
+        n.paced = n.now
+        if n.rounds[i].has(NOTARIZE) {
+            t.out.push(.Certified(certified_message(n.tree[j].block, p.parent, NOTARIZE, n.rounds[i].certs[0])))
+        }
+    }
+}
+
+/// Executes a block on its parent, waits for that parent, or rejects the block for good. Every
+/// rejection follows from the block and its ancestors alone.
+fn Node.attach(mut n: Node, i: u64, p: Proposal, move block: world.chain.Block) {
+    let view = n.rounds[i].view
+    let at = n.index(block.parent)
+    let known = block.parent == n.final_hash || at is .Some(_)
+    let parent_view = if at is .Some(j) { n.tree[j].block.epoch } else { n.final_view }
+    if p.parent >= view || known && parent_view != p.parent || !known && p.parent <= n.final_view {
+        n.rounds[i].verdict = .Rejected
+        return
+    }
+    if !known || !n.make_room(block.parent) {
+        n.rounds[i].body = .Some(move block)
+        return
+    }
+    // Making room may have moved the parent.
+    let after = try {
+        Option<world.ecs.World>.Some(world.chain.execute(if n.index(block.parent) is .Some(j) { n.tree[j].world.clone() } else { n.world.clone() }, block)?)
+    } catch { world.codec.Reject { .. } => .None }
+    if after is .Some(w) {
+        n.tree.push(Rec { block: move block, hash: p.hash, world: move w })
+    } else {
+        n.rounds[i].verdict = .Rejected
+    }
+}
+
+/// Certified blocks can only leave the tree by finalization, so at capacity only an uncertified
+/// leaf may go.
+fn Node.make_room(mut n: Node, parent: world.codec.Digest) -> bool {
+    if n.tree.len() < MAX_TREE { return true }
+    for i in 0..n.tree.len() {
+        let hash = n.tree[i].hash
+        if hash == parent || n.certified(n.tree[i]) || n.tree.view_of().any({ x => x.block.parent == hash }) { continue }
+        let _ = n.tree.remove(i) ?? return false
+        return true
+    }
+    false
+}
+
+/// Drops uncertified blocks from views long past. One that still gets a certificate comes back
+/// with it.
+fn Node.forget_blocks(mut n: Node) {
+    let keep = [x.block.epoch.to_u64() + KEEP.to_u64() >= n.view.to_u64() || n.certified(x) for x in n.tree]
+    let parents = [x.block.parent for x in n.tree]
+    let i = n.tree.len()
+    while i > 0 {
+        i -= 1
+        if !keep[i] && !parents.contains(n.tree[i].hash) { let _ = n.tree.try_remove(i) }
+    }
+}
+
+/// The rounds from just above the finalized head to round `i`, oldest first. `None` until every
+/// block in between is certified here too, because the journal keeps a certificate for each.
+fn Node.path(n: Node, i: u64) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    let at = i
+    while true {
+        if n.rounds[at].verdict != .Certified { return .None }
+        let .Some(p) = n.rounds[at].slot else { return .None }
+        let .Some(j) = n.index(p.hash) else { return .None }
+        out.push(at)
+        if p.parent == n.final_view && n.tree[j].block.parent == n.final_hash { break }
+        let .Some(k) = n.round(p.parent) else { return .None }
+        if n.rounds[k].slot is .Some(q) && q.hash == n.tree[j].block.parent { at = k } else { return .None }
+    }
+    out.reverse()
+    .Some(move out)
+}
+
+/// Finalizes the newest block with a finalization, and its ancestors with it.
+fn commit(mut n: Node, mut t: Turn) fails { world.codec.Reject } {
+    let i = n.rounds.len()
+    while i > 0 {
+        i -= 1
+        if !n.rounds[i].has(FINALIZE) { continue }
+        let .Some(path) = n.path(i) else { continue }
+        for k in path {
+            let .Some(p) = n.rounds[k].slot else { fail world.codec.Reject { why: .BadBlock } }
+            let .Some(j) = n.index(p.hash) else { fail world.codec.Reject { why: .BadBlock } }
+            let kind = if n.rounds[k].has(FINALIZE) { FINALIZE } else { NOTARIZE }
+            let cert = certified_message(n.tree[j].block, p.parent, kind, n.rounds[k].certs[kind.to_u64()])
+            if k == i { t.out.push(.Certified(cert.clone())) }
+            t.out.push(.Final { height: n.tree[j].block.height, cert: move cert })
+            let done = n.tree[j].block.txs.clone()
+            n.pool.retain { x => !done.contains(x) }
+            n.world = n.tree[j].world.clone()
+            n.final_hash = p.hash
+            n.final_view = n.rounds[k].view
+        }
+        n.prune()?
+        t.persist = true
+        return
+    }
+}
+
+/// Keeps only what lies above the finalized head and descends from it.
+fn Node.prune(mut n: Node) fails { world.codec.Reject } {
+    let head = n.final_view
+    n.rounds.retain { x => x.view > head }
+    // Parents precede children, so one pass is enough.
+    let alive: Vec<world.codec.Digest> = [n.final_hash]
     for x in n.tree {
-        if n.notarized(x) { out.push(.Reply(certificate(x))) }
+        if alive.contains(x.block.parent) { alive.push(x.hash) }
+    }
+    let gone = n.final_hash
+    n.tree.retain { x => x.hash != gone && alive.contains(x.hash) }
+    if n.pool.is_empty() { return }
+    // Drop pooled transactions that no longer apply, unless an unfinalized block carries them.
+    let w = n.tip_world()
+    world.chain.begin_frame(mut w, world.chain.height(w)? + 1)?
+    let ok = world.chain.overlay(mut w, n.chain, n.pool)
+    let carried: Vec<Vec<u8>> = []
+    for x in n.tree {
+        for tx in x.block.txs { carried.push(tx.clone()) }
+    }
+    n.pool.retain { x => ok.contains(x) || carried.contains(x) }
+}
+
+/// Enters the view after the newest one that ended here. A notarization alone ends nothing: the
+/// block must also be certified.
+fn Node.enter(mut n: Node) -> bool {
+    let to = n.final_view + 1
+    let i = n.rounds.len()
+    while i > 0 {
+        i -= 1
+        if n.rounds[i].verdict == .Certified || n.rounds[i].has(NULLIFY) || n.rounds[i].has(FINALIZE) {
+            to = n.rounds[i].view + 1
+            break
+        }
+    }
+    if to <= n.view { return false }
+    n.view = to
+    n.armed = .None
+    true
+}
+
+/// Signs a vote and marks the round. The caller has checked that the vote is allowed.
+fn sign(mut n: Node, i: u64, kind: u8, p: Proposal, mut t: Turn) -> Vote fails { world.codec.Reject } {
+    if world.codec.public(t.seed) != n.validators[n.me.to_u64()] { fail world.codec.Reject { why: .NotMine } }
+    n.rounds[i].mine = n.rounds[i].mine | (1u8 << kind)
+    t.persist = true
+    Vote { voter: n.me, sig: world.codec.sign(t.seed, vote_digest(n.chain, kind, n.rounds[i].view, p)) }
+}
+
+fn cast(mut n: Node, i: u64, kind: u8, p: Proposal, mut t: Turn) fails { world.codec.Reject } {
+    let vote = sign(mut n, i, kind, p, mut t)?
+    t.out.push(.Broadcast(vote_message(kind, n.rounds[i].view, p, vote)))
+    tally(mut n, i, kind, p, vote, mut t)?
+}
+
+/// The leader builds once per view, and waits for the tick after the last certified block. That
+/// spacing is the block interval.
+fn propose(mut n: Node, mut t: Turn) -> bool fails { world.codec.Reject } {
+    if n.leader(n.view) != n.me || n.now <= n.paced || !n.busy() { return false }
+    // A filled slot that this node does not remember means its file was lost. Stay silent.
+    if n.round(n.view) is .Some(i) && (n.rounds[i].mine != 0 || n.rounds[i].slot is .Some(_)) { return false }
+    let .Some(on) = n.parent_for(n.view) else { return false }
+    if !n.make_room(on.hash) { return false }
+    let at = n.index(on.hash)
+    if at is .None && on.hash != n.final_hash { return false }
+    let .Some(i) = n.open(n.view) else { return false }
+    let state = if at is .Some(j) { n.tree[j].world.clone() } else { n.world.clone() }
+    let (block, after) = world.chain.build(state, n.chain, on.hash, n.view, n.me, n.pool)?
+    let p = Proposal { parent: on.parent, hash: block.hash() }
+    let vote = sign(mut n, i, NOTARIZE, p, mut t)?
+    t.out.push(.Broadcast(proposal_message(block, p.parent, vote.sig)))
+    n.tree.push(Rec { block: move block, hash: p.hash, world: move after })
+    tally(mut n, i, NOTARIZE, p, vote, mut t)?
+    true
+}
+
+/// Votes once per view, in the current view, for a proposal that this node verified.
+fn notarize(mut n: Node, mut t: Turn) -> bool fails { world.codec.Reject } {
+    let .Some(i) = n.round(n.view) else { return false }
+    if n.rounds[i].did(DID_NOTARIZE | DID_NULLIFY) || n.rounds[i].equivocated { return false }
+    let .Some(p) = n.rounds[i].slot else { return false }
+    if !n.extends(n.view, p) { return false }
+    cast(mut n, i, NOTARIZE, p, mut t)?
+    true
+}
+
+/// Votes to finalize certified views, including ones already left behind, unless this validator
+/// nullified them.
+fn finalize(mut n: Node, mut t: Turn) -> bool fails { world.codec.Reject } {
+    for i in 0..n.rounds.len() {
+        if n.rounds[i].verdict != .Certified || !n.rounds[i].has(NOTARIZE) || n.rounds[i].has(FINALIZE) { continue }
+        if n.rounds[i].equivocated || n.rounds[i].did(DID_NULLIFY | DID_FINALIZE) { continue }
+        let .Some(p) = n.rounds[i].slot else { continue }
+        cast(mut n, i, FINALIZE, p, mut t)?
+        return true
+    }
+    false
+}
+
+/// Gives up on the current view when its timer runs out, or at once when waiting is pointless.
+/// Then repeats the vote until the view ends.
+fn nullify(mut n: Node, mut t: Turn) -> bool fails { world.codec.Reject } {
+    let at = n.round(n.view)
+    // Each full rotation without finality doubles the waits, so slow networks get enough time.
+    let doublings = n.gap().to_u64() / n.validators.len()
+    let patience = 1u32 << (if doublings > 4 { 4u32 } else { doublings.to_u32() })
+    if at is .Some(i) && n.rounds[i].did(DID_NULLIFY) {
+        if n.now >= n.retried && n.now - n.retried >= RETRY * patience {
+            n.retried = n.now
+            n.repeat_nullify(i, mut t)
+        }
+        return false
+    }
+    // Nothing to do and nobody asking: an idle view may last forever.
+    let involved = at is .Some(i) && (n.rounds[i].slot is .Some(_) || n.rounds[i].votes[..].any({ v => !v.is_empty() }) || n.rounds[i].has(NOTARIZE))
+    if !involved && !n.busy() {
+        n.armed = .None
+        return false
+    }
+    let first = if n.paced < n.now { n.now } else { n.paced.checked_add(1) ?? n.paced }
+    let since = n.armed ?? first
+    n.armed = .Some(since)
+    let leader = n.leader(n.view)
+    let proposed = at is .Some(i) && n.rounds[i].slot is .Some(_)
+    let late = n.now >= since && n.now - since >= (if proposed { ADVANCE } else { LEADER }) * patience
+    let hopeless = n.silent(leader) || at is .Some(i) && (n.rounds[i].verdict == .Rejected
+        || n.rounds[i].votes[1].view_of().any({ b => b.vote.voter == leader }))
+    if !late && !(hopeless && n.gap().to_u64() < n.validators.len()) { return false }
+    let .Some(i) = n.open(n.view) else { return false }
+    n.retried = n.now
+    cast(mut n, i, NULLIFY, Proposal.none(), mut t)?
+    true
+}
+
+/// Whether to skip a leader that has said nothing for a while. If a quorum is silent too, the
+/// fault is more likely here.
+fn Node.silent(n: Node, leader: u8) -> bool {
+    if leader == n.me { return false }
+    let now = n.now
+    let alive: u64 = 1
+    for i in 0..n.heard.len() {
+        if i != n.me.to_u64() && now - n.heard[i] <= SILENT { alive += 1 }
+    }
+    now - n.heard[leader.to_u64()] > SILENT && alive >= quorum(n.validators.len())
+}
+
+/// Repeats this validator's `nullify`, with the certificate that led it into the view.
+fn Node.repeat_nullify(n: Node, i: u64, mut t: Turn) {
+    for b in n.rounds[i].votes[1] {
+        if b.vote.voter == n.me { t.out.push(.Broadcast(vote_message(NULLIFY, n.view, b.proposal, b.vote))) }
+    }
+    // Once pruned, the preceding finalization lives in the journal. A status prompts
+    // a lagging peer to report its height so on_status can answer from the journal.
+    let .Some(k) = n.round(n.view - 1) else { return }
+    for kind in [FINALIZE, NULLIFY, NOTARIZE] {
+        if !n.rounds[k].has(kind) { continue }
+        let p = if kind == NULLIFY { Proposal.none() } else { n.rounds[k].slot ?? Proposal.none() }
+        t.out.push(.Broadcast(certificate_message(kind, n.view - 1, p, n.rounds[k].certs[kind.to_u64()])))
+        return
+    }
+}
+
+/// Each tick repeats the votes that a lost message could be holding up: the one for the current
+/// proposal, with its block if this validator made it, and the newest pending `finalize`.
+fn Node.repeat_votes(n: Node, mut t: Turn) {
+    if n.round(n.view) is .Some(i) && !n.rounds[i].did(DID_NULLIFY) {
+        for b in n.rounds[i].votes[0] {
+            if b.vote.voter != n.me { continue }
+            if n.leader(n.view) != n.me {
+                t.out.push(.Broadcast(vote_message(NOTARIZE, n.view, b.proposal, b.vote)))
+            } else if n.index(b.proposal.hash) is .Some(j) {
+                t.out.push(.Broadcast(proposal_message(n.tree[j].block, b.proposal.parent, b.vote.sig)))
+            }
+        }
+    }
+    let i = n.rounds.len()
+    while i > 0 {
+        i -= 1
+        for b in n.rounds[i].votes[2] {
+            if b.vote.voter != n.me { continue }
+            t.out.push(.Broadcast(vote_message(FINALIZE, n.rounds[i].view, b.proposal, b.vote)))
+            return
+        }
+    }
+}
+
+// Repair.
+
+fn Round.evidence(r: Round) -> u8 {
+    (if r.verdict == .Certified { HAS_NOTARIZED } else { 0 })
+        | (if r.has(NULLIFY) { HAS_NULLIFIED } else { 0 })
+        | (if r.has(FINALIZE) { HAS_FINALIZED } else { 0 })
+}
+
+/// Sender, final height, final view, then one byte of evidence for each view above it.
+fn status(n: Node) -> Vec<u8> fails { world.codec.Reject } {
+    let w = std.bytes.Writer.new()
+    w.push_u8(STATUS)
+    w.push_u8(n.me)
+    w.push_u32_le(n.final_height()?)
+    w.push_u32_le(n.final_view)
+    let held: Vec<u8> = []
+    for r in n.rounds {
+        let at = (r.view - n.final_view - 1).to_u64()
+        if at >= MAX_ROUNDS { break }
+        held.resize_u8(at, 0)
+        held.push(r.evidence())
+    }
+    world.codec.put_blob(mut w, held)
+    w.into_vec()
+}
+
+/// Sends a peer what it lacks: finalized blocks from the journal, then newer certificates.
+fn on_status(mut n: Node, mut r: std.bytes.Reader, mut t: Turn) fails { world.codec.Reject } {
+    let from = world.codec.u8(mut r)?
+    let height = world.codec.u32(mut r)?
+    let base = world.codec.u32(mut r)?
+    let held = world.codec.blob(mut r, MAX_ROUNDS)?
+    world.codec.done(r)?
+    // The sender's name is a claim. It only delays skipping that validator.
+    if from.to_u64() < n.validators.len() { n.heard[from.to_u64()] = n.now }
+    let mine = n.final_height()?
+    if height < mine { t.out.push(.Replay { from: height, to: mine }) }
+    let sent: u64 = 0
+    for x in n.rounds {
+        if sent >= MAX_ANSWERS { return }
+        if x.view <= base { continue }
+        let at = (x.view - base - 1).to_u64()
+        let theirs = if at < held.len() { held[at] } else { 0 }
+        let lacks = x.evidence() & (theirs ^ 255)
+        let p = x.slot ?? Proposal.none()
+        if lacks & HAS_NOTARIZED != 0 && n.index(p.hash) is .Some(j) {
+            let kind = if x.has(NOTARIZE) { NOTARIZE } else { FINALIZE }
+            t.out.push(.Reply(certified_message(n.tree[j].block, p.parent, kind, x.certs[kind.to_u64()])))
+            sent += 1
+        }
+        if lacks & HAS_FINALIZED != 0 {
+            t.out.push(.Reply(certificate_message(FINALIZE, x.view, p, x.certs[2])))
+            sent += 1
+        }
+        if lacks & HAS_NULLIFIED != 0 {
+            t.out.push(.Reply(certificate_message(NULLIFY, x.view, Proposal.none(), x.certs[1])))
+            sent += 1
+        }
+    }
+}
+
+// Transactions.
+
+/// A follower repeats its unconfirmed transactions, since any one host may have lost them.
+fn repeat_pool(n: Node, mut t: Turn) {
+    for tx in n.pool {
+        let w = std.bytes.Writer.new()
+        w.push_u8(TX)
+        world.codec.put_blob(mut w, tx)
+        t.out.push(.Broadcast(w.into_vec()))
     }
 }
 
 /// Admits a transaction that applies on top of the tip and the pool, and gossips it once.
-fn on_tx(mut n: Node, msg: [u8], mut r: std.bytes.Reader, mut out: Vec<Action>) fails { world.codec.Reject } {
+fn on_tx(mut n: Node, msg: [u8], mut r: std.bytes.Reader, mut t: Turn) fails { world.codec.Reject } {
     let tx = world.codec.blob(mut r, world.chain.MAX_TX)?
     world.codec.done(r)?
     if n.pool.contains(tx) { return }
@@ -480,61 +760,5 @@ fn on_tx(mut n: Node, msg: [u8], mut r: std.bytes.Reader, mut out: Vec<Action>) 
     let _ = world.chain.overlay(mut w, n.chain, n.pool)
     world.chain.apply(mut w, n.chain, tx)?
     n.pool.push(move tx)
-    out.push(.Broadcast(std.slice.to_vec(msg)))
-}
-
-/// Applies the three-block rule until it finds nothing new.
-fn Node.finalize(mut n: Node, mut out: Vec<Action>) fails { world.codec.Reject } {
-    let target: Option<world.codec.Digest> = .None
-    let top: u32 = 0
-    for i in 0..n.tree.len() {
-        let c = n.tree[i].block.epoch
-        if !n.notarized(n.tree[i]) { continue }
-        let .Some(p) = n.index(n.tree[i].block.parent) else { continue }
-        let b = n.tree[p].block.epoch
-        let grand = n.tree[p].block.parent
-        let a = if n.index(grand) is .Some(g) { n.tree[g].block.epoch } else { n.final_epoch }
-        if a + 1 == b && b + 1 == c && n.tree[p].block.height > top && n.rooted(i) {
-            top = n.tree[p].block.height
-            target = .Some(n.tree[p].hash)
-        }
-    }
-    let .Some(goal) = target else { return }
-    let path: Vec<world.codec.Digest> = []
-    let at = goal
-    while at != n.final_hash {
-        path.push(at)
-        let .Some(i) = n.index(at) else { fail world.codec.Reject { why: .BadBlock } }
-        at = n.tree[i].block.parent
-    }
-    path.reverse()
-    for h in path {
-        let .Some(i) = n.index(h) else { fail world.codec.Reject { why: .BadBlock } }
-        out.push(.Final { height: n.tree[i].block.height, cert: certificate(n.tree[i]) })
-        let done = n.tree[i].block.txs.clone()
-        n.pool.retain { t => !done.contains(t) }
-        n.world = n.tree[i].world.clone()
-        n.final_hash = h
-        n.final_epoch = n.tree[i].block.epoch
-    }
-    // Keep only descendants of the new head. Parents precede children, so one pass is enough.
-    let alive: Vec<world.codec.Digest> = [goal]
-    for x in n.tree {
-        if alive.contains(x.block.parent) { alive.push(x.hash) }
-    }
-    n.tree.retain { x => x.hash != goal && alive.contains(x.hash) }
-    n.prune_pool()?
-}
-
-/// Drops pooled transactions that no longer apply, unless an unfinalized block carries them.
-fn Node.prune_pool(mut n: Node) fails { world.codec.Reject } {
-    if n.pool.is_empty() { return }
-    let w = n.tip_world()
-    world.chain.begin_frame(mut w, world.chain.height(w)? + 1)?
-    let ok = world.chain.overlay(mut w, n.chain, n.pool)
-    let carried: Vec<Vec<u8>> = []
-    for x in n.tree {
-        for t in x.block.txs { carried.push(t.clone()) }
-    }
-    n.pool.retain { t => ok.contains(t) || carried.contains(t) }
+    t.out.push(.Broadcast(std.slice.to_vec(msg)))
 }

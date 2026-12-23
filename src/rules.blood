@@ -34,23 +34,27 @@ pub fn check_map(map: [u8]) fails { world.codec.Reject } {
     if gems == 0 || gems > 8 { fail world.codec.Reject { why: .BadMap } }
 }
 
-/// Runs the `setup` system. Seat `s` is always entity `s + 1`.
 pub fn begin(seed: world.codec.Digest, map: [u8]) -> world.ecs.World fails { world.codec.Reject } {
     check_map(map)?
+    setup(seed, map[4..])?
+}
+
+/// Runs the `setup` system over 64 checked tiles. Seat `s` is always entity `s + 1`.
+pub fn setup(seed: world.codec.Digest, tiles: [u8]) -> world.ecs.World fails { world.codec.Reject } {
     let w = world.ecs.World.new(.Match, world.schema.game())
     w.enter(world.schema.S_SETUP)
     w.put_words(world.schema.TICK, 0, [0])?
     w.put_digest(world.schema.SEED, 0, seed)?
-    w.put(world.schema.TILES, 0, std.slice.to_vec(map[4..]))?
+    w.put(world.schema.TILES, 0, std.slice.to_vec(tiles))?
     for seat in 0..2u32 {
         let e = w.spawn()?
-        let at = find_tile(map[4..], if seat == 0 { SPAWN_0 } else { SPAWN_1 })
+        let at = find_tile(tiles, if seat == 0 { SPAWN_0 } else { SPAWN_1 })
         w.put_words(world.schema.PAWN, e, [at % SIDE, at / SIDE, seat])?
         w.put_words(world.schema.PURSE, e, [0])?
     }
     let gems: u32 = 0
     for i in 0..64u32 {
-        if map[4 + i.to_u64()] == GEM_TILE {
+        if tiles[i.to_u64()] == GEM_TILE {
             let e = w.spawn()?
             w.put_words(world.schema.GEM, e, [i % SIDE, i / SIDE])?
             gems += 1
