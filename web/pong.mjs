@@ -79,8 +79,8 @@ function encodeInputPairs(inputs) {
   const out = new Uint8Array(inputs.length * 2);
   for (let i = 0; i < inputs.length; i++) {
     const pair = inputs[i];
-    out[i * 2] = pair[0] & 255;
-    out[i * 2 + 1] = pair[1] & 255;
+    out[i * 2] = inputByte(pair[0]);
+    out[i * 2 + 1] = inputByte(pair[1]);
   }
   return out;
 }
@@ -138,7 +138,7 @@ export function pongInit(engine, { seed = 1, winScore = DEFAULT_WIN_SCORE } = {}
 
 /** Advances a Pong state by one tick, returning `{ state, delta, view }`. */
 export function pongStep(engine, state, a = PONG_IDLE, b = PONG_IDLE) {
-  const r = new Reader(engine.call(OPS.PONG_STEP, blob(state), u8(a), u8(b)));
+  const r = new Reader(engine.call(OPS.PONG_STEP, blob(state), u8(inputByte(a)), u8(inputByte(b))));
   const next = r.blob();
   const delta = r.blob();
   const view = readPongView(r);
@@ -146,14 +146,19 @@ export function pongStep(engine, state, a = PONG_IDLE, b = PONG_IDLE) {
   return { state: next, delta, view };
 }
 
-/** Advances a Pong state by `inputs.length` ticks in a single WASM call. */
+/** Advance through the log in batches bounded by the Blood ABI. */
 export function pongStepMany(engine, state, inputs) {
   const pairs = encodeInputPairs(inputs);
-  const r = new Reader(engine.call(OPS.PONG_STEP_MANY, blob(state), u32(inputs.length), pairs));
-  const next = r.blob();
-  const view = readPongView(r);
-  if (!r.done) throw new Error('trailing pongStepMany bytes');
-  return { state: next, view };
+  let view;
+  const limit = 100_000;
+  for (let at = 0; at < inputs.length || at === 0; at += limit) {
+    const chunk = pairs.subarray(2 * at, 2 * (at + limit));
+    const r = new Reader(engine.call(OPS.PONG_STEP_MANY, blob(state), u32(chunk.length / 2), chunk));
+    state = r.blob();
+    view = readPongView(r);
+    if (!r.done) throw new Error('trailing pongStepMany bytes');
+  }
+  return { state, view };
 }
 
 /** Decodes the display view of a Pong state blob. */
@@ -232,9 +237,11 @@ export class PongSession {
   }
 
   reset(seed = this.seed, winScore = this.winScore) {
+    replayWord(seed);
+    replayWord(winScore);
+    const { state, view } = pongInit(this.engine, { seed, winScore });
     this.seed = seed;
     this.winScore = winScore;
-    const { state, view } = pongInit(this.engine, { seed, winScore });
     this.state = state;
     this.view = view;
     this.cursor = 0;
@@ -246,14 +253,19 @@ export class PongSession {
 
   get historyLength() { return this.inputs.length; }
 
-  /** Steps one tick incrementally. If scrubbed into the past, truncates the discarded future branch. */
-  step(a = PONG_IDLE, b = PONG_IDLE) {
+  // Only a successfully executed event can replace a future branch.
+  #truncateFuture() {
     if (this.cursor < this.inputs.length) {
       this.inputs.length = this.cursor;
       this.deltas.length = this.cursor;
       for (const k of [...this.checkpoints.keys()]) if (k > this.cursor) this.checkpoints.delete(k);
     }
+  }
+
+  /** Steps one tick incrementally. If scrubbed into the past, truncates the discarded future branch. */
+  step(a = PONG_IDLE, b = PONG_IDLE) {
     const { state, delta, view } = pongStep(this.engine, this.state, a, b);
+    this.#truncateFuture();
     this.inputs.push([a, b]);
     this.deltas.push(delta);
     this.cursor++;
@@ -263,20 +275,17 @@ export class PongSession {
     return view;
   }
 
-  /** Batches many ticks into one WASM call for fast-forward or replay loading. */
+  /** Freeze the input sequence before truncating a branch, even if passed this.inputs. */
   stepMany(pairs) {
-    if (this.cursor < this.inputs.length) {
-      this.inputs.length = this.cursor;
-      this.deltas.length = this.cursor;
-      for (const k of [...this.checkpoints.keys()]) if (k > this.cursor) this.checkpoints.delete(k);
-    }
     if (!pairs.length) return this.view;
-    const { state, view } = pongStepMany(this.engine, this.state, pairs);
-    for (const p of pairs) {
-      this.inputs.push([p[0], p[1]]);
+    const events = Array.from(pairs, ([a, b]) => [a, b]);
+    const { state, view } = pongStepMany(this.engine, this.state, events);
+    this.#truncateFuture();
+    for (const event of events) {
+      this.inputs.push(event);
       this.deltas.push(null);
     }
-    this.cursor += pairs.length;
+    this.cursor += events.length;
     this.state = state;
     this.view = view;
     this.checkpoints.set(this.cursor, state);
@@ -528,6 +537,14 @@ export function platformer(engine, inputs = [], { seed = 1 } = {}) {
 }
 
 export class PlatformerSession {
+  #actions = new Actions();
+  exportReplay() { return { seed: this.seed, inputs: [...this.#actions.bytes()] }; }
+  static fromReplay(engine, { seed, inputs }) {
+    replayWord(seed);
+    const game = new PlatformerSession(engine, { seed });
+    for (const input of inputs) game.step(inputByte(input));
+    return game;
+  }
   constructor(engine, { seed = 1 } = {}) {
     this.engine = engine;
     this.seed = seed;
@@ -535,16 +552,19 @@ export class PlatformerSession {
   }
 
   reset(seed = this.seed) {
-    this.seed = seed;
+    replayWord(seed);
     const r = new Reader(engineCallInitPlat(this.engine, seed));
+    this.seed = seed;
     this.state = r.blob();
     this.view = readPlatformerView(r);
+    this.#actions.length = 0;
     this.deltas = [];
     return this.view;
   }
 
   step(input = PLAT_IDLE) {
-    const {state,delta,view}=platformerStep(this.engine,this.state,input);
+    const {state,delta,view}=platformerStep(this.engine,this.state,inputByte(input));
+    this.#actions.append(input);
     this.state=state;
     this.deltas.push(delta);
     this.view=view;
@@ -553,10 +573,12 @@ export class PlatformerSession {
 
   undo() {
     if (!this.deltas.length) return this.view;
-    const delta = this.deltas.pop();
+    const delta = this.deltas.at(-1);
     const r = new Reader(this.engine.call(OPS.PLAT_UNDO, blob(this.state), blob(delta)));
     this.state = r.blob();
     this.view = readPlatformerView(r);
+    this.deltas.pop();
+    this.#actions.length--;
     return this.view;
   }
 }
@@ -571,29 +593,93 @@ export function platformerStep(engine,state,action) {
   return {state:r.blob(),delta:r.blob(),view:readPlatformerView(r)};
 }
 
-/** Keep a fixed amount of render history. Seeking never changes the live state. */
-export class Practice {
-  constructor(engine,steps=false,capacity=3600) {
-    if(!Number.isInteger(capacity)||capacity<2||capacity>18000)throw RangeError('Invalid replay capacity');
-    this.frames=new Array(capacity);
-    this.engine=engine;
-    this.steps=steps;
-    const start=steps?new PlatformerSession(engine):pongInit(engine);
-    this.state=start.state;
-    this.view=start.view;
-    this.frames[0]=start.view;
+/** Packed actions survive eviction of the much larger render views. */
+class Actions {
+  #data = new Uint8Array(256);
+  length = 0;
+  append(value) {
+    if (this.length === this.#data.length) {
+      const next = new Uint8Array(this.length * 2);
+      next.set(this.#data);
+      this.#data = next;
+    }
+    this.#data[this.length++] = value;
   }
-  get first(){ return Math.max(0,this.view.tick+1-this.frames.length); }
-  step(action) {
-    if(this.view.finished)return this.view;
-    const result=this.steps?platformerStep(this.engine,this.state,action):pongStep(this.engine,this.state,action,PONG_AI);
-    this.state=result.state;
-    this.view=result.view;
-    this.frames[this.view.tick%this.frames.length]=this.view;
+  bytes(from = 0, to = this.length) { return this.#data.slice(from, to); }
+}
+
+function replayWord(value) {
+  if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) throw new RangeError('Expected unsigned 32-bit replay setting');
+}
+
+function inputByte(action) {
+  if (!Number.isInteger(action) || action < 0 || action > 255) throw new RangeError('Expected an input byte');
+  return action;
+}
+
+// Retain one checkpoint per 32 ticks in the seek window, plus the one right before it.
+// Scrubbing re-executes at most 31 inputs without moving the live clock.
+const STRIDE = 32;
+export class Practice {
+  #actions = new Actions();
+  #checkpoints = new Map();
+  #lastSeek;
+  constructor(engine, steps = false, capacity = 3600, seed = 1) {
+    if (!Number.isInteger(capacity) || capacity < 2 || capacity > 18000) throw RangeError('Invalid replay capacity');
+    if (typeof steps !== 'boolean') throw new RangeError('Invalid practice game');
+    replayWord(seed);
+    this.capacity = capacity;
+    this.engine = engine;
+    this.seed = seed;
+    this.steps = steps;
+    const start = steps ? new PlatformerSession(engine, { seed }) : pongInit(engine, { seed });
+    this.state = start.state;
+    this.view = start.view;
+    this.#checkpoints.set(0, start.state);
+  }
+
+  get first() { return Math.max(0, this.view.tick + 1 - this.capacity); }
+
+  step(action = 0) {
+    if (this.view.finished) return this.view;
+    inputByte(action);
+    const result = this.steps ? platformerStep(this.engine, this.state, action)
+      : pongStep(this.engine, this.state, action, PONG_AI);
+    this.#actions.append(action);
+    this.state = result.state;
+    this.view = result.view;
+    if (this.view.tick % STRIDE === 0) this.#checkpoints.set(this.view.tick, result.state);
+    if (this.first && this.first % STRIDE === 0) this.#checkpoints.delete(this.first - STRIDE);
     return this.view;
   }
-  at(tick){
-    if(!Number.isInteger(tick)||tick<this.first||tick>this.view.tick)throw RangeError('Frame outside replay window');
-    return this.frames[tick%this.frames.length];
+
+  at(tick) {
+    if (!Number.isInteger(tick) || tick < this.first || tick > this.view.tick) throw RangeError('Frame outside replay window');
+    if (tick === this.#lastSeek?.tick) return this.#lastSeek;
+    const base = tick - tick % STRIDE;
+    const state = this.#checkpoints.get(base);
+    const actions = this.#actions.bytes(base, tick);
+    if (this.steps) {
+      const r = new Reader(this.engine.call(OPS.PLAT_STEP_MANY, blob(state), u32(actions.length), actions));
+      r.blob();
+      this.#lastSeek = readPlatformerView(r);
+    } else {
+      const pairs = Array.from(actions, action => [action, PONG_AI]);
+      this.#lastSeek = pongStepMany(this.engine, state, pairs).view;
+    }
+    return this.#lastSeek;
+  }
+
+  exportReplay() { return { steps: this.steps, seed: this.seed, inputs: [...this.#actions.bytes()] }; }
+
+  static fromReplay(engine, { steps, seed, inputs }, capacity) {
+    replayWord(seed);
+    if (!Array.isArray(inputs) && !(inputs instanceof Uint8Array)) throw new TypeError('Invalid input stream');
+    const sim = new Practice(engine, steps, capacity, seed);
+    for (const input of inputs) {
+      if (sim.view.finished) throw RangeError('Event after game over');
+      sim.step(inputByte(input));
+    }
+    return sim;
   }
 }

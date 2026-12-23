@@ -68,3 +68,20 @@ const at0 = session.scrub(0);   // instant seek without discarding recorded hist
 ```
 
 **Experimental reference code.** Intended for local development and testing; not audited for production deployment.
+
+## Replaying practice
+
+The arcade records one player input byte per accepted tick, including idle ticks. Pong uses the built-in opponent. The renderer keeps sparse checkpoints for the seek window. A seek replays at most 31 inputs from the nearest checkpoint. The log survives eviction of the checkpoints. Arcade practice lives in memory for the current run. SDK consumers can keep an export across reloads.
+
+```js
+import { Practice } from './pong.mjs';
+
+const run = new Practice(engine, true); // Sky Steps. Omit true for Pong.
+for (const input of [4, 4, 0, 6, 4]) run.step(input);
+const events = JSON.stringify(run.exportReplay());
+const copy = Practice.fromReplay(engine, JSON.parse(events));
+```
+
+Only the game choice, seed and ordered actions are needed. Use the same engine version. The Blood tick functions rebuild velocities, collisions, scores and change stamps. The format carries no private keys, frame timestamps, world snapshots or deltas. Local recordings are unsigned and do not prove a score to validators.
+
+`PlatformerSession.exportReplay()` records the current branch as seed and inputs. `PlatformerSession.fromReplay(engine, recording)` restores it. In `PongSession`, seeking preserves the future until a new input succeeds.

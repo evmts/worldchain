@@ -6,6 +6,23 @@ The shared lobby advances by blocks. A match advances by signed ticks. Both use 
 
 The built-in game is Gem Rush. A new game is content: a WebAssembly file of at most 512 bytes, published as a map row without touching genesis. Blood [compiles](../src/game_build.blood), [checks and interprets](../src/game_wasm.blood) it. The accepted subset has no loops, memory or trapping instructions, so its cost is known before a match and it needs no gas meter. [API.md](../API.md) describes the format and the studio. The [fixed-point 2D engine](physics.md) powers two local practice games. It is separate from the cartridge instruction set. There is no Bevy compatibility layer.
 
+## Ordered event streams
+
+Each world has its own ordered history. To recover state at tick `n`, start at genesis or a verified checkpoint and execute the accepted events through tick `n` with the same engine and game content.
+
+| Stream | Starting point | What fixes the order | Derived state |
+| --- | --- | --- | --- |
+| [Lobby](../host/node.mjs) | Genesis | Finalized height, then transaction index. The block clock and expiry systems run first, including on empty blocks. | Identities, grants, balances, seats, scores, leases, commitments |
+| [Two-seat match](../src/channel.blood) | Finalized opening and verified game bytes | Signed tick number and action pair in seat order, including idle inputs | Board, movement, pickups, scores, state root |
+| [Private room](rooms.md) | Committed private state for a roster epoch | Operator steps with signed inputs and member acknowledgements, ordered by epoch and sequence | Private game state and the next commitment |
+| [Physics practice](physics.md) | Game, seed and initial settings | One input per fixed simulation tick, including idle and bot commands | Positions, contacts, velocities, trigger changes, scores and render views |
+
+The lobby orders channel openings and settlements. Independent games run concurrently. A missed or duplicated network packet does not set the order of play. A predicted input may be displayed immediately, but the [rollback engine](rollback.md) reconciles it against verified history. Frame rate controls presentation. Wall time never determines a collision.
+
+Keep the distinction between **inputs** and **effects**. The block's event root commits to the ECS writes produced by execution. Replaying a transaction and then applying those writes again would double-count its effects. The same applies to a physics input and its scene delta. Use the delta for fast undo or rendering, or replay the input to recompute the result.
+
+State commitments verify bytes, but cannot reconstruct missing content. Keep maps and private checkpoint bytes available to the parties that need them. Keep signing keys, durable validator vote records and unreleased local actions separately. Replaying public blocks cannot recover them.
+
 ## What is agreed
 
 The [registry](../src/schema.blood) declares schedules, row sizes, allowed writes, spawn permissions and placement. The [engine](../src/ecs.blood) checks writes at the table boundary. Entity lifetime and canonical order are part of the encoded world. A system cannot write a renderer field into a block.

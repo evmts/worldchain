@@ -13,6 +13,8 @@ export const RoomMsg = { INPUT: 1, STEP: 2, ACK: 3, PROOF: 4 };
 export const ROOM_LIVE = 0, ROOM_CLOSED = 1;
 /** Blocks. The longest term a room may ask for. Matches `world.rooms.MAX_TERM`. */
 export const MAX_TERM = 7200;
+/** Bytes. Past this, a client's log is folded into a new anchor at the next agreed state. */
+export const MAX_LOG = 32768;
 
 /** Signs with a development seed. Never use one that guards anything. */
 export async function seedSigner(seed) {
@@ -61,7 +63,7 @@ export function parseTerms(d) {
 
 const roster = (members) => list([...members].sort((a, b) => a - b).map(u32));
 const readConsent = (r) => ({ index: r.u32(), serial: r.u32(), digest: r.take(32), fresh: r.u8() === 1 });
-const signed = async (signer, { index, serial, digest, fresh }) => ({ index, serial, fresh, sig: await signer.sign(digest, true) });
+const signed = async (signer, c) => ({ index: c.index, serial: c.serial, fresh: c.fresh, sig: await signer.sign(c.digest, true) });
 
 /** Everything about rooms that needs no session. An offer is `{ terms, state, salt, content }`. */
 export class Rooms {
@@ -108,6 +110,10 @@ export class Rooms {
  * lost, repeated or reordered; call `resend` on a timer. `store` needs `get` and `put`, and must
  * finish a write before `put` resolves.
  *
+ * What it saves is an anchor, which is a session, and a log of the messages accepted since, in
+ * order. `session` and `view` are derived: only `#apply` and `#anchor` change them, and `load`
+ * gets them back by applying the log again.
+ *
  * `rules` is only for content other than a race: `step(state, inputs, view)` and, for changes of
  * roster, `rebase(state, from, to)`. Both return the next state's bytes and must be
  * deterministic. `inputs` is a list of `{ seat, account, data }`.
@@ -115,25 +121,40 @@ export class Rooms {
 export class RoomClient {
   #tail = Promise.resolve();
   #early = [];
+  #committed; // A timer may call resend while a new write is in flight.
 
   constructor({ rooms, signer, store, send, rules = null }) { Object.assign(this, { rooms, engine: rooms.engine, signer, store, send, rules }); }
 
   /** Begins at the state the chain holds for `room`, after its terms are final. */
   static async start(options, world, room, { content, salt, state }) {
     const c = new RoomClient(options);
-    c.session = c.engine.call(113, blob(world), u32(room), blob(content), salt, blob(state));
+    c.#anchor(c.engine.call(113, blob(world), u32(room), blob(content), salt, blob(state)));
     c.sent = [];
-    c.#read();
     await c.#save();
     return c;
   }
 
-  /** Resumes a saved room, or returns null. */
+  /**
+   * Resumes a saved room by replaying its log, or returns null. Nothing is signed, sent or
+   * written. Refuses a save that does not replay to exactly the session it was made from.
+   */
   static async load(options, room) {
     const saved = await options.store.get(`room:${room}`);
     if (!saved) return null;
-    const c = Object.assign(new RoomClient(options), { session: saved.session, sent: saved.sent });
-    c.#read();
+    const c = new RoomClient(options);
+    // Saves from before the log hold `session` and `sent` alone. That session is the anchor.
+    const legacy = saved.session && !('anchor' in saved || 'head' in saved || 'log' in saved);
+    if (!Array.isArray(saved.sent)) throw new Refused('Diverged');
+    if (!legacy && (!saved.anchor || !Array.isArray(saved.log) || !saved.head)) throw new Refused('Diverged');
+    c.#anchor(legacy ? saved.session : saved.anchor);
+    if (c.view.room.entity !== room) throw new Refused('Diverged');
+    c.#checkAnchor();
+    c.sent = saved.sent;
+    if (!legacy) {
+      for (const message of saved.log) c.#apply(message);
+      if (saved.log.length !== c.log.length || !same(saved.head, c.#checksum())) throw new Refused('Diverged');
+    }
+    c.#committed = { session: c.session, sent: c.sent };
     return c;
   }
 
@@ -169,12 +190,13 @@ export class RoomClient {
 
   /** Takes a message from the network. Returns whether it changed anything. */
   receive(message) {
+    message = new Uint8Array(message); // It may be kept, and the caller may reuse its buffer.
     return this.#run(async (out) => {
       const took = await this.#take(message, out);
       for (let again = took; again;) {
         again = false;
         for (const m of this.#early.splice(0)) {
-          try { again = await this.#take(m, out) || again; } catch (e) { if (!(e instanceof Refused)) throw e; }
+          again = await this.#take(m, out, true) || again;
         }
       }
       return took;
@@ -182,13 +204,13 @@ export class RoomClient {
   }
 
   /** Sends again whatever the others may still be missing. */
-  resend() { return this.#deliver(this.sent); }
+  resend() { return this.#deliver(this.#committed.sent); }
 
   /** The transaction that records the newest state every member signed, or closes the room. */
-  checkTx() { return this.engine.call(120, blob(this.session)); }
+  checkTx() { return this.engine.call(120, blob(this.#committed.session)); }
 
   /** Reads final chain state again. `StaleOpen` means a new roster took over, `NoChannel` that the room ended. */
-  sync(world) { return this.#run(async () => { this.session = this.engine.call(114, blob(world), blob(this.session)); }); }
+  sync(world) { return this.#run(async () => this.#observe(this.engine.call(114, blob(world), blob(this.session)))); }
 
   /** Terms for a new roster, operator or term, from the current agreed state. */
   offerTurn(world, { operator = this.view.room.operator, members = this.view.accounts, term = this.view.room.term } = {}) {
@@ -206,29 +228,36 @@ export class RoomClient {
     return this.#run(async () => {
       const given = this.rules && state.length ? this.rules.rebase(this.view.agreedState, this.view.accounts, parseTerms(terms).members) : NONE;
       const r = new Reader(this.engine.call(122, this.rooms.chain, blob(world), blob(this.session), blob(terms), salt, blob(state), this.signer.key, blob(given)));
-      this.session = r.blob();
-      const c = readConsent(r);
-      this.#read();
-      await this.#save(); // The hold must survive a crash before the signature can leave.
-      return signed(this.signer, c);
-    });
+      this.#observe(r.blob());
+      return readConsent(r);
+    }, consent => signed(this.signer, consent));
   }
 
   // One call at a time. If anything fails before the save, the client is as it was.
-  #run(f) {
+  #run(f, afterSave) {
     const run = this.#tail.then(async () => {
-      const before = { session: this.session, sent: this.sent, view: this.view };
+      const before = { session: this.session, anchor: this.anchor, log: this.log, sent: this.sent, view: this.view };
+      const early = this.#early.slice();
       const out = [];
       let result;
       try {
         result = await f(out);
-        this.sent = [...this.sent, ...out];
-        this.#read();
+        // A repeated play still sends, but only one copy needs to survive a crash.
+        this.sent = this.sent.slice();
+        for (const [to, msg] of out) {
+          if (!this.sent.some(([dest, data]) => dest === to && same(data, msg))) this.sent.push([to, msg]);
+        }
+        // Only an agreed state can be checked on its own later, so only there may the log go.
+        if (this.view.agreed && this.log.reduce((n, m) => n + m.length, 0) > MAX_LOG) this.#anchor(this.session);
         await this.#save();
       } catch (e) {
+        this.#early = early;
         Object.assign(this, before);
         throw e;
       }
+      // A turn hold must be durable before signing. If the signer refuses, keep
+      // the same hold in memory and on disk, without a second write.
+      if (afterSave) result = await afterSave(result);
       return { result, out };
     });
     this.#tail = run.catch(() => {});
@@ -243,7 +272,7 @@ export class RoomClient {
   async #deliver(messages) {
     for (const [to, m] of messages) {
       if (to === 'operator' && this.operates) continue;
-      try { await this.send(m, to); } catch { /* Lost. */ }
+      try { await this.send(m.slice(), to); } catch { /* Lost. */ }
     }
   }
 
@@ -255,18 +284,48 @@ export class RoomClient {
     return message;
   }
 
-  #apply(message) {
-    let given = NONE;
-    if (this.rules && message[0] === RoomMsg.STEP) {
-      const r = new Reader(message.subarray(9 + 32));
-      given = this.#next(r.many((r) => {
-        const x = { seat: r.u8(), data: r.blob() };
-        r.take(64);
-        return { ...x, account: this.view.accounts[x.seat] };
-      }));
-    }
-    this.session = this.engine.call(118, blob(this.session), blob(message), blob(given));
+  /** Starts the log again from `session`. */
+  #anchor(session) {
+    Object.assign(this, { session, anchor: session, log: [] });
     this.#read();
+  }
+
+  /** The chain row and a hold come from chain state, which the log does not carry. */
+  #observe(session) { if (!same(session, this.session)) this.#anchor(session); }
+
+  /** An agreed anchor must match the chain's commitment or carry every member's signature. */
+  #checkAnchor() {
+    const { room, seq, commit, provenSeq } = this.view;
+    if (seq === room.seq) {
+      if (!same(commit, room.commit)) throw new Refused('Diverged');
+    } else if (provenSeq === seq) this.engine.call(118, blob(this.anchor), blob(this.engine.call(119, blob(this.anchor))), blob(NONE));
+  }
+
+  /** The only way a message changes the session, live or replayed. */
+  #apply(message) {
+    const receive = given => this.engine.call(118, blob(this.session), blob(message), blob(given));
+    let session;
+    try {
+      session = receive(NONE);
+    } catch (error) {
+      // For external rules Blood's take_step verifies ordering, bounds and signatures
+      // before external([]) returns BadContent. Only then may the host run the game.
+      if (!this.rules || message[0] !== RoomMsg.STEP ||
+          !(error instanceof Refused) || error.why !== 'BadContent') throw error;
+      const r = new Reader(message.subarray(9 + 32));
+      const inputs = r.many(r => {
+        const seat = r.u8(), data = r.blob();
+        r.take(64);
+        return { seat, data, account: this.view.accounts[seat] };
+      });
+      r.take(64);
+      if (!r.done) throw new Refused('Trailing');
+      session = receive(this.#next(inputs));
+    }
+    if (same(session, this.session)) return false; // A repeat. Logging it would let a peer grow the log.
+    Object.assign(this, { session, log: [...this.log, message] });
+    this.#read();
+    return true;
   }
 
   #next(inputs) { return this.rules.step(this.view.state, inputs, this.view); }
@@ -282,15 +341,19 @@ export class RoomClient {
     if (this.operates && this.view.agreed && this.view.provenSeq === this.view.seq) out.push(['all', this.engine.call(119, blob(this.session))]);
   }
 
-  async #take(message, out) {
+  async #take(message, out, buffered = false) {
     if (message.length < 9) throw new Refused('Truncated');
     const head = new Reader(message);
     const kind = head.u8(), epoch = head.u32(), seq = head.u32();
     const complete = this.view.agreed;
     const closed = this.view.closed;
-    try { this.#apply(message); } catch (e) {
+    try { if (!this.#apply(message)) return false; } catch (e) {
       // For another moment: keep it if it is early, drop it if it is late.
-      if (!(e instanceof Refused) || e.why !== 'BadTick' && !(e.why === 'NotFinished' && kind === RoomMsg.STEP)) throw e;
+      if (!(e instanceof Refused)) throw e;
+      if (e.why !== 'BadTick' && !(e.why === 'NotFinished' && kind === RoomMsg.STEP)) {
+        if (buffered) return false;
+        throw e;
+      }
       if (epoch === this.view.room.epoch && seq >= this.view.seq && this.#early.length < EARLY) this.#early.push(message);
       return false;
     }
@@ -314,7 +377,21 @@ export class RoomClient {
     this.view = v;
   }
 
-  #save() { return this.store.put(`room:${this.view.room.entity}`, { session: this.session, sent: this.sent }); }
+  // Check the exact order as well as the projection. Different message orders
+  // may yield identical game bytes, and a pending input has no effect on the root.
+  #checksum() {
+    const outbox = this.sent.map(([to, data]) => cat(blob(new TextEncoder().encode(to)), blob(data)));
+    return this.engine.contentDigest(cat(this.rooms.chain, blob(this.anchor), list(this.log.map(blob)),
+      list(outbox), blob(this.session)));
+  }
+
+  // One record, so one write is the commit. An older SDK finds no `session` in it and stops,
+  // where a stale one would let it sign a step twice.
+  async #save() {
+    const { anchor, log, sent } = this;
+    await this.store.put(`room:${this.view.room.entity}`, { anchor, log, head: this.#checksum(), sent });
+    this.#committed = { session: this.session, sent };
+  }
 }
 
 const TILES = { '.': 0, '#': 1, S: 2, F: 3 };

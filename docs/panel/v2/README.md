@@ -24,6 +24,12 @@ Each reviewer saw the integrated work in progress. Findings were checked against
 - **Rooms.** Reject conflicting proofs at one sequence, preserve the last agreement across a split step, constrain renewal after revocation and validate membership when drafting.
 - **Games and client.** Preserve change stamps on undo, test patrol deaths, accept independent cartridges, keep drafts and cached games available offline and suppress a late signature after leaving a queue.
 
+## Ordered event streams
+
+All three proposals kept ordering local to each game. Opus led [room recovery](../../rooms.md#what-a-client-saves). Astra tested [reconstruction from genesis](../../../test/streams.test.mjs) in a fresh engine after discarding the recorded state roots. Neon's physics work informed the [practice replay](../../physics.md#replaying-practice) format. The integrated version packs one byte per tick in memory and exports ordinary arrays so JSON round trips preserve every input.
+
+Cross-review led to tests for interrupted writes, retrying an early message, validating a step before calling custom rules, restoring the exact settlement transaction and rejecting invalid replay settings. [The design](../../design.md#ordered-event-streams) identifies the inputs and derived state for each stream.
+
 ## Boundaries
 
 The browser and host still use JavaScript for platform integration. The two-seat settlement path runs bounded grid games. Physics games run locally. The room SDK needs a transport. General networked physics, 3D rendering, native engine integrations, a public validator network, account recovery and real operator payouts remain outside this build.

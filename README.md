@@ -1,6 +1,6 @@
 # Worldchain
 
-Build a game in your browser, publish it as WebAssembly, and play it in a state channel. The shared chain is the lobby. During a match, players run the game locally and exchange signed actions through an operator. Validators replay the result at settlement.
+Build a game in your browser, publish it as WebAssembly, and play it in a state channel. The shared chain is the lobby. Each game has its own [ordered event stream](docs/design.md#ordered-event-streams). During a match, players run the game locally and exchange signed actions through an operator. Validators replay the result at settlement.
 
 ![Worldchain Arcade with the Gem Rush board, games from the network and local practice](docs/arcade.png)
 

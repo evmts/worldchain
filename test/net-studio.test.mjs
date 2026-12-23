@@ -13,6 +13,25 @@ test('create, export, playtest, sign, deploy, match, spectate, replay and revoke
   const shot=async(name)=>{if(process.env.SHOTS)await page.screenshot({path:process.env.SHOTS+'/'+name+'.png',fullPage:true});};
   const click=selector=>page.locator(selector).click();
   const wait=selector=>page.waitForSelector(selector);
+  async function verifyPhysicsReplay(){
+    // Seek through the same UI as the player. Compare pixels after the renderer
+    // has drawn a frame, then return to the unchanged live timeline.
+    const slider=page.locator('#tick');
+    const frame=()=>page.locator('#board').evaluate(async canvas=>{
+      await new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(ok)));
+      return canvas.toDataURL();
+    });
+    await slider.press('Home');
+    await page.locator('#moment').filter({hasText:/Paused · Tick 0 /}).waitFor();
+    const first=await frame(), head=Number(await slider.getAttribute('max'));
+    await slider.press('End');
+    assert.ok(await frame()!==first,'last physics frame should differ from the initial frame');
+    await slider.press('Home');
+    assert.ok(await frame()===first,'replaying tick zero should reproduce the original pixels');
+    assert.equal(Number(await slider.getAttribute('max')),head);
+    await click('#resume');
+    await until('resumed practice clock',async()=>Number(await slider.getAttribute('max'))>head);
+  }
   try {
     await authenticator(page);
     page.setDefaultTimeout(16_000);
@@ -32,6 +51,7 @@ test('create, export, playtest, sign, deploy, match, spectate, replay and revoke
     await wait('body[data-phase=practice]');
     await until('paddle simulation',async()=>Number(await page.locator('#tick').getAttribute('max'))>12);
     await shot('pong');
+    await verifyPhysicsReplay();
     await click('#back');
     await page.getByRole('button',{name:/Sky Steps/}).click();
     await wait('body[data-phase=practice]');
@@ -39,6 +59,7 @@ test('create, export, playtest, sign, deploy, match, spectate, replay and revoke
     await until('platformer clock',async()=>Number(await page.locator('#tick').getAttribute('max'))>15);
     await page.keyboard.up('ArrowRight');
     await shot('platform');
+    await verifyPhysicsReplay();
     await click('#back');
     await click('nav [data-page="1"]');
     await page.locator('#field-name').fill('Comet Dash');

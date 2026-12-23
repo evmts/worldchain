@@ -52,7 +52,7 @@ submit(client.checkTx());          // record the newest state everyone signed
 ```
 
 - **`send(message, to)`** delivers bytes to `'operator'` or `'all'`. Messages may be lost, repeated or reordered. Call `client.resend()` on a timer. No relay ships with the hub yet, so you supply this function.
-- **`store`** needs `get` and `put`. The client saves before it sends, so a crash cannot make it sign two results for one step. Two clients on one store can.
+- **`store`** needs `get` and `put`, and one `put` must be atomic. The client saves before it sends, so a crash cannot make it sign two results for one step. Two clients on one store can.
 - **`signer`** is `{ key, sign(digest) }`. `walletSigner(store)` uses a wallet's access key, which needs the play scope. `seedSigner(seed)` is for tests.
 - **The offer** holds the private state and its salt. Send it only to members. Someone who is leaving gets `{ terms }` alone.
 
@@ -66,6 +66,35 @@ const offer = client.offerTurn(finalWorld, { members: [2, 5], operator: 5 });
 ```
 
 When the turn is final, `client.sync` refuses with `StaleOpen`. Start a new client from the offer.
+
+## What a client saves
+
+Each client saves a starting session (the **anchor**) and an ordered **log** of subsequent accepted messages, including its own. Replaying that log reconstructs the game state, roster view and pending signatures.
+
+```
+anchor ─ input ─ input ─ step ─ ack ─ ack ─ input ─ step ─ …     →  session, view
+```
+
+| Field of `room:<entity>` | Holds |
+| --- | --- |
+| `anchor` | The session the log starts from |
+| `log` | Accepted messages, byte for byte as signed, in the order this client accepted them |
+| `head` | Blood content digest covering chain ID, anchor, ordered log, resend queue and reconstructed session |
+| `sent` | Messages awaiting possible retransmission |
+
+`RoomClient.load` applies the log to the anchor through the same operation that handles live messages, so signatures, turn order and rules are all checked again. It signs nothing, sends nothing, writes nothing and needs no key. If the result is not exactly the session that was saved, `load` refuses and leaves the record alone. The checksum detects local corruption. It cannot protect against replacement or rollback of the entire store. Two members can accept inputs and acks in different orders. Their steps are in the same order, because each step names the commitment it starts from.
+
+The client advances the anchor and discards earlier events in three cases.
+
+1. **`sync` observes a chain update** such as a recorded checkpoint or an expired hold. The message log alone cannot reconstruct chain updates.
+2. **`consentTurn` puts play on hold** before the client signs new terms.
+3. **The log exceeds 32,768 bytes (`MAX_LOG`)** and every member has signed the current state. The operator’s signature alone cannot trigger this compaction.
+
+For an agreed anchor, `load` checks the chain commitment or verifies every member’s signature. An anchor made by `sync` or `consentTurn` in the middle of a step cannot be checked until that step's acks arrive.
+
+- **Saves from earlier releases load.** Their session becomes the first anchor. An earlier release cannot read a new save, so do not roll back with rooms open.
+- **Rules for other content run again on load.** Ship changed rules as new content. If a room's rules change under it, `load` refuses with `Diverged`.
+- **Full replays need a separate archive.** Save the initial anchor and each log segment before compaction. Keep private inputs confidential.
 
 ## Nested rooms
 
@@ -81,9 +110,10 @@ A room can name a `parent`. Its members must all sit in the parent, and it canno
 | Term | 2 to 7,200 blocks for SDK openings, 1 to 7,200 on a turn | A lapsed room must not be opened again |
 | State and content | 65,536 bytes | |
 | Input | 64 bytes, one per member per step | |
+| Saved log | 32,768 bytes, then folded at the next agreed state | Bounds each write and the replay on load |
 
 - **Accounts are free, so 16 rooms can be filled by one person.** There is no fee or deposit to stop that. Rows free up at their deadlines.
-- **Deadlines count blocks.** An idle chain makes none, so an idle room does not age and a held turn does not go stale until someone uses the chain.
+- **Deadlines count blocks.** An open room keeps blocks coming, even with no player input. A stalled validator quorum stops the clock.
 - **Hash-only is not anonymous.** The chain shows who sits in a room, who operates it, and how often it is recorded. The salt hides the state. Any member can reveal it, and members see everything, including each other's inputs.
 - **An access key stays pinned to its room** after it expires or is revoked. The chain can still record a checkpoint within that term. A missing or expired play grant stops the checkpoint from extending the deadline. A revoked key cannot approve new terms. The account's root can sign the next turn to replace that key. The room SDK uses the pinned key for live messages. After an explicit wallet lock, a retained wallet signer will refuse further signatures.
 

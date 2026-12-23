@@ -76,6 +76,27 @@ test('pong(engine, inputs) returns display-pixel geometry, serves, bounces, and 
   assert.throws(() => pong(engine, [[42, PONG_IDLE]]), refused('BadInput'));
 });
 
+test('rejected or empty inputs after seeking preserve the entire Pong stream', () => {
+  const game = new PongSession(engine, { checkpointEvery: 1 });
+  const inputs = [[0, 1], [1, 2], [0, 0]];
+  for (const pair of inputs) game.step(...pair);
+  const end = game.state;
+  game.scrub(1);
+  const before = game.state;
+  assert.throws(() => game.step(7, 0), refused('BadInput'));
+  assert.throws(() => game.stepMany([[0, 0], [0, 7]]), refused('BadInput'));
+  game.stepMany([]);
+  assert.equal(game.cursor, 1);
+  assert.deepEqual(game.state, before);
+  assert.deepEqual(game.exportReplay().inputs, inputs);
+  game.scrub(3);
+  assert.deepEqual(game.state, end);
+  game.scrub(1);
+  game.stepMany([[2, 2]]);
+  assert.deepEqual(game.exportReplay().inputs, [[0, 1], [2, 2]]);
+  assert.deepEqual(game.state, PongSession.fromReplay(engine, game.exportReplay()).state);
+});
+
 test('PongSession incremental steps, delta forward/undo, checkpoint scrubbing and one-shot pong agree bit-for-bit', () => {
   const inputs = Array.from({ length: 100 }, (_, i) => [
     i % 11 === 0 ? PONG_UP : i % 7 === 0 ? PONG_DOWN : PONG_AI,
@@ -301,4 +322,85 @@ test('practice retains a bounded window without stopping or branching the live s
     assert.equal(sim.at(22),frame);
     assert.deepEqual(sim.view.root,steps?platformer(engine,[...Array(24).fill(0),1]).root:pong(engine,[...Array(24).fill([0,255]),[1,255]]).root);
   }
+});
+
+test('after 300 ticks and many cache evictions, only the initial settings and inputs rebuild practice', () => {
+  for (const steps of [true, false]) {
+    const live = new Practice(engine, steps, 5);
+    for (let tick = 0; tick < 300; tick++) live.step(tick % 5);
+    const saved = JSON.parse(JSON.stringify(live.exportReplay()));
+    const copy = Practice.fromReplay(engine, saved, 5);
+    assert.equal(copy.view.tick, 300);
+    assert.deepEqual(copy.state, live.state);
+    assert.deepEqual(copy.view, live.view);
+    for (let t = 296; t <= 300; t++) assert.deepEqual(copy.at(t), live.at(t));
+    assert.deepEqual(copy.step(3), live.step(3));
+    assert.deepEqual(copy.state, live.state);
+  }
+  const game = new PlatformerSession(engine, {seed: 17});
+  game.step(4);
+  game.step(5);
+  game.undo();
+  game.step(3);
+  const replay = game.exportReplay();
+  assert.deepEqual(replay, {seed:17, inputs:[4,3]});
+  assert.deepEqual(PlatformerSession.fromReplay(engine, replay).state, game.state);
+});
+
+test('practice re-executes the exact seek prefix across checkpoint and window boundaries', () => {
+  for (const steps of [true, false]) {
+    const sim = new Practice(engine, steps, 35, 21);
+    const original = [sim.view];
+    for (let i = 0; i < 130; i++) {
+      original.push(sim.step(i % 5));
+      if (![32, 33, 65, 66, 67, 97, 98, 99, 130].includes(i + 1)) continue;
+      const state = sim.state;
+      const saved = sim.exportReplay();
+      for (let t = sim.first; t <= i + 1; t++) assert.deepEqual(sim.at(t), original[t]);
+      assert.deepEqual(sim.state, state);
+      assert.deepEqual(sim.exportReplay(), saved);
+      if (sim.first > 0) assert.throws(() => sim.at(sim.first - 1), RangeError);
+    }
+    const record = sim.exportReplay();
+    assert.throws(() => sim.step(7), refused('BadInput'));
+    assert.throws(() => sim.step(256), RangeError);
+    assert.deepEqual(sim.exportReplay(), record);
+    record.inputs.fill(0);
+    assert.notDeepEqual(sim.exportReplay().inputs, record.inputs);
+  }
+});
+
+test('batching a recorded Pong stream after rewind reads the original inputs', () => {
+  const game = new PongSession(engine);
+  game.stepMany([[1, 0], [2, 0]]);
+  const initial = game.exportReplay();
+  game.scrub(0);
+  game.stepMany(game.inputs);
+  assert.equal(game.cursor, 2);
+  assert.deepEqual(game.exportReplay(), initial);
+});
+
+test('a Pong replay longer than one Blood batch restores through the SDK', () => {
+  const game = new PongSession(engine, { winScore: 1, seed: 2 });
+  game.stepMany(Array(50_001).fill([0, 0]));
+  game.stepMany(Array(50_000).fill([0, 0]));
+  const copy = PongSession.fromReplay(engine, game.exportReplay());
+  assert.equal(copy.view.tick, 100_001);
+  assert.deepEqual(copy.state, game.state);
+});
+
+test('invalid replay settings cannot change the seed or silently wrap inputs', () => {
+  for (const seed of [-1, 1.5, 2 ** 32, null]) {
+    assert.throws(() => new Practice(engine, false, 32, seed), RangeError);
+    assert.throws(() => PlatformerSession.fromReplay(engine, { seed, inputs: [] }), RangeError);
+    assert.throws(() => new PongSession(engine, { seed }), RangeError);
+  }
+  assert.throws(() => new Practice(engine, 1), RangeError);
+  assert.throws(() => PlatformerSession.fromReplay(engine, { inputs: [] }), RangeError);
+  assert.throws(() => Practice.fromReplay(engine, { steps: true, seed: 1, inputs: [,] }), RangeError);
+  const game = new PlatformerSession(engine);
+  game.step(1);
+  const record = game.exportReplay();
+  assert.throws(() => game.reset(-1), RangeError);
+  assert.deepEqual(game.exportReplay(), record);
 });

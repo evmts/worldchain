@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import * as crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { DELEGATED, Reader, Refused, Scope, Tx, blob, cat, hex, list, name16, parseCertified, same, u8, u32 } from '../web/world.mjs';
-import { ROOM_CLOSED, ROOM_LIVE, RoomClient, RoomMsg, RoomTx, Rooms, course, parseTerms, raceView, seedSigner, walletSigner } from '../web/rooms.mjs';
+import { MAX_LOG, ROOM_CLOSED, ROOM_LIVE, RoomClient, RoomMsg, RoomTx, Rooms, course, parseTerms, raceView, seedSigner, walletSigner } from '../web/rooms.mjs';
 import * as ref from './ref.mjs';
 import { engine, solo } from './solo.mjs';
 
@@ -282,19 +282,21 @@ test('a client that crashes at any write resumes and never signs two results for
   assert.equal(net.clients.get(2).view.seq, 8);
 });
 
+// A shared pot: each input adds its bytes. State is a round count, then a total per account.
+const POT = {
+  step: (state, inputs, { accounts }) => {
+    const r = new Reader(state), round = r.u32(), totals = new Map(r.many((r) => [r.u32(), r.u32()]));
+    for (const x of inputs) totals.set(x.account, totals.get(x.account) + x.data.reduce((a, b) => a + b, 0));
+    return cat(u32(round + 1), list(accounts.map((a) => cat(u32(a), u32(totals.get(a))))));
+  },
+  rebase: (state, from, to) => {
+    const r = new Reader(state), round = r.u32(), totals = new Map(r.many((r) => [r.u32(), r.u32()]));
+    return cat(u32(round), list(to.map((a) => cat(u32(a), u32(totals.get(a) ?? 0)))));
+  },
+};
+
 test('rules the host runs are held to the same signatures', async () => {
-  // A shared pot: each input adds its bytes. State is a round count, then a total per account.
-  const rules = {
-    step: (state, inputs, { accounts }) => {
-      const r = new Reader(state), round = r.u32(), totals = new Map(r.many((r) => [r.u32(), r.u32()]));
-      for (const x of inputs) totals.set(x.account, totals.get(x.account) + x.data.reduce((a, b) => a + b, 0));
-      return cat(u32(round + 1), list(accounts.map((a) => cat(u32(a), u32(totals.get(a))))));
-    },
-    rebase: (state, from, to) => {
-      const r = new Reader(state), round = r.u32(), totals = new Map(r.many((r) => [r.u32(), r.u32()]));
-      return cat(u32(round), list(to.map((a) => cat(u32(a), u32(totals.get(a) ?? 0)))));
-    },
-  };
+  const rules = POT;
   const c = town(), content = new TextEncoder().encode('POT1'), from = cat(u32(0), list([2, 3].map((a) => cat(u32(a), u32(0)))));
   assert.throws(() => c.rooms.draft(c.final(), { operator: 2, members: [2, 3], content }), why('BadContent'));
   const { net, room } = await open(c, { members: [2, 3], operator: 2, content, from, rules });
@@ -439,4 +441,314 @@ test('room drafts require a canonical roster and even short terms outlive their 
   const t = parseTerms(make([3, 2], 5).terms);
   assert.deepEqual(t.members, [2, 3]);
   assert.equal(t.validUntil, engine.lobby(c.final()).height + 4);
+});
+
+// The saved stream. A save is an anchor and the messages accepted since. Everything else is derived.
+const never = (what) => async () => assert.fail(`replay must not ${what}`);
+const bytesOf = (log) => log.reduce((n, m) => n + m.length, 0);
+/** Loads `saved` with no signer, network or writable store. */
+const replay = (c, room, saved, rules = null) => RoomClient.load({
+  rooms: c.rooms, rules, send: never('send'), store: { get: async () => structuredClone(saved), put: never('write') },
+  signer: { get key() { assert.fail('replay must not need a key'); }, sign: never('sign') },
+}, room);
+async function assertReplays(c, room, x) {
+  const saved = await x.store.get(`room:${room}`), y = await replay(c, room, saved, x.rules);
+  assert.deepEqual(Object.keys(saved).sort(), ['anchor', 'head', 'log', 'sent']);
+  for (const k of ['session', 'view', 'anchor', 'log', 'sent']) assert.deepEqual(y[k], x[k], k);
+  return saved;
+}
+
+test('a save replays to the same bytes after every step, lost message, jump, sync and hold', async () => {
+  const c = town(), roll = ref.rng(9), net = new Net(ref.rng(10));
+  const { room } = await open(c, { net });
+  const all = [...net.clients.values()], op = net.clients.get(1), model = new Race([2, 3, 4]);
+  const everyone = () => Promise.all(all.map((x) => assertReplays(c, room, x)));
+  let jumps = 0;
+  for (let i = 0; i < 12; i++) {
+    for (const m of [2, 3, 4]) if (roll(4)) await net.clients.get(m).play(u8(roll(5)));
+    await net.settle();
+    await everyone();
+    const dirs = Object.fromEntries(op.view.inputs.map((x) => [x.account, x.data[0]]));
+    await op.round();
+    model.step(dirs);
+    await everyone(); // The operator is now one step ahead of the others.
+    await net.agree();
+    for (const saved of await everyone()) jumps += saved.log.some((m) => m[0] === RoomMsg.PROOF);
+    assert.deepEqual((await replay(c, room, await op.store.get(`room:${room}`))).view.state, model.bytes);
+  }
+  assert.ok(jumps);
+  // Nothing has moved the anchor, so all twelve steps came from the log.
+  assert.equal(op.log.filter((m) => m[0] === RoomMsg.STEP).length, 12);
+  const recovered = await replay(c, room, await op.store.get(`room:${room}`));
+  assert.deepEqual(recovered.checkTx(), op.checkTx());
+  assert.deepEqual((await replay(c, room, { session: op.anchor, sent: [] })).view.seq, 0);
+
+  // A read of the chain that shows nothing new leaves the log. One that does moves the anchor.
+  const kept = op.log.length;
+  await op.sync(c.final());
+  assert.equal(op.log.length, kept);
+  c.send(op.checkTx());
+  c.later(1);
+  for (const x of all) await x.sync(c.final());
+  assert.ok(all.every((x) => x.log.length === 0 && x.view.room.seq === 12));
+  await everyone();
+  const offer = op.offerTurn(c.final(), { members: [2, 3] });
+  await net.clients.get(2).consentTurn(c.final(), offer);
+  const held = await assertReplays(c, room, net.clients.get(2));
+  assert.ok((await replay(c, room, held)).view.hold > 0);
+});
+
+test('an altered, missing or reordered event is refused, and so is an altered anchor', async () => {
+  const c = town(), { room, net } = await open(c, { members: [2, 3], operator: 2 });
+  const [a, b] = [net.clients.get(2), net.clients.get(3)];
+  for (const d of [4, 2]) {
+    await b.play(u8(d));
+    await net.settle();
+    await a.round();
+    await net.agree();
+  }
+  await b.play(u8(1));
+  const saved = await assertReplays(c, room, a);
+  const kinds = saved.log.map((m) => m[0]);
+  assert.deepEqual(kinds, [RoomMsg.INPUT, RoomMsg.STEP, RoomMsg.ACK, RoomMsg.ACK, RoomMsg.INPUT, RoomMsg.STEP, RoomMsg.ACK, RoomMsg.ACK]);
+  const refused = (log, note) => assert.rejects(replay(c, room, { ...saved, log }), (e) => e instanceof Refused && e.why !== 'Trap', note);
+  for (const [i, m] of saved.log.entries()) for (let j = 0; j < m.length; j++) {
+    const bent = m.slice();
+    bent[j] ^= 1;
+    await refused(saved.log.with(i, bent), `event ${i}, byte ${j}`);
+  }
+  const swapped = (i) => saved.log.with(i, saved.log[i + 1]).with(i + 1, saved.log[i]);
+  for (const i of [0, 1, 4, 5, 6]) await refused(swapped(i), `swap ${i}`);
+  for (const i of [1, 2, 3, 5, 6, 7]) await refused(saved.log.toSpliced(i, 1), `drop ${i}`);
+  await refused([...saved.log, saved.log[5]], 'a step twice');
+  await refused(saved.log.slice(0, 5), 'the last step lost');
+  // Even when two messages commute, the original event order must survive.
+  for (const log of [swapped(2), swapped(3), saved.log.slice(1)]) await refused(log, 'changed order or lost input');
+
+  // Anchors: one the chain vouches for, then one the members signed.
+  for (const anchor of [saved.anchor, a.session]) {
+    const y = await replay(c, room, { session: anchor, sent: [] });
+    const at = Buffer.from(anchor).indexOf(Buffer.from(cat(u32(y.view.seq), blob(y.view.state)))) + 8;
+    for (let i = 0; i < y.view.state.length; i++) {
+      const bent = anchor.slice();
+      bent[at + i] ^= 1;
+      await assert.rejects(replay(c, room, { session: bent, sent: [] }), (e) => e instanceof Refused, `anchor byte ${i}`);
+    }
+  }
+});
+
+test('a write that fails keeps memory, disk and network on the same event', async () => {
+  const c = town(), { room, net } = await open(c, { members: [2, 3], operator: 2 });
+  const [a, b] = [net.clients.get(2), net.clients.get(3)];
+  const fails = async (x, act) => {
+    const put = x.store.put, disk = await x.store.get(`room:${room}`), waiting = net.queue.length;
+    const was = { session: x.session, view: x.view, anchor: x.anchor, log: x.log, sent: x.sent };
+    x.store.put = async () => { throw new Error('disk full'); };
+    await assert.rejects(act(), /disk full/);
+    x.store.put = put;
+    for (const k of Object.keys(was)) assert.equal(x[k], was[k], k);
+    assert.deepEqual(await x.store.get(`room:${room}`), disk);
+    assert.equal(net.queue.length, waiting);
+    await assertReplays(c, room, x);
+    return act(); // The same call works once the disk does.
+  };
+  await fails(b, () => b.play(u8(4)));
+  const [[, input]] = net.queue.splice(0);
+  await fails(a, () => a.receive(input));
+  await fails(a, () => a.round());
+  const step = net.queue.find(([, m]) => m[0] === RoomMsg.STEP)[1];
+  await fails(b, () => b.receive(step));
+  await net.agree();
+  c.send(a.checkTx());
+  c.later(1);
+  await fails(a, () => a.sync(c.final()));
+  assert.equal(a.log.length, 0);
+  const offer = a.offerTurn(c.final());
+  await fails(b, () => b.consentTurn(c.final(), offer));
+  await fails(a, () => a.finish());
+
+  // The caller may reuse its buffer as soon as receive returns a promise.
+  const again = await open(c, { members: [2, 3], operator: 2 });
+  const [x, y] = [again.net.clients.get(2), again.net.clients.get(3)];
+  await y.play(u8(4));
+  const buffer = Buffer.from(again.net.queue.pop()[1]), took = x.receive(buffer);
+  buffer.fill(0);
+  assert.equal(await took, true);
+  await assertReplays(c, again.room, x);
+});
+
+test('a save from before the log resumes, agreed or mid-step, and is rewritten as a stream', async () => {
+  const c = town(), { room, net } = await open(c, { members: [2, 3], operator: 2 });
+  const reopen = async () => {
+    for (const [who, x] of net.clients) {
+      await x.store.put(`room:${room}`, { session: x.session, sent: x.sent }); // What the last release wrote.
+      const y = await RoomClient.load({ rooms: c.rooms, signer: x.signer, store: x.store, send: x.send }, room);
+      assert.deepEqual([y.session, y.view, y.sent, y.log], [x.session, x.view, x.sent, []]);
+      net.clients.set(who, y);
+    }
+  };
+  await net.clients.get(3).play(u8(4));
+  await net.settle();
+  await reopen();
+  await net.clients.get(2).round();
+  await reopen(); // Two ahead of three, with nothing agreed yet.
+  await net.agree();
+  for (const x of net.clients.values()) assert.ok((await assertReplays(c, room, x)).log.length);
+  assert.equal(net.clients.get(3).view.seq, 1);
+});
+
+test('repeats never enter the log, and a long game folds it only at agreed states', async () => {
+  const c = town(), content = course(ROWS, 1000), { room, net } = await open(c, { members: [2, 3], operator: 2, content });
+  const [a, b] = [net.clients.get(2), net.clients.get(3)];
+  await b.play(u8(0));
+  const input = net.queue[0][1];
+  await net.settle();
+  for (let i = 0; i < 50; i++) await a.receive(input);
+  assert.equal(a.log.length, 1);
+
+  let folds = 0, peak = 0, last = a.anchor;
+  for (let i = 0; folds < 2; i++) {
+    assert.ok(i < 400, 'the log never folded');
+    const { anchor } = a;
+    await a.round();
+    assert.equal(a.anchor, anchor); // Not while the step is one operator's word.
+    await net.agree();
+    peak = Math.max(peak, bytesOf(a.log));
+    await b.play(u8(0));
+    await net.settle();
+    if (a.anchor !== last) { folds++; last = a.anchor; await assertReplays(c, room, a); }
+  }
+  assert.ok(peak <= MAX_LOG);
+  await assertReplays(c, room, a);
+  await assertReplays(c, room, b);
+});
+
+test('replay runs the host\'s own rules again, and refuses if they have changed', async () => {
+  const c = town(), content = new TextEncoder().encode('POT1'), from = cat(u32(0), list([2, 3].map((a) => cat(u32(a), u32(0)))));
+  let ran = 0;
+  const rules = { ...POT, step: (...x) => { ran++; return POT.step(...x); } };
+  const { net, room } = await open(c, { members: [2, 3], operator: 2, content, from, rules });
+  const [a, b] = [net.clients.get(2), net.clients.get(3)];
+  for (let i = 1; i <= 5; i++) {
+    await b.play(Uint8Array.of(i));
+    await net.settle();
+    await a.round();
+    await net.agree();
+  }
+  ran = 0;
+  const saved = await assertReplays(c, room, b);
+  assert.equal(ran, 5);
+  // Host code must never see a malformed step, or a valid step at the wrong tick.
+  const steps = saved.log.filter(m => m[0] === RoomMsg.STEP);
+  for (const [message, reason] of [
+    [steps[0].slice(0, 42), 'Truncated'],
+    [steps[0].slice().fill(255, 41, 45), 'TooLong'],
+    [steps[0].slice().fill(0, -64), 'BadSignature'],
+    [steps[1], 'BadTick'],
+  ]) await assert.rejects(replay(c, room, { ...saved, log: [message] }, rules), why(reason));
+  assert.equal(await b.receive(steps[0]), false);
+  assert.equal(ran, 5);
+  assert.equal(new Reader(b.view.state.subarray(20)).u32(), 15);
+  const doubled = { ...POT, step: (state, inputs, view) => POT.step(state, [...inputs, ...inputs], view) };
+  await assert.rejects(replay(c, room, saved, doubled), why('Diverged'));
+});
+
+test('a room cannot lose a pending event silently even when the game root is unchanged', async () => {
+  const c = town(), { room, net } = await open(c);
+  const client = net.clients.get(2), key = 'room:' + room;
+  const { rooms, signer, store, send } = client;
+  const before = client.view.commit;
+  await client.play(u8(2));
+  assert.deepEqual(client.view.commit, before);
+  const saved = await store.get(key);
+  assert.equal(saved.log.length, 1);
+  for (const bad of [{ ...saved, log: [] }, { ...saved, sent: [] }, { ...saved, head: undefined }]) {
+    await store.put(key, bad);
+    await assert.rejects(RoomClient.load({ rooms, signer, store, send }, room), why('Diverged'));
+  }
+  await store.put(key, saved);
+  const restored = await RoomClient.load({ rooms, signer, store, send }, room);
+  assert.deepEqual(restored.session, client.session);
+});
+
+test('a failed signature after a durable roster hold leaves memory and replay on the same event', async () => {
+  const c = town(), { room, net } = await open(c);
+  const x = net.clients.get(2), before = x.store.puts;
+  const offer = net.clients.get(1).offerTurn(c.final());
+  x.signer = { key: x.signer.key, sign: async () => { throw new Refused('Locked'); } };
+  await assert.rejects(x.consentTurn(c.final(), offer), why('Locked'));
+  assert.equal(x.store.puts, before + 1);
+  assert.ok(x.view.hold > 0);
+  const stored = await x.store.get('room:' + room);
+  assert.deepEqual((await replay(c, room, stored)).session, x.session);
+});
+
+test('a concurrent resend cannot publish a step whose durable write is still pending', async () => {
+  const c = town(), { room, net } = await open(c, { members: [2, 3], operator: 2 });
+  const op = net.clients.get(2), entered = Promise.withResolvers(), disk = Promise.withResolvers();
+  const put = op.store.put;
+  op.store.put = () => { entered.resolve(); return disk.promise; };
+  const failed = assert.rejects(op.round(), /disk full/);
+  await entered.promise;
+  const retry = op.resend();
+  disk.reject(new Error('disk full'));
+  await Promise.all([failed, retry]);
+  assert.deepEqual(net.queue, []);
+  assert.equal(op.view.seq, 0);
+  await assertReplays(c, room, op);
+  op.store.put = put;
+  await op.round();
+  const committed = structuredClone(net.queue);
+  assert.ok(committed.some(([, m]) => m[0] === RoomMsg.STEP));
+  net.queue.length = 0;
+  await op.resend();
+  assert.deepEqual(net.queue, committed);
+});
+
+test('checkTx cannot reveal the last close signature before it is durable', async () => {
+  const c = town(), { net } = await open(c, { members: [2, 3], operator: 2 });
+  const op = net.clients.get(2), peer = net.clients.get(3);
+  await peer.finish();
+  await net.settle();
+  const entered = Promise.withResolvers(), disk = Promise.withResolvers();
+  op.store.put = () => { entered.resolve(); return disk.promise; };
+  const failed = assert.rejects(op.finish(), /disk full/);
+  await entered.promise;
+  try { assert.throws(() => op.checkTx(), why('NotFinished')); }
+  finally { disk.reject(new Error('disk full')); await failed; }
+  assert.throws(() => op.checkTx(), why('NotFinished'));
+});
+
+test('signing failure while draining an early step rolls back and preserves it for retry', async () => {
+  const c = town(), { net, room } = await open(c, { members: [2, 3], operator: 2 });
+  const op = net.clients.get(2), peer = net.clients.get(3);
+  const pop = (kind) => { const [,m] = net.queue.shift(); assert.equal(m[0], kind); return m; };
+  await op.round();
+  await peer.receive(pop(RoomMsg.STEP));
+  await op.receive(pop(RoomMsg.ACK));
+  const proof = pop(RoomMsg.PROOF);
+  await op.round();
+  const early = pop(RoomMsg.STEP);
+  assert.equal(await peer.receive(early), false);
+  const signer = peer.signer;
+  peer.signer = { key: signer.key, sign: async () => { throw new Refused('Locked'); } };
+  await assert.rejects(peer.receive(proof), why('Locked'));
+  assert.equal(peer.view.seq, 1);
+  await assertReplays(c, room, peer);
+  peer.signer = signer;
+  await peer.receive(proof);
+  assert.equal(peer.view.seq, 2);
+  await net.agree();
+});
+
+test('repeated input resends do not grow the committed outbox or the replay log', async () => {
+  const c = town(), { room, net } = await open(c, { members: [2, 3], operator: 2 });
+  const op = net.clients.get(2), peer = net.clients.get(3);
+  for (let i = 0; i < 10; i++) await peer.play(u8(4));
+  assert.equal(net.queue.length, 10);
+  for (const [i, [, msg]] of net.queue.entries()) assert.equal(await op.receive(msg), i === 0);
+  const record = await assertReplays(c, room, peer);
+  assert.equal(record.sent.length, 1);
+  assert.equal(record.log.length, 1);
+  assert.equal(op.log.length, 1);
 });
