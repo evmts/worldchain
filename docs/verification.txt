@@ -276,12 +276,13 @@ CHROME_CHANNEL=chrome node --test --test-concurrency=1 --test-timeout=120000 tes
 Wrangler 4.151.2 local runtime • CHROME_CHANNEL=chrome node test/cloud-local.mjs
 Staged 18 assets. Engine b2604896bbbd0a3c3b8c237df2be52943df59bf94d7ff8a3ed89335d7d2526eb
 Invitation required for the arcade, engine, hub and validators
-Verified lobby 2416ms
-Published and pinned 6303ms
-Second wallet verified link 8501ms
-In channel 12394ms
-Restored Cloudflare state at height 7
-Settled {"chain":"ac0f3648102d925bd477e424d763ff018130663c8f54dc2e3ef1f6dddc85dbd3","height":12,"state":"74836c40aaed5fcf8d72afd1cdfe831600b0d60232824b579be8fe519ab78d42"}
+Verified HTTPS invitation with a local certificate
+Verified lobby 2150ms
+Published and pinned 6649ms
+Second wallet verified link 7832ms
+In channel 12670ms
+Restored Cloudflare state at height 8
+Settled {"chain":"8a9b38354f02b7cf19d76412312fab83707bdf92eeeb76119d349cfd5068719f","height":13,"state":"4245e356aac99dd1656b525d1364ca4120fbc6f4aae1b4faf237762a7b96f80b"}
 
 Wrangler 4.151.2 deploy --dry-run
 Total Upload: 1330.00 KiB / gzip: 440.55 KiB

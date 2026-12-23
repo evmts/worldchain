@@ -4,6 +4,8 @@ import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
+import tls from 'node:tls';
+import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { until } from './harness.mjs';
 
@@ -11,16 +13,21 @@ const origin='http://localhost:24696';
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'worldchain-runtime-'));
 const env={PATH:process.env.PATH,HOME:process.env.HOME,WRANGLER_SEND_METRICS:'false'};
 let server, output='', game, restarts=0;
-const run = async (unlock=true) => {
-  const args=['dev','--local','--port','24696','--ip','127.0.0.1',...(unlock?['--var','LOCAL:true']:[]),'--persist-to',dir,'--show-interactive-dev-session=false'];
+const secureOrigin=origin.replace('http:', 'https:');
+const run = async (mode='local', headers={}) => {
+  const invite=mode==='invite';
+  const config=invite?['--local-protocol','https','--https-key-path',path.join(dir,'server.key'),
+    '--https-cert-path',path.join(dir,'server.pem'),'--env-file',path.join(dir,'play.env')]:
+    mode==='local'?['--var','LOCAL:true']:[];
+  const args=['dev','--local','--port','24696','--ip','127.0.0.1',...config,'--persist-to',dir,'--show-interactive-dev-session=false'];
   const child=server=process.env.WRANGLER_CLI?
     spawn(process.execPath,[process.env.WRANGLER_CLI,...args],{env}):spawn('wrangler',args,{env});
   child.on('error',error=>{output+=error.message;});
   for (const s of [child.stdout,child.stderr]) s.on('data',chunk=>{output=(output+chunk).slice(-4000);});
   return until('local Cloudflare runtime',async()=>{
     if(child.exitCode!==null||child.signalCode)throw Error('Worker exited');
-    const res=await fetch(origin+'/health',{signal:AbortSignal.timeout(4000)}).catch(()=>null);
-    if (!unlock) return res && res.status===401;
+    const res=await fetch((invite?secureOrigin:origin)+'/health',{headers,signal:AbortSignal.timeout(4000)}).catch(()=>null);
+    if (mode==='locked') return res && res.status===401;
     return res?.ok && await res.json();
   },30000);
 };
@@ -32,14 +39,36 @@ const stop=async()=>{
 };
 try {
   execFileSync(process.execPath,['cloud/stage.mjs'],{stdio:'inherit'});
-  await run(false);
+  await run('locked');
   for (const path of ['/','/world.wasm','/info','/v/0/view']) {
     const r=await fetch(origin+path,{redirect:'error'});
     assert.equal(r.status,401);
   }
   await stop();
   console.log('Invitation required for the arcade, engine, hub and validators');
+  // Exercise the hosted invitation path with a one-use local certificate.
+  // The temporary CA is trusted only by this test process.
+  execFileSync('openssl',['req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1',
+    '-nodes','-days','1','-keyout','server.key','-out','server.pem','-subj','/CN=localhost',
+    '-addext','subjectAltName=DNS:localhost'],{cwd:dir,stdio:'pipe'});
+  const trust=tls.getCACertificates('default');
+  tls.setDefaultCACertificates([...trust,fs.readFileSync(path.join(dir,'server.pem'),'utf8')]);
+  const password=randomBytes(24).toString('hex');
+  fs.writeFileSync(path.join(dir,'play.env'),'PLAYTEST_PASSWORD='+password+'\n',{mode:0o600});
+  const basic=value=>({authorization:'Basic '+Buffer.from('player:'+value).toString('base64')});
+  const authorized=await run('invite',basic(password));
+  for (const endpoint of ['/','/world.wasm','/info','/v/0/view']) {
+    for(const [headers,status] of [[{},401],[basic('wrong'),401],[basic(password),200]]) {
+      const r=await fetch(secureOrigin+endpoint,{headers,redirect:'error'});
+      assert.equal(r.status,status,endpoint);
+      await r.body?.cancel();
+    }
+  }
+  await stop();
+  tls.setDefaultCACertificates(trust);
+  console.log('Verified HTTPS invitation with a local certificate');
   const initial=await run();
+  assert.equal(initial.chain,authorized.chain);
   const get=path=>fetch(origin+path,{redirect:'error'});
   assert.equal((await get('/v/1/health')).status,200);
   assert.equal((await fetch(origin+'/v/0/msg',{method:'POST',body:new Uint8Array([2])})).status,403);
