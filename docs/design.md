@@ -2,15 +2,7 @@
 
 The shared lobby advances by blocks. A match advances by signed ticks. Both use the same table storage, checked system writes, fixed-width integers and deterministic iteration. A host calls `wc_call` on a fresh WASM instance with encoded state and an input. It adopts the returned state only on success. Nothing inside WASM fetches URLs, reads the clock or asks the host for randomness.
 
-```text
-  Browser A  ── signed actions ──►   Operator hub   ◄── signed actions ──  Browser B
-             ◄── signed ticks ──   orders and saves   ── signed ticks ──►
-       │                                │                                    │
-       └──────────── transactions, certificates and settlement ───────────────┘
-                                        │
-                        Four independent validator processes
-                         execute the same world.wasm locally
-```
+![A match moves from the shared lobby into a channel. Players send signed inputs to the hub, verify signed ticks and submit the log for validator replay.](how-it-works.gif)
 
 The game here is Gem Rush. Adding a new game changes the compiled rules and genesis. This keeps the example small. It has no dynamic plugin loader, gas meter, arbitrary user WASM, general physics library or compatibility layer for Bevy games.
 
@@ -37,6 +29,10 @@ Each world combines seven roots in order — entities, components, resources, co
 4. The hub signs the previous head, tick, two encoded actions and resulting match root. Players verify signed ticks, re-execute them, reconcile the prediction and keep settlement evidence. A later signature over a head attests to its prefix. The remaining action receipts are bounded by eight per seat plus the hub's terminal signature.
 5. Any holder of a valid finished transcript can settle directly with validators. They verify the map and signatures, replay all 64 ticks in Blood, update scores and release both seats. An incomplete transcript cannot claim the win. Without settlement, the seats unlock at opening height + 120. This is a block deadline and stops advancing if the chain stalls.
 6. Evidence is admissible strictly before that same deadline, including after settlement. Conflicting signed histories or a provably invalid signed transition can penalize a hub. An already settled score is retained. A player must preserve evidence and monitor the chain. The browser does not provide an always-on watchtower.
+
+![Two browser views of the same channel. Each browser draws its own player in blue.](two-views.gif)
+
+At tick 33, [Nova’s desktop](desktop.png) and [Rio’s phone layout](mobile.png) both show a 7–6 match. Their lobby points are still zero. In the [settled lobby](settled.png), the final 18–11 score appears in the shared players table. The board frames and scores in the animations come from the same two automated browser sessions. The score overlays and protocol diagram are illustrations.
 
 ## Consensus and recovery
 
