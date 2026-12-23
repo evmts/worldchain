@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { prepare } from '../host/network.mjs';
+import { CONSENSUS, parseGenesis } from '../web/world.mjs';
 
 test('restoring a network respects genesis and never regenerates a missing identity', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-boot-'));
@@ -11,7 +12,10 @@ test('restoring a network respects genesis and never regenerates a missing ident
   const file = (name) => path.join(dir, name);
   const { genesis } = prepare({ dir, epochMs: 300 });
   assert.deepEqual(prepare({ dir }).genesis, genesis);
-  assert.equal(JSON.parse(fs.readFileSync(file('hub.json'))).epochMs, 300);
+  // Reopening with another interval changes nothing, and no config carries a second copy of it.
+  assert.deepEqual(prepare({ dir, epochMs: 700 }).genesis, genesis);
+  assert.equal(parseGenesis(genesis).epochMs, 300);
+  for (const name of ['hub', 'validator-0', 'validator-3']) assert.equal('epochMs' in JSON.parse(fs.readFileSync(file(`${name}.json`))), false);
   const altered = genesis.slice();
   altered[4 + Buffer.from(genesis).readUInt32LE(0)] ^= 1;
   fs.writeFileSync(file('genesis.bin'), altered);
@@ -22,6 +26,13 @@ test('restoring a network respects genesis and never regenerates a missing ident
   fs.unlinkSync(file('validator-3.seed'));
   assert.throws(() => prepare({ dir }), /ENOENT/);
   assert.equal(fs.existsSync(file('validator-3.seed')), false);
+});
+
+test('a new network runs consensus 3 with a block every two seconds', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-boot-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { epochMs, consensus } = parseGenesis(prepare({ dir }).genesis);
+  assert.deepEqual([epochMs, consensus, CONSENSUS], [2000, 3, 3]);
 });
 
 test('the demo CLI restarts its four validators and accepts only its browser origin', { timeout: 30_000 }, async (t) => {

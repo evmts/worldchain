@@ -1,6 +1,6 @@
 // A small HTTP server for a chain node. Listens on loopback only.
 import http from 'node:http';
-import { Refused, frames } from '../web/world.mjs';
+import { MAX_CHECKPOINT, Refused, frames } from '../web/world.mjs';
 
 const CORS = { 'access-control-allow-headers': 'content-type', 'access-control-allow-methods': 'GET, POST, PUT' };
 const LIMIT = 1 << 20;
@@ -16,7 +16,7 @@ export async function body(req) {
 }
 
 /**
- * Serves `POST /msg`, `GET /genesis` and `GET /world.wasm`, then `routes`.
+ * Serves `POST /msg`, `GET /checkpoint`, `GET /genesis` and `GET /world.wasm`, then `routes`.
  * A route returns bytes, a plain object for JSON, or undefined if it answered by itself.
  */
 export function serve({ port, origin = `http://127.0.0.1:${port}`, runtime, genesis, wasm, routes = async () => null }) {
@@ -37,6 +37,16 @@ export function serve({ port, origin = `http://127.0.0.1:${port}`, runtime, gene
       const url = new URL(req.url, 'http://localhost');
       let out;
       if (req.method === 'POST' && url.pathname === '/msg') out = frames(runtime.receive(await body(req)));
+      else if (req.method === 'GET' && url.pathname === '/checkpoint') {
+        const node = runtime.node;
+        if (node.failed) return send(503, 'text/plain', 'recovery required');
+        const { height, final } = node.view();
+        // Each journal append batch ends at a direct FINALIZE certificate.
+        const cert = node.journal?.certs[height - 1];
+        if (!height || !cert) return send(404, 'text/plain', 'no checkpoint');
+        if (cert.length + final.length + 8 > MAX_CHECKPOINT) return send(413, 'text/plain', 'checkpoint too large');
+        out = frames([cert, final]);
+      }
       else if (url.pathname === '/genesis') out = genesis;
       else if (url.pathname === '/world.wasm') return send(200, 'application/wasm', wasm);
       else out = await routes(req, res, url);

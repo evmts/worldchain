@@ -3,6 +3,37 @@
 import { Msg, Refused, epochNow, unframes } from './world.mjs';
 
 const IN_FLIGHT = 64;
+// Enough for a full v3 journal page, unfinished finality batch and repair
+// certificates. Bound the decoded bytes even for a chunked HTTP response.
+const MAX_REPLY = 6 * 1024 * 1024;
+async function reply(url, msg) {
+  const abort = new AbortController();
+  const expire = () => abort.abort();
+  let timer = setTimeout(expire, 2000);
+  try {
+    const res = await fetch(url + '/msg', { method: 'POST', body: msg, signal: abort.signal });
+    if (!res.ok || !res.body || Number(res.headers.get('content-length')) > MAX_REPLY) {
+      abort.abort();
+      return [];
+    }
+    const reader = res.body.getReader();
+    let bytes = new Uint8Array(1024), size = 0;
+    for (;;) {
+      clearTimeout(timer);
+      timer = setTimeout(expire, 5000);
+      const { done, value } = await reader.read();
+      if (done) return unframes(bytes.subarray(0, size), 512);
+      if (size + value.length > MAX_REPLY) { abort.abort(); return []; }
+      if (size + value.length > bytes.length) {
+        const bigger = new Uint8Array(Math.min(MAX_REPLY, Math.max(bytes.length * 2, size + value.length)));
+        bigger.set(bytes);
+        bytes = bigger;
+      }
+      bytes.set(value, size);
+      size += value.length;
+    }
+  } finally { clearTimeout(timer); }
+}
 
 export class Runtime {
   /**
@@ -18,10 +49,22 @@ export class Runtime {
   start() {
     const beat = () => {
       if (this.stopped) return;
+      if (this.paused) return;
       this.receive(undefined);
       this.timer = setTimeout(beat, this.epochMs - (Date.now() % this.epochMs) + 2);
     };
+    this.beat = beat;
     beat();
+  }
+
+  setPaused(paused) {
+    if (this.stopped || !!this.paused === paused) return;
+    this.paused = paused;
+    clearTimeout(this.timer);
+    if (!paused) {
+      this.nextProbe = 0;
+      this.beat();
+    }
   }
 
   stop() { clearTimeout(this.timer); this.stopped = true; }
@@ -38,8 +81,13 @@ export class Runtime {
       return [];
     }
     for (const b of out.broadcast) {
-      if (this.follower && b[0] === Msg.STATUS) this.deliver(this.peers[this.turn++ % this.peers.length], b);
-      else for (const p of this.peers) this.deliver(p, b);
+      if (this.follower && b[0] === Msg.STATUS) {
+        // Keep checking independent peers even if the hub stays connected
+        // but stops forwarding blocks. Never suppress transactions or replies.
+        if (this.paused || this.probing || (this.streaming && Date.now() < this.nextProbe)) continue;
+        this.nextProbe = Date.now() + Math.min(12000, 6 * this.epochMs);
+        this.deliver(this.peers[this.turn++ % this.peers.length], b);
+      } else for (const p of this.peers) this.deliver(p, b);
     }
     if (from) for (const r of out.reply) this.deliver(from, r);
     if (msg) this.onChange(out);
@@ -50,11 +98,33 @@ export class Runtime {
     const load = this.load.get(url) ?? 0;
     if (load >= IN_FLIGHT) return;
     this.load.set(url, load + 1);
+    const probe = this.follower && msg[0] === Msg.STATUS;
+    if (probe) this.probing = true;
+    let more = false;
     try {
-      const res = await fetch(`${url}/msg`, { method: 'POST', body: msg, signal: AbortSignal.timeout(2000) });
-      if (res.ok) for (const r of unframes(new Uint8Array(await res.arrayBuffer()))) this.receive(r, url);
-    } catch { /* A dead peer. Status messages repair the gap once it returns. */ } finally {
+      const frames = await reply(url, msg);
+      const before = probe && frames.length ? this.node.view().height : 0;
+      let size = 0, count = 0;
+      for (const frame of frames) {
+        // Long catch-up must leave time for input, paint and suspension.
+        if (probe && ++count % 8 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+        if (this.stopped || this.paused) return;
+        this.receive(frame, url);
+        size += frame.length + 4;
+      }
+      // A full page can end at a perfectly contiguous finalization. There
+      // need not be a gap for Blood to detect. Continue only on real progress.
+      more = probe && (frames.length >= 256 || size >= 240 * 1024) && this.node.view().height > before;
+    } catch {
+      // No peer URL, payload or user data in diagnostics.
+      this.failedReplies = (this.failedReplies ?? 0) + 1;
+    } finally {
       this.load.set(url, this.load.get(url) - 1);
+      if (probe) this.probing = false;
+    }
+    if (more && !this.stopped && !this.paused) {
+      this.nextProbe = 0;
+      this.receive(undefined);
     }
   }
 }

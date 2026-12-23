@@ -66,6 +66,12 @@ priv fn run(op: u32, input: [u8]) -> Vec<u8> fails { world.codec.Reject } {
             let me = world.codec.u8(mut r)?
             w.push_bytes(world.consensus.Node.new(world.codec.blob(mut r, MAX)?, me)?.encode())
         }
+        // node_from_checkpoint(genesis, checkpoint) -> observer node
+        37 => {
+            let genesis = world.codec.blob(mut r, MAX)?
+            let checkpoint = world.codec.blob(mut r, world.consensus.MAX_CHECKPOINT)?
+            w.push_bytes(world.consensus.Node.from_checkpoint(genesis, checkpoint)?.encode())
+        }
         // node_step(seed, now, node, message) -> node, actions
         4 => {
             let seed = world.codec.digest(mut r)?

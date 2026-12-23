@@ -30,6 +30,9 @@ const AHEAD: u32 = 8
 const KEEP: u32 = 8
 /// Unfinalized views that make an otherwise idle chain finalize a block, which prunes them.
 const TIDY: u32 = 16
+/// Ticks a certified block may lack finality before an otherwise idle chain builds on it. This must
+/// exceed the time finality takes, or empty blocks would follow each other forever.
+const STRANDED: u32 = 4
 /// Certificates sent in answer to one status.
 const MAX_ANSWERS: u64 = 64
 
@@ -196,9 +199,12 @@ fn Node.has_gap(n: Node) -> bool {
 /// Unfinalized views behind the current one.
 fn Node.gap(n: Node) -> u32 { n.view - n.final_view - 1 }
 
-/// An idle chain stops growing. Blocks continue while a transaction waits for finality, and
+/// An idle chain stops growing. Blocks continue while a transaction waits for room or finality, and
 /// while the tip or the finalized state holds a lease or a room: the first needs heights to pass so that
 /// the lease can expire, the second needs the block that expired it to become final.
+///
+/// An empty block is not a reason for another one, unless it stays open. A validator that nullified
+/// its view never votes to finalize it, so only a later block can make it final.
 fn Node.busy(n: Node) -> bool {
     !n.pool.is_empty()
         || n.gap() >= TIDY
@@ -206,7 +212,7 @@ fn Node.busy(n: Node) -> bool {
         || n.tip() is .Some(j) && !n.tree[j].world.each(world.schema.ROOM).is_empty()
         || !n.world.each(world.schema.LEASE).is_empty()
         || n.tip() is .Some(i) && !n.tree[i].world.each(world.schema.LEASE).is_empty()
-        || n.tree.view_of().any({ x => !x.block.txs.is_empty() && n.certified(x) })
+        || n.tree.view_of().any({ x => (!x.block.txs.is_empty() || n.now > n.paced && n.now - n.paced > STRANDED) && n.certified(x) })
 }
 
 // Messages.
@@ -292,6 +298,47 @@ fn on_certified(mut n: Node, mut r: std.bytes.Reader, mut t: Turn) fails { world
     n.supply(i, p, move block, mut t)
 }
 
+fn check_certificate(n: Node, kind: u8, view: u32, p: Proposal, votes: Vec<Vote>) fails { world.codec.Reject } {
+    if votes.len() < quorum(n.validators.len()) { fail world.codec.Reject { why: .BadSignature } }
+    for v in votes { check_vote(n, kind, view, p, v)? }
+}
+
+/// Bootstrap a fresh observer only. A quorum vouches for the history through this block.
+/// Never accept a peer's saved Node, validator keys, vote record or unfinalized tree.
+pub fn Node.from_checkpoint(genesis: [u8], checkpoint: [u8]) -> Node fails { world.codec.Reject } {
+    if checkpoint.len() > MAX_CHECKPOINT { fail world.codec.Reject { why: .TooLong } }
+    let n = Node.new(genesis, OBSERVER)?
+    let r = std.bytes.Reader.new(checkpoint)
+    let cert = world.codec.blob(mut r, MAX_CHECKPOINT)?
+    let c = std.bytes.Reader.new(cert)
+    if world.codec.u8(mut c)? != CERTIFIED { fail world.codec.Reject { why: .BadTag } }
+    let b = world.chain.Block.read(mut c)?
+    let p = Proposal { parent: world.codec.u32(mut c)?, hash: b.hash() }
+    if world.codec.u8(mut c)? != FINALIZE { fail world.codec.Reject { why: .NotFinished } }
+    let votes = read_votes(mut c)?
+    world.codec.done(c)?
+    check_header(n, b)?
+    if b.height == 0 || p.parent >= b.epoch || p.parent < b.height - 1 { fail world.codec.Reject { why: .BadBlock } }
+    if b.height == 1 && (p.parent != 0 || b.parent != n.chain) { fail world.codec.Reject { why: .BadBlock } }
+    check_certificate(n, FINALIZE, b.epoch, p, votes)?
+
+    let bytes = world.codec.blob(mut r, MAX_CHECKPOINT)?
+    world.codec.done(r)?
+    let data = std.bytes.Reader.new(bytes)
+    let state = world.ecs.World.decode(.Chain, world.schema.chain(), mut data)?
+    world.codec.done(data)?
+    if world.chain.height(state)? != b.height || state.root() != b.state { fail world.codec.Reject { why: .BadBlock } }
+    world.chain.check_invariants(state)?
+    n.view = b.epoch.checked_add(1) ?? fail world.codec.Reject { why: .BadBlock }
+    n.final_view = b.epoch
+    n.final_hash = p.hash
+    n.world = move state
+    n
+}
+
+/// Maximum encoded checkpoint, including both length prefixes.
+pub const MAX_CHECKPOINT: u64 = 4_194_304
+
 /// Checks a certificate and records it, unless this node has one already.
 /// `relay` passes it on: peers that see each certificate once all reach the next view.
 fn learn(mut n: Node, kind: u8, view: u32, p: Proposal, move votes: Vec<Vote>, relay: bool, mut t: Turn) fails { world.codec.Reject } {
@@ -299,8 +346,7 @@ fn learn(mut n: Node, kind: u8, view: u32, p: Proposal, move votes: Vec<Vote>, r
         if kind != NULLIFY && n.rounds[i].slot is .Some(q) && q != p { fail world.codec.Reject { why: .BadBlock } }
         return
     }
-    if votes.len() < quorum(n.validators.len()) { fail world.codec.Reject { why: .BadSignature } }
-    for v in votes { check_vote(n, kind, view, p, v)? }
+    check_certificate(n, kind, view, p, votes)?
     for v in votes { n.hear(v.voter, view) }
     let limit = if kind == NULLIFY { MAX_ROUNDS } else { MAX_ROUNDS + MAX_TREE }
     let .Some(i) = n.open_slot(view, limit) else { fail world.codec.Reject { why: .Full } }
@@ -503,9 +549,10 @@ fn Node.prune(mut n: Node) fails { world.codec.Reject } {
     n.tree.retain { x => x.hash != gone && alive.contains(x.hash) }
     if n.pool.is_empty() { return }
     // Drop pooled transactions that no longer apply, unless an unfinalized block carries them.
+    // One that only waits for room in a block still applies here, so it stays.
     let w = n.tip_world()
     world.chain.begin_frame(mut w, world.chain.height(w)? + 1)?
-    let ok = world.chain.overlay(mut w, n.chain, n.pool)
+    let ok = world.chain.replay_pool(mut w, n.chain, n.pool)
     let carried: Vec<Vec<u8>> = []
     for x in n.tree {
         for tx in x.block.txs { carried.push(tx.clone()) }
@@ -749,7 +796,7 @@ fn repeat_pool(n: Node, mut t: Turn) {
     }
 }
 
-/// Admits a transaction that applies on top of the tip and the pool, and gossips it once.
+/// Admits a transaction that applies on top of the tip and the whole pool, and gossips it once.
 fn on_tx(mut n: Node, msg: [u8], mut r: std.bytes.Reader, mut t: Turn) fails { world.codec.Reject } {
     let tx = world.codec.blob(mut r, world.chain.MAX_TX)?
     world.codec.done(r)?
@@ -757,7 +804,7 @@ fn on_tx(mut n: Node, msg: [u8], mut r: std.bytes.Reader, mut t: Turn) fails { w
     if n.pool.len() >= MAX_POOL { fail world.codec.Reject { why: .Full } }
     let w = n.tip_world()
     world.chain.begin_frame(mut w, world.chain.height(w)? + 1)?
-    let _ = world.chain.overlay(mut w, n.chain, n.pool)
+    let _ = world.chain.replay_pool(mut w, n.chain, n.pool)
     world.chain.apply(mut w, n.chain, tx)?
     n.pool.push(move tx)
     t.out.push(.Broadcast(std.slice.to_vec(msg)))

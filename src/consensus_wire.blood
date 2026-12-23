@@ -2,8 +2,9 @@
 /// `consensus.blood` holds the rules. The layout is specified in docs/simplex.md.
 namespace world.consensus
 
-/// Genesis names this number. Version 1 was Streamlet, whose history cannot be read here.
-pub const VERSION: u32 = 2
+/// Genesis names this number. Version 1 was Streamlet. Version 2 allowed blocks larger than
+/// `world.chain.MAX_BLOCK_BYTES`. Neither history can be read here.
+pub const VERSION: u32 = 3
 
 pub const OBSERVER: u8 = 255
 

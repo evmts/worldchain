@@ -2,9 +2,9 @@
 
 ## Connect
 
-Start `node host/demo.mjs data-v2` and open [localhost](http://localhost:7100/). The four validators and one operator are separate processes. The app checks genesis and the engine hash, follows consensus itself, then verifies each downloaded game. The displayed height is finalized. The operator can withhold bytes.
+Start `node host/demo.mjs data-v3` and open [localhost](http://localhost:7100/). The four validators and one operator are separate processes. The app checks genesis and the engine hash, follows consensus itself, then verifies each downloaded game. The displayed height is finalized. The operator can withhold bytes.
 
-**Network** shows the chain ID, tip, finalized state and operator record. To switch, enter another trusted hub URL and its expected chain ID. This opens the other origin in a separate tab, with a different wallet store. Match the printed ID through an independent channel. Anyone serving the app can replace the JavaScript that performs verification. The included host listens only on loopback.
+**Network** lists the [verification starting point](mobile.md#sync-choices) and shows the chain ID, tip, finalized state and operator record. To switch, enter another trusted hub URL and its expected chain ID. This opens the other origin in a separate tab, with a different wallet store. Match the printed ID through an independent channel. Anyone serving the app can replace the JavaScript that performs verification. The included host listens only on loopback.
 
 After one successful online installation, the browser caches the app, genesis and engine. Games and drafts live in IndexedDB. Turn off the hub, reload and try **Create**, **Playtest** or a cached game's **Practice** button. Live matches and deployment need connectivity.
 

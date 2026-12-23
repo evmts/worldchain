@@ -59,6 +59,8 @@ export const Msg = { PROPOSAL: 1, VOTE: 2, CERTIFIED: 3, STATUS: 4, TX: 5, CERTI
 /** What a vote or certificate says about its view. */
 export const Vote = { NOTARIZE: 0, NULLIFY: 1, FINALIZE: 2 };
 export const OBSERVER = 255;
+/** Bytes including both blob lengths. Matches world.consensus.MAX_CHECKPOINT. */
+export const MAX_CHECKPOINT = 4 * 1024 * 1024;
 /** Ticks an action may wait after the head it was signed over. Matches `world.channel.LAG`. */
 export const LAG = 7;
 export const NO_SEED = new Uint8Array(32);
@@ -109,6 +111,13 @@ export class Engine {
 
   public(seed) { return this.call(2, seed); }
   nodeNew(genesis, me = OBSERVER) { return this.call(3, u8(me), blob(genesis)); }
+
+  /** Fresh observers only. Pin genesis and use Engine.load first. A quorum attests the skipped prefix. */
+  nodeFromCheckpoint(genesis, checkpoint, me = OBSERVER) {
+    if (me !== OBSERVER) throw new Refused('Forbidden');
+    if (checkpoint.length > MAX_CHECKPOINT) throw new Refused('TooLong');
+    return this.call(37, blob(genesis), blob(checkpoint));
+  }
 
   nodeStep(node, now, msg = new Uint8Array(), seed = NO_SEED) {
     const r = new Reader(this.call(4, seed, u32(now), blob(node), blob(msg)));
@@ -310,7 +319,7 @@ export const name16 = (s) => {
 };
 
 /** Matches `world.consensus.VERSION`. A chain written by another version cannot be continued. */
-export const CONSENSUS = 2;
+export const CONSENSUS = 3;
 
 export const makeGenesis = ({ name, artifact, registry, consensus = CONSENSUS, epochMs, validators, grants }) =>
   cat(blob(text.encode(name)), artifact, registry, u32(consensus), u32(epochMs), list(validators), list(grants.map((g) => cat(g.key, name16(g.name), u32(g.credits)))));
@@ -319,9 +328,12 @@ export const publishBody = (engine, kind, bytes) => cat(u8(kind), u32(bytes.leng
 
 /** Length-prefixed messages, for HTTP bodies that carry several. */
 export const frames = (msgs) => cat(...msgs.map(blob));
-export function unframes(bytes) {
+export function unframes(bytes, limit = Infinity) {
   const r = new Reader(bytes);
   const out = [];
-  while (!r.done) out.push(r.blob());
+  while (!r.done) {
+    if (out.length >= limit) throw new Refused('TooLong');
+    out.push(r.blob());
+  }
   return out;
 }

@@ -1,0 +1,40 @@
+{
+  "date": "2026-12-23",
+  "build": "b80dfa0619ef17511bef2d4d13f82624d258936c8890ebc2fd83730a2558e419",
+  "physical": false,
+  "observer": {
+    "runtime": "v26.10.0",
+    "arch": "arm64",
+    "os": "darwin",
+    "epochMs": 2000,
+    "wasmBytes": 1301710,
+    "height": 8,
+    "elapsedMs": 15740,
+    "requests": 3,
+    "httpBytes": 8618,
+    "bytesPerSecond": 548,
+    "observerBytes": 808,
+    "peakProcessKiB": 108784
+  },
+  "queue": {
+    "engine": "fa24517c20536894db46b2b06207d47afd552479bb10fb5776313983c0c729de",
+    "runtime": "v26.10.0",
+    "arch": "arm64",
+    "players": 256,
+    "pool": 128,
+    "admissionMs": 2146,
+    "finalizeMs": [
+      71,
+      21,
+      6
+    ],
+    "blockBytes": [
+      8094,
+      8094,
+      2359
+    ],
+    "replayBlocks": 14,
+    "replayMs": 90,
+    "peakProcessKiB": 161648
+  }
+}

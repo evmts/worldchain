@@ -40,6 +40,7 @@
 <div class="split"><article><h3>Connected network</h3><p id="origin"></p><code id="genesis"></code><table id="chain"></table>
 <form id="connect"><h3>Switch network</h3><label>Trusted hub URL<input id="url" type="url" required placeholder="http://127.0.0.1:7100"></label>
 <label>Expected chain ID<input id="pin" required pattern="[0-9a-f]{64}" placeholder="64 hex characters"></label>
+<label><input id="fast-sync" type="checkbox"> Start from a signed checkpoint</label>
 <p>Open the hub in a new tab. Only connect to a host you trust to serve the app.</p><button>Connect ↗</button></form>
 </article><aside><article><h3>Hub</h3><table id="hub"></table></article><article><h3>Network simulator</h3>
 <label>Incoming delay (ms)<input id="delay" type="number" min="0" max="5000" value="0"></label>

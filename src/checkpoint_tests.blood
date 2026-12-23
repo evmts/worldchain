@@ -1,0 +1,40 @@
+namespace world.consensus
+
+/// Simulate a quorum signing even an invalid world to exercise the independent state checks.
+priv fn signed_checkpoint(b: world.chain.Block, state: world.ecs.World, seeds: Vec<world.codec.Digest>) -> Vec<u8> {
+    let p = Proposal { parent: 0, hash: b.hash() }
+    let digest = vote_digest(b.chain, FINALIZE, b.epoch, p)
+    let votes: Vec<Vote> = []
+    for i in 0..seeds.len() { votes.push(Vote { voter: i.to_u8(), sig: world.codec.sign(seeds[i], digest) }) }
+    let out = std.bytes.Writer.new()
+    world.codec.put_blob(mut out, certified_message(b, 0, FINALIZE, votes))
+    let w = std.bytes.Writer.new()
+    state.encode(mut w)
+    world.codec.put_blob(mut out, w.view_of())
+    out.into_vec()
+}
+
+test "checkpoint requires a final quorum and checks invariants even for a quorum-signed root" {
+    let keys: Vec<world.codec.Digest> = [world.chain.seed("a"), world.chain.seed("b"), world.chain.seed("c"), world.chain.seed("d")]
+    let genesis = genesis_bytes([world.codec.public(k) for k in keys])
+    let fresh = Node.new(genesis, OBSERVER)?
+    let (b, state) = world.chain.build(fresh.world, fresh.chain, fresh.final_hash, 5, 1, [])?
+    let quorum_keys = keys.slice(0, 3)
+    let restored = Node.from_checkpoint(genesis, signed_checkpoint(b, state, quorum_keys))?
+    assert restored.me == OBSERVER && restored.final_view == 5 && restored.view == 6
+    assert restored.final_hash == b.hash() && restored.world.root() == state.root()
+    assert restored.rounds.is_empty() && restored.tree.is_empty() && restored.pool.is_empty()
+    let too_few = signed_checkpoint(b, state, keys.slice(0, 2))
+    assert try { let _ = Node.from_checkpoint(genesis, too_few)?; false } catch { world.codec.Reject { why } => why == .BadSignature }
+
+    state.enter(world.schema.S_FOUND)
+    state.put_words(world.schema.SUPPLY, 0, [999])?
+    b.state = state.root()
+    let invalid = signed_checkpoint(b, state, quorum_keys)
+    assert try { let _ = Node.from_checkpoint(genesis, invalid)?; false } catch { world.codec.Reject { why } => why == .BadBlock }
+}
+
+test "native checkpoint import enforces the combined size before decoding either frame" {
+    let oversized = Vec.zeroed_u8(MAX_CHECKPOINT + 1)
+    assert try { let _ = Node.from_checkpoint([], oversized)?; false } catch { world.codec.Reject { why } => why == .TooLong }
+}

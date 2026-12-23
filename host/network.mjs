@@ -15,8 +15,14 @@ export const DEFAULT_MAP = (() => {
   return new Uint8Array([...Buffer.from('GEM1'), ...rows.join('').split('').map((c) => tile[c])]);
 })();
 
-/** Writes keys, genesis and configs into `dir`, or reuses what is there. */
-export function prepare({ dir, port = 7100, epochMs = 500, tickMs = 100 }) {
+/** Block interval of a new network. Limits counted in blocks last four times as long as at 500 ms. */
+export const DEFAULT_EPOCH_MS = 2000;
+
+/**
+ * Writes keys, genesis and configs into `dir`, or reuses what is there. `epochMs` applies only to
+ * a new network: genesis fixes it, and every process reads it from there.
+ */
+export function prepare({ dir, port = 7100, epochMs = DEFAULT_EPOCH_MS, tickMs = 100 }) {
   if (!Number.isInteger(port) || port < 1 || port > 65531) throw Error('PORT must leave room for four adjacent validators');
   fs.mkdirSync(dir, { recursive: true });
   const file = (n) => path.join(dir, n);
@@ -32,7 +38,6 @@ export function prepare({ dir, port = 7100, epochMs = 500, tickMs = 100 }) {
   const engine = new Engine(new WebAssembly.Module(wasm));
   const names = [0, 1, 2, 3].map((i) => `validator-${i}`);
   if (saved) {
-    epochMs = saved.epochMs;
     const keys = [...saved.validators, saved.grants[0]?.key];
     if (saved.validators.length !== names.length || saved.grants.length !== 1) throw Error('unexpected local network configuration');
     [...names, 'hub'].forEach((name, i) => {
@@ -48,7 +53,7 @@ export function prepare({ dir, port = 7100, epochMs = 500, tickMs = 100 }) {
   }
   fs.writeFileSync(file('map.bin'), DEFAULT_MAP);
   const urls = names.map((_, i) => `http://127.0.0.1:${port + 1 + i}`);
-  const common = { origin: `http://127.0.0.1:${port}`, genesis: file('genesis.bin'), wasm: wasmFile, epochMs };
+  const common = { origin: `http://127.0.0.1:${port}`, genesis: file('genesis.bin'), wasm: wasmFile };
   names.forEach((n, i) => fs.writeFileSync(file(`${n}.json`), JSON.stringify({ ...common, index: i, port: port + 1 + i, peers: urls.filter((_, j) => j !== i), dir: file(n), seed: file(`${n}.seed`) }, null, 2)));
   fs.writeFileSync(file('hub.json'), JSON.stringify({ ...common, port, peers: urls, dir: file('hub'), seed: file('hub.seed'), map: file('map.bin'), tickMs }, null, 2));
   return { hub: `http://127.0.0.1:${port}`, validators: urls, genesis: new Uint8Array(fs.readFileSync(file('genesis.bin'))), engine, dir };

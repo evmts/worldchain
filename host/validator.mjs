@@ -1,16 +1,17 @@
 // One validator process: node host/validator.mjs <config.json>
 import fs from 'node:fs';
-import { Engine, hex } from '../web/world.mjs';
+import { Engine, hex, parseGenesis } from '../web/world.mjs';
 import { Runtime } from '../web/runtime.mjs';
 import { ChainNode } from './node.mjs';
 import { serve } from './http.mjs';
 
-const { index, port, origin, peers, dir, seed, genesis: genesisFile, wasm: wasmFile, epochMs } = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const { index, port, origin, peers, dir, seed, genesis: genesisFile, wasm: wasmFile } = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const genesis = new Uint8Array(fs.readFileSync(genesisFile));
 const wasm = new Uint8Array(fs.readFileSync(wasmFile));
 const engine = await Engine.load(wasm, genesis);
 const node = new ChainNode({ engine, genesis, dir, me: index, seed: new Uint8Array(fs.readFileSync(seed)) });
-const runtime = new Runtime({ node, epochMs, peers });
+// The interval is part of the chain id. A copy in the config could only disagree with it.
+const runtime = new Runtime({ node, epochMs: parseGenesis(genesis).epochMs, peers });
 await serve({
   port, origin, runtime, genesis, wasm,
   routes: async (req, res, url) => {

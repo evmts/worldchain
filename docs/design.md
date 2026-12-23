@@ -57,7 +57,7 @@ In this earlier recording at tick 33, [Novaâ€™s desktop](desktop.png) and [Rioâ€
 
 ## Consensus and recovery
 
-The demo has a fixed set of four keys and runs [Simplex](simplex.md), ported from Commonware to Blood. Each view has one leader. Three of the four validators must vote to notarize its block, and three must vote again to finalize it. If the view stalls, three votes nullify it and the next leader takes over. No honest validator votes both to finalize and to nullify one view, so a later block cannot skip a final one. Leaders propose at most one block per 500 ms, and a block can become final in the interval that proposes it. The browser and hub run the same node as observers and replay certificates. Finality is distinct from prediction and notarization.
+The demo has a fixed set of four keys and runs [Simplex](simplex.md), ported from Commonware to Blood. Each view has one leader. Three of the four validators must vote to notarize its block, and three must vote again to finalize it. If the view stalls, three votes nullify it and the next leader takes over. No honest validator votes both to finalize and to nullify one view, so a later block cannot skip a final one. Leaders propose at most one block per interval, 2 s in the demo, and a block can become final in the interval that proposes it. The browser and hub run the same node as observers and replay certificates. Finality is distinct from prediction and notarization.
 
 A validator persists its voting state before publishing messages. The engine rejects a transition if credits in wallets and bonds differ from the supply or a hub no longer covers its reserved stake. [Recovery](../host/node.mjs) checks the saved identity, snapshot checksum, chain and finalized journal, and completes a torn append when it has the corresponding certificates. Conflicting durable histories require intervention. Treat the filesystem and clock as trusted. A checksum cannot detect deliberate rollback of the entire directory.
 
@@ -75,7 +75,7 @@ For real pricing, let G be the operator's incremental gain from cheating once, p
 
 - Loopback only. The transport lacks TLS, authenticated peers and public rate limiting. Use a single writer per data directory and a single active tab per player.
 - The page trusts the initially served JavaScript and first genesis. It pins the chain ID in IndexedDB and checks the WASM digest before compiling. An independent `#chain=<hex>` pins the expected ID for that visit. A malicious origin could replace the verifier itself. The [wallet](wallet.md) wraps the player root key using a passkey. Only disposable `#auto` identities use plaintext seeds in session storage.
-- There are 256 player slots, 64 map slots, up to 64 transactions per block and a 2,048-byte transaction limit. Accounts are free. The engine copies and hashes tables, replays whole matches at settlement, and new followers start from genesis. The journal grows with history.
+- There are 256 player slots, 64 map slots, up to 64 transactions and 8,192 transaction bytes per block, and a 2,048-byte transaction limit. Accounts are free. The engine copies and hashes tables, replays whole matches at settlement, and new followers start from genesis by default. [Optional checkpoint sync](mobile.md) trusts the quorum for earlier execution. Server journals grow with history.
 - One code artifact simplifies parity and shares compiler bugs across all roles. [Blood's upstream warning](https://github.com/anomalyco/blood/blob/v0.0.19/README.md) applies. Use no valuable assets or reused keys.
 
 ## Byte layout

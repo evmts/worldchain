@@ -1,6 +1,7 @@
 // A player: follows and verifies the chain, plays matches locally, and can settle or accuse
 // without the hub. No DOM here, so the browser page and the Node tests run the same client.
 import { FAULTED, LIVE, Reader, Refused, SETTLED, Tx, blob, cat, hex, name16, parseCertified, parseGenesis, parseOpening, publishBody, same, txMessage, u32, u8, unb64, unframes } from './world.mjs';
+import { initialState } from './checkpoint.mjs';
 import { Rollback } from './rollback.mjs';
 import { Follower, Runtime } from './runtime.mjs';
 
@@ -57,9 +58,12 @@ export class Client {
     this.sending = Promise.resolve();
   }
 
-  async start() {
+  async start({ acceptCheckpoint } = {}) {
     const [node, match, offers, proofs] = await Promise.all(['node', 'match', 'offers', 'proofs'].map((k) => this.store.get(k)));
-    this.node = new Follower(this.engine, node ?? this.engine.nodeNew(this.genesis));
+    const pending = match || offers?.length || proofs?.length || (acceptCheckpoint && (await this.store.get('seat'))?.length);
+    const { state, from } = await initialState(this, node, pending, acceptCheckpoint);
+    this.verifiedFrom = from;
+    this.node = new Follower(this.engine, state);
     this.chain = this.node.view().chain;
     Object.assign(this, { match: match ?? null, offers: offers ?? [], proofs: proofs ?? [] });
     if (this.match) this.look();
@@ -69,11 +73,38 @@ export class Client {
     this.refresh();
     this.runtime.start();
     this.advance(); // An idle chain sends nothing that would prompt this.
+    this.visibility = () => this.setHidden(!!globalThis.document?.hidden);
+    globalThis.document?.addEventListener('visibilitychange', this.visibility);
+    globalThis.addEventListener?.('pageshow', this.visibility);
+    globalThis.addEventListener?.('online', this.visibility);
+    if (globalThis.document?.hidden) this.visibility();
     this.listen();
+  }
+
+  // Keep following a match, dispute or pending action until it is safe to sleep.
+  setHidden(hidden) {
+    if (this.stopped) return;
+    this.hidden = hidden;
+    const paused = this.runtime.paused;
+    const idle = !this.wanted && !this.match && !this.offers.length && !this.proofs.length && !this.raw.pool;
+    this.runtime.setPaused(hidden && idle);
+    if (this.runtime.paused) this.abort?.abort();
+    if (!hidden) {
+      if (!paused) {
+        this.runtime.nextProbe = 0;
+        this.runtime.receive(undefined);
+      }
+      this.wake?.();
+      if (this.match) this.rejoin();
+    }
   }
 
   stop() {
     this.stopped = true;
+    globalThis.document?.removeEventListener('visibilitychange', this.visibility);
+    globalThis.removeEventListener?.('pageshow', this.visibility);
+    globalThis.removeEventListener?.('online', this.visibility);
+    this.wake?.();
     this.runtime?.stop();
     this.abort?.abort();
     this.stopPrediction();
@@ -120,9 +151,42 @@ export class Client {
     this.refresh();
     for (const c of out.finals) this.inspect(c);
     this.advance();
-    // Last, so that a reload in between looks at these blocks again.
-    if (out.finalized) this.store.put('node', this.node.state);
+    if (this.hidden) this.setHidden(true);
+    if (out.finalized) {
+      if (this.proofError) this.saveProofs();
+      else if (!this.savingProofs) this.saveHead();
+    }
     this.onChange(this);
+  }
+
+  saveHead() {
+    this.store.put('node', this.verifiedFrom ? { state: this.node.state, from: this.verifiedFrom } : this.node.state);
+  }
+
+  // Until the evidence commits, keep both the signed match and the head before
+  // settlement. Restarting there re-inspects the same block. Coalesce writes
+  // when more blocks arrive while the store is busy.
+  async saveProofs() {
+    if (!this.store || this.savingProofs) return;
+    this.savingProofs = true;
+    try {
+      let writing;
+      do {
+        writing = this.proofs;
+        await this.store.put('proofs', writing);
+      } while (writing !== this.proofs);
+    } catch (error) {
+      this.proofError = this.refused = error?.message || 'Proof storage failed.';
+      this.onChange(this);
+      return;
+    } finally { this.savingProofs = false; }
+    if (this.proofError && this.refused === this.proofError) this.refused = null;
+    this.proofError = null;
+    if (this.retainedMatch) {
+      this.retainedMatch = false;
+      this.store.drop('match');
+    }
+    this.saveHead();
   }
 
   /** Runs a transaction on the local copy first. Throws `Refused` if the chain would refuse it. */
@@ -166,6 +230,7 @@ export class Client {
   }
 
   async queue(game, operator) {
+    if (this.retainedMatch) throw Error('Waiting for proof storage.');
     if (this.match || !this.me) throw Error('Join the lobby first.');
     const hub = operator ?? this.final.players.find(p => p.hub)?.entity;
     const target = game ?? this.final.maps.findLast(m => new Reader(m.row.slice(4)).u32() === hub)?.entity;
@@ -195,7 +260,13 @@ export class Client {
 
   /** Server-sent events, read with fetch so that Node and browsers share the code. */
   async listen() {
+    let backoff = 300;
     while (!this.stopped) {
+      if (this.runtime.paused) {
+        await new Promise(resolve => { this.wake = resolve; });
+        this.wake = null;
+        continue;
+      }
       const who = this.me?.entity;
       try {
         this.abort = new AbortController();
@@ -203,6 +274,8 @@ export class Client {
         // Catch-up uses a separate HTTP route and still works if SSE is unavailable.
         if (this.match) this.rejoin();
         if (!res.ok || !res.headers.get('content-type')?.startsWith('text/event-stream')) throw Error('No hub stream');
+        this.runtime.streaming = true;
+        backoff = 300;
         if (!this.connected) { this.connected = true; this.onChange(this); }
         if (!this.match && this.wanted && this.me) this.post('queue', { who, game: this.choice?.game });
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -211,14 +284,20 @@ export class Client {
           const { value, done } = await reader.read();
           if (done) break;
           text += value;
+          if (text.length > 256 * 1024) throw new RangeError('Hub stream buffer full');
           for (let cut; (cut = text.indexOf('\n\n')) >= 0; text = text.slice(cut + 2)) {
             const m = text.slice(0, cut).match(/^event: (\w+)\ndata: (.*)$/);
             if (m) this.heard(m[1], JSON.parse(m[2]));
           }
         }
       } catch { /* The hub went away. Blocks still arrive from the validators. */ }
+      this.abort?.abort();
+      this.runtime.streaming = false;
       if (this.connected && !this.stopped) { this.connected = false; this.onChange(this); }
-      if (!this.stopped) await wait(300);
+      if (!this.stopped && !this.runtime.paused) {
+        await wait(backoff);
+        backoff = Math.min(backoff * 2, 5000);
+      }
     }
   }
 
@@ -299,6 +378,7 @@ export class Client {
   }
 
   begin() {
+    if (this.retainedMatch) return;
     for (const { id, opening, map, seat } of this.match ? [] : this.offers) {
       const lease = this.final.leases.find((l) => hex(l.id) === id && l.status === LIVE);
       if (!lease) continue;
@@ -335,7 +415,8 @@ export class Client {
     this.predictor.close(m);
     this.last = { id: m.id, seat: m.seat, gems, rollback: m.rollback, outcome: ['live', 'settled', 'faulted', 'expired'][status] };
     this.match = null;
-    this.store.drop('match');
+    if (this.savingProofs || this.proofError) this.retainedMatch = true;
+    else this.store.drop('match');
   }
 
   /** Repeats each accusation until the chain records the fault or can no longer hear it. */
@@ -343,7 +424,7 @@ export class Client {
     const kept = this.proofs.filter((p) => ![FAULTED, GONE].includes(leaseStatus(this.final, p)));
     if (kept.length !== this.proofs.length) {
       this.proofs = kept;
-      this.store.put('proofs', kept);
+      this.saveProofs();
     }
     for (const p of kept) if ([LIVE, SETTLED].includes(leaseStatus(this.predicted, p))) this.attempt(p.tx);
   }
@@ -539,8 +620,10 @@ export class Client {
   accuse(tx) {
     const { lease, deadline } = this.match;
     this.accused = hex(tx);
+    // A crash may leave both the proof and its original match on disk.
+    if (this.proofs?.some(p => same(p.tx, tx))) return;
     this.proofs = [...(this.proofs ?? []), { lease, deadline, tx }];
-    this.store?.put('proofs', this.proofs);
+    this.saveProofs();
     this.attempt(tx);
   }
 

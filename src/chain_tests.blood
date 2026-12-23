@@ -667,3 +667,89 @@ test "before/after declared-writer check passes every chain transition and catch
     tamper_word(mut cheated_exp, world.schema.BOND, 1, 0, 400)
     assert why_writes(after_open, cheated_exp, [world.schema.S_CLOCK, world.schema.S_EXPIRE]) is .Some(.UndeclaredWrite)
 }
+
+/// `n` avatar changes by the hub, 142 bytes each, from nonce `from`. Each needs the one before it.
+pub fn avatars(chain: world.codec.Digest, from: u32, n: u32) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for i in from..from + n { out.push(sign_tx(seed("hub"), chain, PUBLISH, i, publish_body(1, words([i])))) }
+    out
+}
+
+pub fn payload(txs: Vec<Vec<u8>>) -> u64 {
+    let n: u64 = 0
+    for t in txs { n += t.len() }
+    n
+}
+
+/// Transactions that all apply after `ready` and total 8,192 bytes, or 8,193 with `over`.
+priv fn filled(over: bool) -> Vec<Vec<u8>> {
+    let steps: u32 = if over { 20 } else { 17 }
+    let out: Vec<Vec<u8>> = []
+    for i in 0..steps { out.push(sign_tx(seed("a"), id(), WALK, i + 1, [if i % 2 == 0 { world.rules.RIGHT } else { world.rules.LEFT }])) }
+    for t in avatars(id(), 3, if over { 42 } else { 45 }) { out.push(t.clone()) }
+    if over { out.push(sign_tx(seed("hub"), id(), POST_BOND, 45, words([1]))) }
+    out
+}
+
+/// A block with correct roots for any transactions that apply, as a faulty leader could make.
+priv fn forced(parent: world.ecs.World, txs: Vec<Vec<u8>>) -> Block fails { world.codec.Reject } {
+    let w = parent.clone()
+    let h = height(w)? + 1
+    begin_frame(mut w, h)?
+    assert replay_pool(mut w, id(), txs).len() == txs.len()
+    Block { chain: id(), height: h, epoch: 1, parent: seed("parent"), proposer: 0, state: w.root(), events: events_root(w), txs: txs.clone() }
+}
+
+priv fn why_read(b: Block) -> Option<world.codec.Why> {
+    let w = std.bytes.Writer.new()
+    b.put(mut w)
+    let d = w.into_vec()
+    let r = std.bytes.Reader.new(d)
+    try { let x = Block.read(mut r)?; assert x.hash() == b.hash(); .None } catch { world.codec.Reject { why } => .Some(why) }
+}
+
+priv fn why_execute(parent: world.ecs.World, b: Block) -> Option<world.codec.Why> {
+    try { let _ = execute(parent, b)?; .None } catch { world.codec.Reject { why } => .Some(why) }
+}
+
+test "a block carries 8,192 transaction bytes and not one more" {
+    let w = ready()?
+    let full = filled(false)
+    let over = filled(true)
+    // Both stay within the transaction count, so only the byte limit can tell them apart.
+    assert payload(full) == MAX_BLOCK_BYTES && full.len() <= MAX_TXS
+    assert payload(over) == MAX_BLOCK_BYTES + 1 && over.len() <= MAX_TXS
+    let fits = forced(w, full)?
+    let excess = forced(w, over)?
+    assert why_frame(w, full.clone()) is .None && why_frame(w, over.clone()) is .Some(.TooLong)
+    assert why_read(fits) is .None && why_read(excess) is .Some(.TooLong)
+    assert why_execute(w, fits) is .None && why_execute(w, excess) is .Some(.TooLong)
+    // The builder fills the block to the last byte, or leaves out only the last transaction.
+    let (a, _) = build(w, id(), seed("parent"), 1, 0, full)?
+    assert a.txs.len() == full.len() && a.hash() == fits.hash()
+    let (b, _) = build(w, id(), seed("parent"), 1, 0, over)?
+    assert b.txs.len() == over.len() - 1 && why_execute(w, b) is .None
+}
+
+test "small transactions never pass a large one that waits for room" {
+    let w = ready()?
+    // 55 avatars take 7,810 bytes. The opening needs 389, and the step behind it only 106.
+    let pool = avatars(id(), 3, 55)
+    let large = open_tx(opening(w)?)
+    let small = sign_tx(seed("a"), id(), WALK, 1, [world.rules.RIGHT])
+    assert payload(pool) + small.len() <= MAX_BLOCK_BYTES && payload(pool) + large.len() > MAX_BLOCK_BYTES
+    pool.push(large.clone())
+    pool.push(small.clone())
+    let (first, after) = build(w, id(), seed("parent"), 1, 0, pool)?
+    assert first.txs.len() == 55
+    // What the first block carried no longer applies and takes no room in the second.
+    let (second, _) = build(after, id(), first.hash(), 2, 0, pool)?
+    assert second.txs.len() == 2 && second.txs[0] == large && second.txs[1] == small
+    // The optimistic view stops where the block does. The pool check does not.
+    let seen = w.clone()
+    begin_frame(mut seen, 2)?
+    assert overlay(mut seen, id(), pool).len() == 55 && !seen.has(world.schema.SEAT, 2)
+    let all = w.clone()
+    begin_frame(mut all, 2)?
+    assert replay_pool(mut all, id(), pool).len() == 57 && all.has(world.schema.SEAT, 2)
+}

@@ -13,6 +13,9 @@ pub const MAX_MAPS: u64 = 64
 pub const MAX_CONTENT: u32 = 65536
 pub const MAX_TXS: u64 = 64
 pub const MAX_TX: u64 = 2048
+/// Signed transaction bytes in one block, summed over whole transactions without their length
+/// prefixes. Four of the largest fit, so the oldest transaction in a pool always does.
+pub const MAX_BLOCK_BYTES: u64 = 8192
 
 // Lease status.
 pub const LIVE: u32 = 0
@@ -441,10 +444,22 @@ fn frame_systems(parent: world.ecs.World, h: u32, txs: Vec<Vec<u8>>) -> Vec<u16>
 /// Runs a frame: clock, expiry of leases and rooms, then each transaction's system in block order. A refused
 /// transaction fails the frame, so a block holds only transactions that apply.
 pub fn frame(mut w: world.ecs.World, chain: world.codec.Digest, height: u32, txs: Vec<Vec<u8>>) fails { world.codec.Reject } {
-    if txs.len() > MAX_TXS { fail world.codec.Reject { why: .TooLong } }
+    check_payload(txs)?
     begin_frame(mut w, height)?
     for t in txs { apply(mut w, chain, t)? }
     check_invariants(w)?
+}
+
+/// Enforces both block limits: `MAX_TXS` transactions and `MAX_BLOCK_BYTES` in total.
+pub fn check_payload(txs: Vec<Vec<u8>>) fails { world.codec.Reject } {
+    if txs.len() > MAX_TXS { fail world.codec.Reject { why: .TooLong } }
+    let bytes: u64 = 0
+    for t in txs {
+        // Checked one at a time, so the sum stays far below overflow.
+        if t.len() > MAX_TX { fail world.codec.Reject { why: .TooLong } }
+        bytes += t.len()
+    }
+    if bytes > MAX_BLOCK_BYTES { fail world.codec.Reject { why: .TooLong } }
 }
 
 /// Advances the block clock and cleans up leases at or past their deadline.
@@ -851,7 +866,14 @@ pub fn Block.read(mut r: std.bytes.Reader) -> Block fails { world.codec.Reject }
     let state = world.codec.digest(mut r)?
     let events = world.codec.digest(mut r)?
     let txs: Vec<Vec<u8>> = []
-    for _ in 0..world.codec.count(mut r, MAX_TXS)? { txs.push(world.codec.blob(mut r, MAX_TX)?) }
+    let bytes: u64 = 0
+    for _ in 0..world.codec.count(mut r, MAX_TXS)? {
+        let t = world.codec.blob(mut r, MAX_TX)?
+        bytes += t.len()
+        // Stop here rather than copy the rest of an oversized block.
+        if bytes > MAX_BLOCK_BYTES { fail world.codec.Reject { why: .TooLong } }
+        txs.push(move t)
+    }
     Block { chain, height, epoch, parent, proposer, state, events, txs: move txs }
 }
 
@@ -888,18 +910,41 @@ pub fn build(parent: world.ecs.World, chain: world.codec.Digest, parent_hash: wo
     (move b, move w)
 }
 
-/// Applies every candidate that fits and returns those. Block building and the client's
-/// optimistic view share this, so a prediction uses the code that will judge it.
+/// Applies the candidates that the next block can carry, in order, and returns those. Block
+/// building and the client's optimistic view share this, so a prediction uses the code that will
+/// judge it.
+///
+/// The first candidate that applies but does not fit ends the block. Letting smaller ones pass it
+/// could postpone a large settlement forever. Whatever is left out stays in the pool.
 pub fn overlay(mut w: world.ecs.World, chain: world.codec.Digest, candidates: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     let kept: Vec<Vec<u8>> = []
+    let bytes: u64 = 0
     for t in candidates {
         if kept.len() >= MAX_TXS { break }
-        let trial = w.clone()
-        let ok = try { apply(mut trial, chain, t)?; true } catch { world.codec.Reject { .. } => false }
-        if ok {
-            w = move trial
-            kept.push(t.clone())
-        }
+        let .Some(next) = applied(w, chain, t) else { continue }
+        bytes += t.len()
+        if bytes > MAX_BLOCK_BYTES { break }
+        w = move next
+        kept.push(t.clone())
     }
     kept
+}
+
+/// Applies every candidate that can still apply, in order, however many blocks they need, and
+/// returns those. A pool is checked with this one: block limits only postpone a transaction, so
+/// they must never remove it.
+pub fn replay_pool(mut w: world.ecs.World, chain: world.codec.Digest, candidates: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let kept: Vec<Vec<u8>> = []
+    for t in candidates {
+        let .Some(next) = applied(w, chain, t) else { continue }
+        w = move next
+        kept.push(t.clone())
+    }
+    kept
+}
+
+fn applied(w: world.ecs.World, chain: world.codec.Digest, tx: [u8]) -> Option<world.ecs.World> {
+    let trial = w.clone()
+    let ok = try { apply(mut trial, chain, tx)?; true } catch { world.codec.Reject { .. } => false }
+    if ok { .Some(move trial) } else { .None }
 }

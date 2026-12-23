@@ -67,7 +67,7 @@ async function boot(onChange) {
     seed=unhex(sessionStorage.getItem(testKey));
     store=new IdbStore('worldchain-auto-'+chainId+'-'+hex(engine.public(seed)));
   } else {
-    store=new IdbStore('worldchain-v2-'+chainId);
+    store=new IdbStore('worldchain-v3-'+chainId);
     wallet=new Wallet({engine,chain,epochMs:parseGenesis(genesis).epochMs,store});
     await wallet.load();
   }
@@ -141,7 +141,7 @@ async function mount() {
     flow(()=>{
       const url=new URL($('url').value);
       if(!(url.protocol==='https:'||url.protocol==='http:'&&['localhost','127.0.0.1'].includes(url.hostname))||url.username||url.password)throw Error('Choose a trusted HTTPS or loopback hub.');
-      window.open(url.origin+'/#chain='+$('pin').value,'_blank','noopener,noreferrer');
+      window.open(url.origin+'/#chain='+$('pin').value+($('fast-sync').checked?'&sync=checkpoint':''),'_blank','noopener,noreferrer');
     });
   };
   $('apply').onclick=()=>flow(()=>{
@@ -195,7 +195,10 @@ async function mount() {
       }catch(e){app.dispatch(16);$('receipt').textContent='Deployment stopped';throw e;}
     });
   }
-  await client.start();
+  const fast = hash.has('chain') && hash.get('sync') === 'checkpoint';
+  await client.start({ acceptCheckpoint: fast ? () => confirm(
+    'Trust the validator quorum for earlier history? OK starts at a signed checkpoint. Cancel verifies every block from genesis.'
+  ) : undefined });
   workspace=await editor(engine,store,{play:bytes=>flow(()=>practiceGame(bytes)),publish,notify});
   if(wallet)profile=await account({client,wallet,flow,notify});
   else $('keys').textContent='Test player in this tab';
@@ -425,7 +428,7 @@ async function mount() {
     rows('players',[['Name','Points','Wins','Games'],...final.players.filter(p=>!p.hub).map(p=>[p.name,p.points,p.wins,p.games])]);
     rows('hub',final.players.filter(p=>p.hub).flatMap(p=>[['Operator',p.name],['Bond',p.hub.bond],['Settled',p.hub.settled],['Expired',p.hub.expired],['Faults',p.hub.faults]]));
     const stateRoot=hex(engine.roots(client.raw.final).state);
-    rows('chain',[['Final height',client.height],['Tip height',client.raw.tipHeight],['Pending',client.raw.pool],['State',stateRoot.slice(0,16)]]);
+    rows('chain',[['Verified from',client.verifiedFrom ? 'Checkpoint '+client.verifiedFrom : 'Genesis'],['Final height',client.height],['Tip height',client.raw.tipHeight],['Pending',client.raw.pool],['State',stateRoot.slice(0,16)]]);
     document.body.dataset.state=stateRoot;
   }
   /** An avatar is 32 bytes, one bit per pixel of a mirrored 8x8 face in one color. */

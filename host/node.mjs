@@ -146,6 +146,7 @@ export class ChainNode {
       this.failed = false;
     }
     this.state = node;
+    out.finals = finals.map(a => a.cert);
     for (const a of actions) {
       if (a.kind === 'broadcast') out.broadcast.push(a.bytes);
       if (a.kind === 'reply') out.reply.push(a.bytes);
@@ -155,10 +156,17 @@ export class ChainNode {
     return out;
   }
 
-  /** About 256 blocks above `from`, ending with one whose certificate finalizes the rest. */
+  /** Aim for 256 KiB or 256 entries. Finish the current batch even if it is
+   * larger, since stopping at a notarization could strand a follower. */
   replay(from, to) {
     const { certs } = this.journal;
-    let end = Math.min(to, from + 256);
+    let end = from, bytes = 0;
+    while (end < to && end - from < 256) {
+      const size = certs[end].length + 4;
+      if (end > from && bytes + size > 256 * 1024) break;
+      bytes += size;
+      end++;
+    }
     while (end < to && parseCertified(certs[end - 1]).kind !== Vote.FINALIZE) end++;
     return certs.slice(from, end);
   }

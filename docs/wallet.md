@@ -17,7 +17,7 @@ A player's identity is an Ed25519 **root key**. The wallet keeps it encrypted un
 - **Grant.** The root signs the key, scopes, expiry height, credit ceiling and action count. The new key signs its consent, so nobody can claim a key they saw in someone else's pending grant. A key belongs to one account and cannot also be a player.
 - **Serial.** A grant is named by the root nonce that made it. A transaction signature covers the chain, the root key and the serial. An opening signature covers the channel id and the serial. Both therefore die with the grant, even if the root authorizes the same key again.
 - **Use.** Each transaction or opening takes one action. A bond also takes its amount from the credit ceiling. A refused use costs nothing.
-- **Expiry.** A grant lasts at most 172,800 blocks, one day at 500 ms.
+- **Expiry.** A grant lasts at most 172,800 blocks, four days at the default 2 s interval.
 - **Revocation.** Only the root revokes, one grant or all of them. It takes effect in the block that includes it.
 - **Matches.** Opening a match pins the key that signed for the seat. Later moves and the settlement are checked against that key, so revocation or expiry cannot undo moves already signed. A revoked key can finish that one match and open no other.
 - **Grant capacity.** An account holds up to eight grants. Every account can always hold one. Further grants share 64 places across the chain, because each unfinalized block in a node's snapshot carries the whole table.

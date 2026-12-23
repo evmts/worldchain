@@ -2,7 +2,7 @@
 // The server tags this worker with the hash of the files and genesis it serves.
 const cacheName='worldchain-shell-'+self.location.search;
 const files=['/','/genesis','/info','/arcade.css','/world.wasm',
-  ...['world','runtime','client','ui','arcade','catalog','studio','wallet','rollback','pong','account','view','rooms'].map(n=>'/'+n+'.mjs')];
+  ...['world','checkpoint','runtime','client','ui','arcade','catalog','studio','wallet','rollback','pong','account','view','rooms'].map(n=>'/'+n+'.mjs')];
 self.addEventListener('install',e=>e.waitUntil((async()=>{
   const cache=await caches.open(cacheName);
   await cache.addAll(files);

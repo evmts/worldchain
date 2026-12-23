@@ -223,3 +223,18 @@ test('every partial length, checksum and payload of the final frame is recoverab
   assert.deepEqual(repaired.view().hash, node.view().hash);
   repaired.close();
 });
+
+test('large finalized blocks are paged by framed bytes before the count limit', () => {
+  const n = open(dir());
+  for (let i = 0; i < 12; i++) {
+    const name = 'join' + i;
+    n.handle(0, txMessage(engine.signTx(ref.seedOf(name), chain, Tx.JOIN, 0, name16(name))));
+  }
+  n.handle(1);
+  const [block] = n.journal.certs;
+  n.close();
+  assert.ok(block.length > 1024);
+  const certs = Array(320).fill(block);
+  const page = ChainNode.prototype.replay.call({ journal: { certs } }, 10, certs.length);
+  assert.equal(page.length, Math.floor(256 * 1024 / (block.length + 4)));
+});

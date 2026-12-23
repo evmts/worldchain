@@ -362,9 +362,11 @@ test "a saved node with contradictory votes, a foreign version or a missing vali
     n.rounds.clear()
     n.me = 4
     assert !reads_back(n)
-    let old = t.nodes[0].encode()
-    old[0] = 1
-    assert try { let _ = Node.decode(old)?; false } catch { world.codec.Reject { .. } => true }
+    for past in [1u8, 2u8] {
+        let old = t.nodes[0].encode()
+        old[0] = past
+        assert try { let _ = Node.decode(old)?; false } catch { world.codec.Reject { .. } => true }
+    }
 }
 
 priv fn reads_back(n: Node) -> bool { try { let _ = Node.decode(n.encode())?; true } catch { world.codec.Reject { .. } => false } }
@@ -372,8 +374,10 @@ priv fn reads_back(n: Node) -> bool { try { let _ = Node.decode(n.encode())?; tr
 test "a genesis for another consensus is refused" {
     let g = genesis_bytes([world.codec.public(x) for x in seeds()])
     let _ = Node.new(g, 0)?
-    g[4 + 4 + 64] = 1
-    assert try { let _ = Node.new(g, 0)?; false } catch { world.codec.Reject { .. } => true }
+    for past in [1u8, 2u8] {
+        g[4 + 4 + 64] = past
+        assert try { let _ = Node.new(g, 0)?; false } catch { world.codec.Reject { .. } => true }
+    }
 }
 
 test "a backward clock adjustment and a long pause each restart the timeout" {
@@ -406,4 +410,155 @@ test "pacemaker survives the last host tick and the first tick after wrap" {
     let _ = v.step(t.seeds[0], 4_294_967_295, [])?
     let _ = v.step(t.seeds[0], 0, [])?
     assert std.slice.eq(votes_in(v.step(t.seeds[0], 4, [])?).view_of(), [NULLIFY])
+}
+
+/// Records what each block that node 0 finalizes carries, while time passes until `end`.
+priv fn follow_blocks(mut t: Net, from: u32, end: u32) -> Vec<Vec<Vec<u8>>> fails { world.codec.Reject } {
+    let out: Vec<Vec<Vec<u8>>> = []
+    for now in from..end {
+        for i in 0..4u64 { feed(mut t, i, now, [], 0) }
+        while !t.queue.is_empty() {
+            let q = std.mem.take(mut t.queue)
+            for p in q {
+                if p.to == 0 {
+                    let peek = t.nodes[0].clone()
+                    let acts = peek.step(t.seeds[0], now, p.bytes) ?? []
+                    for a in acts {
+                        if a is .Final { cert, .. } {
+                            let r = std.bytes.Reader.new(cert.view_of()[1..])
+                            out.push(world.chain.Block.read(mut r)?.txs.clone())
+                        }
+                    }
+                }
+                feed(mut t, p.to, now, p.bytes, 0)
+            }
+        }
+    }
+    out
+}
+
+test "transactions that wait for room are neither dropped nor reordered, then the chain goes quiet" {
+    let t = net()?
+    // Each one needs the nonce before it, so a single loss would strand the rest. A full pool
+    // still holds more than one block after the first is final, which is when pruning runs.
+    let sent = world.chain.avatars(t.nodes[0].chain, 1, 128)
+    assert sent.len() == MAX_POOL && world.chain.payload(sent) > 2 * world.chain.MAX_BLOCK_BYTES
+    // A message is admitted behind more than one block of others.
+    let n = t.nodes[0].clone()
+    for i in 0..70u64 { let _ = n.step(t.seeds[0], 0, tx_message(sent[i].clone()))? }
+    assert n.pool.len() == 70
+    for x in 0..4u64 { t.nodes[x].pool = sent.clone() }
+    let blocks = follow_blocks(mut t, 1, 9)?
+    assert blocks.len() == 3
+    let got: Vec<Vec<u8>> = []
+    for txs in blocks {
+        assert !txs.is_empty() && world.chain.payload(txs) <= world.chain.MAX_BLOCK_BYTES
+        for tx in txs { got.push(tx.clone()) }
+    }
+    assert got.len() == sent.len()
+    for i in 0..sent.len() { assert got[i] == sent[i] }
+    for x in t.nodes { assert x.pool.is_empty() && x.final_height()? == 3 }
+    let view = t.nodes[0].view
+    for now in 9..30u32 { tick(mut t, now, 0) }
+    for x in t.nodes { assert x.final_height()? == 3 && x.view == view }
+}
+
+test "a pool of the largest transactions drains well before an opening or a lease runs out" {
+    // A block ends early only when the next transaction does not fit.
+    let least = world.chain.MAX_BLOCK_BYTES - world.chain.MAX_TX + 1
+    let blocks = (MAX_POOL * world.chain.MAX_TX + least - 1) / least
+    assert blocks < world.chain.OPEN_WINDOW.to_u64() && world.chain.OPEN_WINDOW < world.chain.LEASE_BLOCKS
+}
+
+test "an oversized proposal gets no vote and its view is skipped" {
+    let t = net()?
+    let v = t.nodes[0].clone()
+    let (b, _, _) = made(t, v.world, Proposal { parent: 0, hash: v.final_hash }, 1, [])?
+    b.txs = world.chain.avatars(v.chain, 1, 58)
+    assert b.txs.len() <= world.chain.MAX_TXS && world.chain.payload(b.txs) > world.chain.MAX_BLOCK_BYTES
+    let p = Proposal { parent: 0, hash: b.hash() }
+    assert refusal(v, t.seeds[0], 1, offer(t, b, p)) is .Some(.TooLong)
+    // Not even a quorum makes a node accept it.
+    assert refusal(v, t.seeds[0], 1, certified_message(b, 0, FINALIZE, [vote(t, i, FINALIZE, 1, p) for i in 1..4u64])) is .Some(.TooLong)
+    pool(mut t, join(t, "ann"))
+    let w = t.nodes[0].clone()
+    let _ = w.step(t.seeds[0], 1, [])?
+    assert std.slice.eq(votes_in(w.step(t.seeds[0], 3, [])?).view_of(), [NULLIFY])
+}
+
+test "an open lease keeps blocks coming until its expiry is final, then the chain goes quiet" {
+    let t = net()?
+    let chain = t.nodes[0].chain
+    let hub = world.chain.seed("hub")
+    let map = world.rules.sample_map()
+    for tx in [
+        world.chain.sign_tx(hub, chain, world.chain.POST_BOND, 1, world.chain.words([500]))
+        world.chain.sign_tx(hub, chain, world.chain.PUBLISH, 2, world.chain.publish_body(0, map))
+        world.chain.sign_tx(world.chain.seed("a"), chain, world.chain.JOIN, 0, world.chain.pad("ann"))
+        world.chain.sign_tx(world.chain.seed("b"), chain, world.chain.JOIN, 0, world.chain.pad("bob"))
+    ] { pool(mut t, tx) }
+    tick(mut t, 1, 0)
+    let w = t.nodes[0].world.clone()
+    assert t.nodes[0].final_height()? == 1
+    let o = world.channel.Open {
+        chain, hub: 1, seats: [3, 4], games: [0, 0], map: 2, map_digest: world.chain.content_of(w, world.schema.MAP, 2)?, valid_until: 5
+    }
+    pool(mut t, world.chain.open_tx(o))
+    tick(mut t, 2, 0)
+    assert t.nodes[0].world.each(world.schema.LEASE).len() == 1 && t.nodes[0].pool.is_empty()
+    // One block per tick, with no transactions, for exactly the length of the lease.
+    let deadline = 2 + world.chain.LEASE_BLOCKS
+    for now in 3..deadline {
+        tick(mut t, now, 0)
+        assert t.nodes[0].final_height()? == now
+    }
+    assert t.nodes[0].world.has(world.schema.SEAT, 3) && t.nodes[0].world.word(world.schema.RECORD, 1, 1)? == 0
+    for now in deadline..deadline + 20 { tick(mut t, now, 0) }
+    let height = t.nodes[0].final_height()?
+    assert height >= deadline && height <= deadline + 1
+    for n in t.nodes {
+        assert n.final_height()? == height && n.rounds.is_empty()
+        assert n.world.each(world.schema.LEASE).is_empty() && !n.world.has(world.schema.SEAT, 3) && !n.world.has(world.schema.SEAT, 4)
+        assert n.world.word(world.schema.RECORD, 1, 1)? == 1
+        assert world.chain.total_credits(n.world)? == 1000 && n.world.word(world.schema.BOND, 1, 0)? == 500
+    }
+    assert agree(t)
+}
+
+test "an empty block that a validator refuses to finalize is closed by one more, then the chain goes quiet" {
+    let t = net()?
+    let (b, p, _) = made(t, t.nodes[0].world, Proposal { parent: 0, hash: t.nodes[0].final_hash }, 1, [])?
+    // Validator 3 voted and then died. Validator 0 gave up on the view just before the certificate.
+    for i in 0..3u64 { feed(mut t, i, 1, offer(t, b, p), 15) }
+    t.nodes[0].rounds[0].mine = t.nodes[0].rounds[0].mine | DID_NULLIFY
+    t.queue.clear()
+    for i in 0..3u64 { feed(mut t, i, 1, cert(t, NOTARIZE, 1, p), 8) }
+    for now in 2..2 + STRANDED { tick(mut t, now, 8) }
+    for i in 0..3u64 { assert t.nodes[i].final_height()? == 0 && t.nodes[i].tip_hash() == p.hash }
+    for now in 2 + STRANDED..20 { tick(mut t, now, 8) }
+    let view = t.nodes[0].view
+    for now in 20..60u32 { tick(mut t, now, 8) }
+    for i in 0..3u64 {
+        let n = t.nodes[i].clone()
+        assert n.final_height()? == 2 && n.view == view && n.rounds.is_empty() && n.tree.is_empty()
+    }
+    assert agree(t)
+}
+
+test "a network whose finality takes longer than a tick still goes quiet" {
+    let t = net()?
+    pool(mut t, join(t, "ann"))
+    let settled: Vec<u32> = []
+    for now in 1..80u32 {
+        // Every message takes a whole tick to arrive.
+        let q = std.mem.take(mut t.queue)
+        for i in 0..4u64 { feed(mut t, i, now, [], 0) }
+        for m in q { feed(mut t, m.to, now, m.bytes, 0) }
+        if now == 40 { settled.push(t.nodes[0].view) }
+    }
+    for n in t.nodes {
+        assert world.chain.find(n.world, world.codec.public(world.chain.seed("ann"))) is .Some(_)
+        assert n.view == settled[0] && n.tree.is_empty()
+    }
+    assert agree(t)
 }

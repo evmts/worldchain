@@ -35,19 +35,21 @@ export function solo() {
 }
 
 /** A solo chain with a bonded hub (entity 1), ann (2) and bob (3), a map (4) and a live lease (5). */
-export function seated() {
+export function seated() { return seatGame(ref.MAP); }
+
+export function seatGame(map) {
   const c = solo();
   c.send(c.tx('hub', Tx.BOND, 1, u32(500)));
   c.send(c.tx('a', Tx.JOIN, 0, name16('ann')));
   c.send(c.tx('b', Tx.JOIN, 0, name16('bob')));
-  c.send(c.tx('hub', Tx.PUBLISH, 2, publishBody(engine, 0, ref.MAP)));
+  c.send(c.tx('hub', Tx.PUBLISH, 2, publishBody(engine, 0, map)));
   c.advance(4);
   const w = c.view().final;
   const opening = engine.pair(c.chain, w, 1, 4, [2, 3]);
-  const sigs = ['a', 'b', 'hub'].map((n) => engine.openSign(ref.seedOf(n), c.chain, w, opening, ref.MAP));
+  const sigs = ['a', 'b', 'hub'].map((n) => engine.openSign(ref.seedOf(n), c.chain, w, opening, map));
   c.send(engine.witnessTx(Tx.OPEN, cat(opening, ...sigs)));
   c.advance(4);
-  const session = () => engine.sessionNew(c.view().final, 5, opening, ref.MAP);
+  const session = () => engine.sessionNew(c.view().final, 5, opening, map);
   return Object.assign(c, { opening, session, lobby: () => engine.lobby(c.view().final) });
 }
 

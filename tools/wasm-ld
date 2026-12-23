@@ -1,0 +1,3 @@
+#!/bin/sh
+# 1,024 WebAssembly pages per instance. Included in the genesis-pinned artifact.
+exec "$WORLDCHAIN_LD" "$@" --max-memory=67108864

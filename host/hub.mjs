@@ -17,7 +17,7 @@ const MAX_CONTENT = 65_536;
 const SPARE = 64;
 const ID = /^[0-9a-f]{64}$/;
 const WEB = fileURLToPath(new URL('../web/', import.meta.url));
-const FILES = { '/arcade.css': ['arcade.css', 'text/css; charset=utf-8'], '/': ['index.html', 'text/html; charset=utf-8'], ...Object.fromEntries(['world', 'runtime', 'client', 'ui', 'arcade', 'catalog', 'studio', 'wallet', 'rollback', 'pong', 'account', 'view', 'rooms', 'offline'].map((n) => [`/${n}.mjs`, [`${n}.mjs`, 'text/javascript; charset=utf-8']])) };
+const FILES = { '/arcade.css': ['arcade.css', 'text/css; charset=utf-8'], '/': ['index.html', 'text/html; charset=utf-8'], ...Object.fromEntries(['world', 'checkpoint', 'runtime', 'client', 'ui', 'arcade', 'catalog', 'studio', 'wallet', 'rollback', 'pong', 'account', 'view', 'rooms', 'offline'].map((n) => [`/${n}.mjs`, [`${n}.mjs`, 'text/javascript; charset=utf-8']])) };
 
 /**
  * Saves and reads what this hub signed. A damaged file stops the hub, because playing on from a
@@ -51,10 +51,14 @@ export class Hub {
     this.runtime.start();
     beat();
     this.timer = setInterval(beat, 250);
+    this.keepalive = setInterval(() => {
+      for (const { res } of this.streams) if (!res.destroyed && !res.writableEnded && !res.writableLength) res.write(': ping\n\n');
+    }, 15000);
   }
 
   stop() {
     clearInterval(this.timer);
+    clearInterval(this.keepalive);
     this.runtime.stop();
     for (const m of this.matches.values()) { clearInterval(m.timer); clearTimeout(m.wait); }
     for (const s of this.streams) s.res.end();
@@ -110,7 +114,9 @@ export class Hub {
   }
 
   changed(out) {
-    for (const c of out.notarized) this.emit('cert', { cert: b64(c) });
+    // A player can predict the next tick locally. Only ship the finalized
+    // block once. The client still verifies the certificate and executes it.
+    for (const c of out.finals ?? []) this.emit('cert', { cert: b64(c) });
   }
 
   enqueue(seats) { for (const e of seats) if (!this.waiting.includes(e)) this.waiting.push(e); }
@@ -273,12 +279,20 @@ export class Hub {
     }
     if (head === 'info') return { shell: this.shell, defaultGame: this.mapEntity, chain: hex(this.chain), epochMs: this.epochMs, tickMs: this.tickMs, peers: this.runtime.peers, hub: this.entity ?? null, epoch: epochNow(this.epochMs) };
     if (head === 'stream') {
-      const s = { who: Number(url.searchParams.get('who')), res, send: (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`) };
+      if (this.streams.size >= 256) return res.writeHead(503).end();
+      const s = { who: Number(url.searchParams.get('who')), res, send: (event, data) => {
+        // A slow reader reconnects and uses the journal and tick log to repair.
+        if (res.destroyed || res.writableEnded || res.writableLength > 256 * 1024) {
+          this.streams.delete(s);
+          return res.destroy();
+        }
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      } };
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }).write(': open\n\n');
       this.streams.add(s);
       // The player's last stream may have dropped before it carried this offer.
       for (const [id, o] of this.offers) if (!o.tx && o.seats.includes(s.who)) s.send('offer', { id, opening: b64(o.opening) });
-      req.on('close', () => this.streams.delete(s));
+      res.once('close', () => this.streams.delete(s));
       return undefined;
     }
     if (head === 'content' && req.method === 'PUT') return { id: this.store(await body(req)) };
