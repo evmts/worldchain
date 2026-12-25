@@ -1,0 +1,73 @@
+WEBVTT
+
+1
+00:00:00.300 --> 00:00:04.400
+Worldchain lets you build a small game, publish it and play a friend.
+
+2
+00:00:04.600 --> 00:00:08.300
+This is where the project stood on 25 December 2026.
+
+3
+00:00:08.800 --> 00:00:13.700
+All ten commits landed within 24 hours. The code runs on an engine written in Blood.
+
+4
+00:00:13.900 --> 00:00:17.700
+Tests are now the largest part, at about 11,000 lines.
+
+5
+00:00:17.900 --> 00:00:21.800
+The early spike is three candidate designs, stored together for review.
+
+6
+00:00:22.300 --> 00:00:26.000
+The project calls itself a private playtest.
+
+7
+00:00:26.200 --> 00:00:30.400
+With no public server, player and match counts are unavailable.
+
+8
+00:00:30.600 --> 00:00:34.800
+There is no tagged release or npm package to count downloads from.
+
+9
+00:00:35.300 --> 00:00:39.800
+The full loop does run locally: build, practice, publish, play and settle.
+
+10
+00:00:40.000 --> 00:00:43.400
+The authors report 190 of 190 Node tests passing.
+
+11
+00:00:43.600 --> 00:00:47.800
+We reran 12 of those test files on Linux. All 82 tests in them passed.
+
+12
+00:00:48.300 --> 00:00:53.000
+MUD and Dojo are older frameworks for putting game state on a chain.
+
+13
+00:00:53.200 --> 00:00:57.400
+MUD's main branch had no commits in the last 12 months. Dojo's had 16.
+
+14
+00:00:57.600 --> 00:01:02.300
+Worldchain plays each match off the chain, then settles the result on it.
+
+15
+00:01:02.800 --> 00:01:06.900
+Phone support is a release requirement, and nobody has measured it yet.
+
+16
+00:01:07.100 --> 00:01:11.300
+The code is unaudited, and its compiler is an early pre-alpha.
+
+17
+00:01:11.500 --> 00:01:15.800
+The network is also small by design: 256 players and four validators.
+
+18
+00:01:16.300 --> 00:01:22.200
+So: a working prototype without a public network. A testnet would be the next real signal.
