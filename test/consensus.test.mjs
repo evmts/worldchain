@@ -14,6 +14,7 @@ const nothing = new Uint8Array();
 const others = (i) => [0, 1, 2, 3].filter((j) => j !== i);
 
 const NONE = { parent: 0, hash: new Uint8Array(32) };
+const root = hex(engine.nodeView(engine.nodeNew(genesis)).hash);
 const sig = (i, kind, view, p) => ref.sign(seeds[i], ref.voteDigest(chain, kind, view, p.parent, p.hash));
 const vote = (i, kind, view, p = NONE) => cat(u8(Msg.VOTE), u8(kind), u32(view), u32(p.parent), p.hash, u8(i), sig(i, kind, view, p));
 const certificate = (voters, kind, view, p = NONE) =>
@@ -24,7 +25,7 @@ function read(m) {
   const tag = m[0];
   if (tag === Msg.PROPOSAL) {
     const b = parseBlock(m.subarray(1));
-    return { tag, kind: NOTARIZE, view: b.epoch, voter: b.proposer, p: { parent: b.rest.u32(), hash: ref.blockHash(b) } };
+    return { tag, kind: NOTARIZE, view: b.epoch, voter: b.proposer, p: { parent: b.rest.u32(), hash: ref.blockHash(b) }, on: hex(b.parent) };
   }
   if (tag !== Msg.VOTE && tag !== Msg.CERTIFICATE) return { tag };
   const r = new Reader(m.subarray(1));
@@ -55,13 +56,37 @@ class Ledger {
   }
 }
 
+/** What each vote builds on, judged by every signature that exists, not by what one node holds. */
+class Ancestry {
+  constructor(faulty) { Object.assign(this, { faulty, signed: new Map(), parents: new Map() }); }
+
+  /** Whether three validators can have signed this, if each faulty one signed everything. */
+  quorum(kind, view, hash) { return (this.signed.get(`${kind}/${view}/${hash}`)?.size ?? 0) + this.faulty.length >= 3; }
+
+  /** Why no honest validator may notarize `p` in `view` yet, or nothing. */
+  flaw(view, p) {
+    const parent = this.parents.get(hex(p.hash));
+    if (p.parent >= view) return 'a parent from a later view';
+    if (p.parent === 0 ? parent !== root : !this.quorum(NOTARIZE, p.parent, parent)) return `a parent without a quorum in view ${p.parent}`;
+    for (let v = p.parent + 1; v < view; v++) if (!this.quorum(NULLIFY, v, hex(NONE.hash))) return `view ${v}, which was not nullified`;
+  }
+
+  add(i, { tag, kind, view, p, on }) {
+    if (tag === Msg.PROPOSAL) this.parents.set(hex(p.hash), on);
+    if (this.faulty.includes(i)) return;
+    if (kind === NOTARIZE) assert.equal(this.flaw(view, p), undefined, `validator ${i} notarized view ${view} over ${this.flaw(view, p)}`);
+    const key = `${kind}/${view}/${hex(p.hash)}`;
+    this.signed.set(key, (this.signed.get(key) ?? new Set()).add(i));
+  }
+}
+
 class Sim {
   /**
    * `link(from, to, tick)` decides whether two nodes can talk and `drop(message)` loses what it
    * matches. Validators in `twins` run as two copies of one identity that share a key.
    */
   constructor({ seed, loss = 0, crash = 0, twins = [], link = () => true, drop = () => false }) {
-    Object.assign(this, { r: ref.rng(seed), loss, crash, twins, link, drop, now: 1, queue: [], crashes: 0, equivocations: 0, ledger: new Ledger(), ended: new Map(), proposals: new Map() });
+    Object.assign(this, { r: ref.rng(seed), loss, crash, twins, link, drop, now: 1, queue: [], crashes: 0, equivocations: 0, ledger: new Ledger(), ended: new Map(), notarized: new Map(), proposals: new Map(), offers: new Map(), lies: 0, ancestry: new Ancestry(twins) });
     this.nodes = seeds.map((_, i) => this.fresh(i));
     this.shadows = seeds.map((_, i) => (twins.includes(i) ? this.fresh(i) : null));
     this.honest = this.nodes.filter((_, i) => !twins.includes(i));
@@ -69,7 +94,7 @@ class Sim {
 
   fresh(i) {
     const state = engine.nodeNew(genesis, i);
-    return { state, saved: state, final: [], certs: [] };
+    return { state, saved: state, base: state, final: [], certs: [] };
   }
 
   /** Runs one step of `n`, which is validator `i` or its second copy. */
@@ -92,6 +117,13 @@ class Sim {
       assert.equal(a.height, n.final.length + 1);
       n.final.push(hex(ref.blockHash(parseCertified(a.cert))));
       n.certs.push(a.cert);
+      n.base = r.node;
+    }
+    // A saved vote counts even if the crash keeps it from leaving.
+    for (const a of r.actions) if (a.kind === 'broadcast') {
+      const m = read(a.bytes);
+      if (m.tag === Msg.PROPOSAL) this.offers.set(m.view, a.bytes);
+      if (m.tag === Msg.PROPOSAL || m.tag === Msg.VOTE) this.ancestry.add(i, m);
     }
     if (roll === 2) return;
     for (const a of r.actions) {
@@ -103,12 +135,18 @@ class Sim {
     agree(this.honest.map((n) => n.final));
   }
 
-  /** Checks what leaves: honest votes obey the rules, and no view both ends and survives. */
+  /** Checks what leaves: honest votes obey the rules, no view both ends and survives, and none certifies two blocks. */
   record(i, bytes) {
     const m = read(bytes);
     if (m.kind === undefined) return;
     if (m.tag === Msg.CERTIFICATE) {
-      if (m.kind === NOTARIZE || this.twins.length > 1) return;
+      if (this.twins.length > 1) return;
+      if (m.kind !== NULLIFY) {
+        const name = hex(m.p.hash) + m.p.parent;
+        assert.equal(this.notarized.get(m.view) ?? name, name, `view ${m.view} certified two blocks`);
+        this.notarized.set(m.view, name);
+      }
+      if (m.kind === NOTARIZE) return;
       const ends = this.ended.get(m.view) ?? m.kind;
       assert.equal(ends, m.kind, `view ${m.view} was both nullified and finalized`);
       this.ended.set(m.view, m.kind);
@@ -142,6 +180,7 @@ class Sim {
           // The copies want different blocks.
           for (const [n, name] of [[this.nodes[i], `x${this.now}`], [this.shadows[i], `y${this.now}`]]) if (this.poison) this.handle(i, txMessage(join(name)), n);
           this.handle(i, nothing, this.shadows[i]);
+          if (this.poison && this.r(3) === 0) this.lie(i);
         }
       }
       for (let k = 0; this.queue.length && k < 5000; k++) {
@@ -159,6 +198,36 @@ class Sim {
       const to = this.r(16);
       for (const j of others(i)) if (to >> j & 1) { const m = vote(i, kind, view, on); m.from = i; this.queue.push({ to: j, m }); }
     }
+  }
+
+  /**
+   * Proposes for the next view that `i` leads, on certificates that `i` made up for the views
+   * since its finalized head. Only the proposal leaves, so nobody else can tell it is unfounded.
+   */
+  lie(i) {
+    const n = this.nodes[i];
+    let state = n.base, { view } = engine.nodeView(n.state), at = engine.nodeView(state).view, out = [];
+    // Its real proposal takes the slot in the current view, so the lie is about a later one.
+    do view++; while (view % 4 !== i);
+    const step = (m, now = this.now) => { const r = engine.nodeStep(state, now, m, seeds[i]); state = r.node; out = r.actions; };
+    try {
+      for (; at < view; at++) {
+        const offer = this.r(2) ? this.offers.get(at) : undefined;
+        if (offer) step(offer);
+        step(offer ? certificate([0, 1, 2], NOTARIZE, at, read(offer).p) : certificate([0, 1, 2], NULLIFY, at));
+      }
+      step(txMessage(join(`z${this.now}`)));
+      step(nothing, this.now + 1);
+    } catch (e) {
+      if (e instanceof Refused && e.why !== 'Trap') return;
+      throw e;
+    }
+    const bytes = out.find((a) => a.bytes?.[0] === Msg.PROPOSAL)?.bytes, m = bytes && read(bytes);
+    if (m?.view !== view) return;
+    this.ancestry.add(i, m);
+    if (this.ancestry.flaw(view, m.p)) this.lies++;
+    const to = this.r(16);
+    for (const j of others(i)) if (to >> j & 1) { const x = bytes.slice(); x.from = i; this.queue.push({ to: j, m: x }); }
   }
 
   everyone(msg) { this.nodes.forEach((n, i) => { if (!this.twins.includes(i)) this.handle(i, msg); }); }
@@ -202,16 +271,20 @@ test('a partition that moves around never splits the chain, and healing finalize
 
 for (const twin of [0, 1, 2, 3]) {
   test(`one equivocating validator cannot split the chain or stop it (validator ${twin})`, () => {
-    let equivocations = 0;
-    for (const seed of [4, 8, 12].map((s) => s + twin)) {
-      const sim = new Sim({ seed, loss: seed % 2 ? 10 : 0, twins: [twin] });
+    let equivocations = 0, lies = 0;
+    for (const [base, crash] of [[4, 0], [8, 0], [12, 0], [16, 6]]) {
+      const seed = base + twin;
+      const sim = new Sim({ seed, loss: seed % 2 ? 10 : 0, crash, twins: [twin] });
       sim.poison = true;
       sim.everyone(txMessage(join('ann')));
       sim.run(30);
       equivocations += sim.equivocations;
+      lies += sim.lies;
+      if (crash) assert.ok(sim.crashes > 5 && sim.equivocations > 0, `${sim.crashes} crashes, ${sim.equivocations} equivocations`);
       heal(sim, ['ann'], 80);
     }
     assert.ok(equivocations >= 6, `only ${equivocations} equivocations`);
+    assert.ok(lies >= 6, `only ${lies} unfounded proposals`);
   });
 }
 
@@ -225,6 +298,27 @@ test('control: two equivocating validators do split the chain, and the checker s
   });
   assert.ok(worlds.every((f) => f.length > 0));
   assert.throws(() => agree(worlds), Conflict);
+});
+
+test('control: the checker sees two certified blocks in a view, a skipped live view and a parent without a quorum', () => {
+  const block = (n) => ({ parent: 0, hash: ref.h('block', u8(n)) });
+  const sim = new Sim({ seed: 1 });
+  sim.record(0, certificate([0, 1, 2], NOTARIZE, 1, block(1)));
+  sim.record(1, certificate([1, 2, 3], NOTARIZE, 1, block(1)));
+  assert.throws(() => sim.record(2, certificate([1, 2, 3], NOTARIZE, 1, block(2))), /certified two blocks/);
+
+  const a = new Ancestry([]);
+  const says = (i, kind, view, p = NONE) => a.add(i, read(vote(i, kind, view, p)));
+  a.parents.set(hex(block(1).hash), root);
+  for (const i of [0, 1]) says(i, NULLIFY, 1);
+  assert.throws(() => says(0, NOTARIZE, 2, block(1)), /view 1, which was not nullified/);
+  says(2, NULLIFY, 1);
+  for (const i of [0, 1]) says(i, NOTARIZE, 2, block(1));
+  const child = { parent: 2, hash: block(3).hash };
+  a.parents.set(hex(child.hash), hex(block(1).hash));
+  assert.throws(() => says(0, NOTARIZE, 3, child), /without a quorum in view 2/);
+  says(2, NOTARIZE, 2, block(1));
+  says(0, NOTARIZE, 3, child);
 });
 
 test('two stopped validators halt finality; one does not', () => {
@@ -325,6 +419,21 @@ class Puppet {
     return { view, p };
   }
 }
+
+test('a proposal on a block that is not certified gets no vote until it is', () => {
+  const leader = new Puppet('ann'), voter = new Puppet('ann');
+  leader.now = voter.now = 3;
+  const first = leader.proposal(), { view, p } = read(first);
+  for (const m of [first, certificate([1, 2, 3], NOTARIZE, view, p), txMessage(join('bob')), certificate([1, 2, 3], NULLIFY, view + 1)]) leader.feed(m);
+  leader.now++;
+  const second = leader.proposal();
+  assert.deepEqual([read(second).view, read(second).p.parent], [view + 2, view]);
+  const votes = (m) => voter.feed(m).filter((a) => a.bytes?.[0] === Msg.VOTE).map((a) => read(a.bytes)).filter((m) => m.kind === NOTARIZE).map((m) => m.view);
+  assert.deepEqual(votes(first), [view]);
+  voter.feed(certificate([1, 2, 3], NULLIFY, view + 1));
+  assert.deepEqual(votes(second), []);
+  assert.deepEqual(votes(certificate([1, 2, 3], NOTARIZE, view, p)), [view + 2]);
+});
 
 test('a full tree of unfinalized blocks stops signing, then drains on one finalization', () => {
   const v = new Puppet('ann');

@@ -7,7 +7,7 @@ import { Reader, Refused, blob, cat, hex, list, u32 } from '../web/world.mjs';
 import { build, describe, practice, templates, trace } from '../web/studio.mjs';
 import * as ref from './ref.mjs';
 import { engine } from './solo.mjs';
-import { I, IDLE, L, STEP, assemble, blood, combinations, inputs, model, native, note, practiceId, program, randomPairs, section, shapeOf } from './cart.mjs';
+import { I, IDLE, L, STEP, assemble, blood, combinations, inputs, model, native, note, practiceId, program, randomPairs, randomSpec, section, shapeOf } from './cart.mjs';
 
 const why = (w) => (e) => e instanceof Refused && e.why === w;
 const valid = (b) => { try { new WebAssembly.Module(b); return true; } catch { return false; } };
@@ -43,6 +43,25 @@ test('every rule combination plays the rules in API.md, tick by tick', () => {
     const want = [...model(spec, practiceId(bytes, seed), pairs)];
     assert.deepEqual(trace(engine, bytes, pairs, seed).map(shapeOf), want, JSON.stringify(spec));
   }
+});
+
+test('random boards and options play the rules in API.md, in Blood and in the host engine', () => {
+  const seen = { moved: 0, crowded: 0, reached: 0, caught: 0 };
+  for (let k = 1; k <= 400; k++) {
+    const r = ref.rng(k), spec = randomSpec(r), at = `rng(${k}) ${JSON.stringify(spec)}`;
+    const bytes = build(engine, spec), pairs = randomPairs(r), seed = r(1000);
+    const want = [...model(spec, practiceId(bytes, seed), pairs)];
+    assert.deepEqual(trace(engine, bytes, pairs, seed).map(shapeOf), want, at);
+    agree(bytes, r, 2);
+    const cells = want.map((s) => s.pawns.map((p) => p.y * 8 + p.x)), [p, q] = cells[0];
+    if (p !== 0 && q !== 63) seen.moved++;
+    if (want[0].gems.length > 8) seen.crowded++;
+    if (spec.target > 10 && Math.max(...want[64].pawns.map((s) => s.gems)) >= spec.target) seen.reached++;
+    // Without marks only a catch scores.
+    if (!want[0].gems.length && want[64].pawns.some((s) => s.gems)) seen.caught++;
+  }
+  // The generator still reaches what a fixed board and a few option values cannot.
+  assert.ok(seen.moved > 300 && seen.crowded > 100 && seen.reached > 20 && seen.caught > 0, JSON.stringify(seen));
 });
 
 test('random programs over the whole instruction subset agree with the host engine', () => {
