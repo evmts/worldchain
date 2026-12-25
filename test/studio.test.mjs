@@ -66,6 +66,18 @@ test('a spec needs only a name and tiles, and an invalid one explains itself', (
   build(engine, { name: 'Plain', tiles: board((t) => (t === 4 ? 0 : t)), meet: 'chase' });
 });
 
+test('a misspelled field is refused instead of building a game with default rules', () => {
+  const { tiles } = describe(engine, all[0]);
+  for (const typo of [{ moton: 'slide' }, { mark: 'hold' }, { Points: 5 }, { ' motion': 'slide' }, { constructor: 1 }]) {
+    const spec = { name: 'Typo', tiles, ...typo }, [key] = Object.keys(typo);
+    for (const use of [build, check]) assert.throws(() => use(engine, spec), (e) => e instanceof RangeError && e.message.startsWith(`${key} is not one of name, version, tiles, motion,`), key);
+  }
+  // Every documented field still builds, and so does a spec read back from a game or a draft.
+  const full = { name: 'Full', version: 3, tiles, motion: 'slide', meet: 'chase', marks: 'collect', refill: true, points: 2, rival: true, caught: 4, finale: 8, target: 20 };
+  assert.deepEqual(describe(engine, build(engine, full)).spec, full);
+  assert.deepEqual(build(engine, shown(open(engine, all[1])).spec), all[1]);
+});
+
 test('warnings come from running the rules: walls, slides and wrapping change what is reachable', () => {
   // The mark in the corner is walled in. Only wrapping reaches it, through the edges.
   const at = (o) => Array.from({ length: 64 }, (_, i) => o[i] ?? 0);

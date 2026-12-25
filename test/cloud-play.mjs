@@ -2,7 +2,7 @@
 // The target is a disposable playtest network. A run creates two accounts and one game.
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { chromium } from 'playwright';
+import { chromium } from 'playwright-core';
 import { authenticator } from './browser.mjs';
 import { until } from './harness.mjs';
 

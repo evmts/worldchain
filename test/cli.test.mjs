@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
@@ -24,6 +24,10 @@ test('studio CLI builds a portable game and hands it to the pinned wallet withou
   const output=await run('test',wasm);
   assert.match(output,/64 ticks .+ [0-9a-f]{64}$/);
   assert.equal(await run('test',source),output);
+  const typo=join(dir,'typo.json');
+  writeFileSync(typo,JSON.stringify({...game,motion:undefined,moton:game.motion}));
+  await assert.rejects(run('build',typo),e=>e.code===1&&/^moton is not one of name, version, tiles, motion,/.test(e.stderr));
+  assert.equal(existsSync(join(dir,'typo.wasm')),false);
   await boot(7580,async({net})=>{
     const {engine,genesis,hub}=net;
     assert.equal(describe(engine,bytes).name,'Aurora');
