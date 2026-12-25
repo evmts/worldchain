@@ -69,7 +69,10 @@ export class Client {
     if (this.match) this.look();
     const proof = this.proofs.find((p) => p.lease === this.match?.lease);
     if (proof) this.accused = hex(proof.tx);
-    this.runtime = new Runtime({ node: this.node, epochMs: parseGenesis(this.genesis).epochMs, peers: this.peers, follower: true, onChange: (out) => this.changed(out) });
+    this.runtime = new Runtime({ node: this.node, epochMs: parseGenesis(this.genesis).epochMs, peers: this.peers, follower: true, onChange: (out) => this.changed(out),
+      // With no game, opening or proof at stake, `changed` only refreshes the page and saves the head.
+      // A game can open and settle within a few blocks, so a player who signed must see each one.
+      coalesce: () => !this.match && !this.offers.length && !this.proofs.length && !this.hidden });
     this.refresh();
     this.runtime.start();
     this.advance(); // An idle chain sends nothing that would prompt this.
