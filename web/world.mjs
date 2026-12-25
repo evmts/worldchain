@@ -89,7 +89,9 @@ export class Engine {
   /** Runs one call in a fresh instance, so no state outlives it and a trap harms nothing. */
   call(op, ...parts) {
     const input = cat(...parts);
-    for (let size = 65536; ;) {
+    // An answer that does not fit costs a second full run. The long ones are a node, and its view
+    // of three worlds. The node they read already holds at least one.
+    for (let size = Math.min(Math.max(65536, 4 * input.length), 1 << 20); ;) {
       const x = new WebAssembly.Instance(this.module, {}).exports;
       const src = x.blood_alloc(input.length || 1, 16) >>> 0;
       const dst = x.blood_alloc(size, 16) >>> 0;
