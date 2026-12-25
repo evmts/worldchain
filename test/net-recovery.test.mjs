@@ -163,6 +163,81 @@ test('an opening the chain can no longer accept is dropped, and both players wai
   crash(hub);
 });
 
+/** Ann and bob, connected to a hub in the lobby. It pairs and expires offers only when told to. */
+async function connected(t, port) {
+  const c = lobby(), hub = openHub(c, fresh());
+  const server = await serve({ port, runtime: hub.runtime, genesis: c.genesis, wasm: new Uint8Array(), routes: (...a) => hub.route(...a) });
+  let node = engine.nodeNew(c.genesis), clock = 0;
+  for (const cert of c.certs) ({ node } = engine.nodeStep(node, parseCertified(cert).epoch, cert));
+  hub.now = () => clock;
+  hub.expire = () => { clock += 15_000; hub.pairUp(); };
+  const players = ['a', 'b'].map((n) => new Client({ engine, genesis: c.genesis, seed: ref.seedOf(n), hub: `http://127.0.0.1:${port}`, validators: [], store: new DiskStore({ node }) }));
+  t.after(() => { players.forEach((p) => p.stop()); server.close(); server.closeAllConnections(); crash(hub); });
+  await Promise.all(players.map((p) => p.start()));
+  await until('both streams', () => hub.streams.size === 2);
+  await Promise.all(players.map((p) => p.queue()));
+  return { hub, ann: players[0], bob: players[1] };
+}
+
+/** Loses a client's signing requests while `lost()` is true. `post` reports a lost request as null. */
+function losing(client, lost) {
+  const post = client.post;
+  client.post = (path, data) => (path === 'sign' && lost() ? Promise.resolve(null) : post.call(client, path, data));
+}
+
+test('one lost signing request does not cost two players their match', async (t) => {
+  const { hub, bob } = await connected(t, 7491);
+  let lost = 0;
+  losing(bob, () => !lost++);
+  hub.pairUp();
+  const [[, offer]] = hub.offers;
+  await until('both signatures', () => offer.tx, 5_000);
+  assert.deepEqual([lost, bob.refused, hub.posted], [2, null, [offer.tx]]);
+});
+
+test('a player whose offer ran out unsigned asks for another, but not without end', async (t) => {
+  const { hub, ann, bob } = await connected(t, 7492);
+  let down = true;
+  losing(bob, () => down);
+  const unsigned = async () => {
+    hub.pairUp();
+    const [[, offer]] = hub.offers;
+    await until('one signature and one refusal', () => offer.sigs.some(Boolean) && bob.refused, 5_000);
+  };
+  await unsigned();
+  hub.expire();
+  await until('both players to wait again', () => hub.waiting.length === 2, 5_000);
+  await until('the refusal to clear', () => !bob.refused, 5_000);
+  await unsigned();
+  hub.expire();
+  await until('both players to wait again', () => hub.waiting.length === 2, 5_000);
+  await until('the refusal to clear', () => !bob.refused, 5_000);
+
+  // An offer holds the opponent's seat too, so the third is the last for a client that cannot sign.
+  await unsigned();
+  hub.expire();
+  await new Promise((ok) => setTimeout(ok, 300));
+  assert.deepEqual([hub.waiting, bob.wanted, bob.refused], [[ann.me.entity], true, 'Hub unavailable']);
+
+  // The player can still ask by hand.
+  down = false;
+  await bob.queue();
+  hub.pairUp();
+  const [[, offer]] = hub.offers;
+  await until('both signatures', () => offer.tx, 5_000);
+});
+
+test('a player who signed an offer and left is not queued again', async (t) => {
+  const { hub, ann, bob } = await connected(t, 7493);
+  losing(bob, () => true);
+  hub.pairUp();
+  const [[, offer]] = hub.offers;
+  await until('the signature from ann', () => offer.sigs.some(Boolean), 5_000);
+  await Promise.all([ann.leaveQueue(), bob.leaveQueue()]);
+  hub.expire();
+  assert.deepEqual([hub.offers.size, hub.waiting], [0, []]);
+});
+
 test('a hub whose chain copy is behind keeps what it signed', () => {
   const c = lobby(), dir = fresh();
   const reset = () => { fs.rmSync(path.join(dir, 'chain'), { recursive: true }); return new Hub({ engine, genesis: c.genesis, seed: c.hub, dir, peers: [], map: ref.MAP }); };

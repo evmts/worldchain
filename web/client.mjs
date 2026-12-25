@@ -37,6 +37,11 @@ export class MemoryStore {
 
 const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
+/** Posts of one request that may go unanswered. With `post`'s timeout this ends before an offer does. */
+const LOSSES = 5;
+/** Offers that may expire unsigned before a player must ask by hand. Each one holds an opponent too. */
+const UNSIGNED_OFFERS = 3;
+
 export class Client {
   /**
    * @param {object} o
@@ -230,12 +235,14 @@ export class Client {
   }
 
   // Pin the requested height once. Chasing a moving tip could starve a seat.
+  // The hub takes a repeated `queue` or `sign` once, so an unanswered one is safe to send again.
   async postAtHeight(path, data, choice) {
     const height = this.height;
+    let lost = 0;
     for (let attempt = 0; attempt < 20; attempt++) {
       if (this.choice !== choice || !this.wanted || this.match || this.stopped) return;
       const res = await this.post(path, { ...data, height });
-      if (res?.status !== 425) return res;
+      if (res ? res.status !== 425 : ++lost === LOSSES) return res;
       await wait(200);
     }
   }
@@ -248,12 +255,25 @@ export class Client {
     if (!hub || !target) throw Error('Waiting for game publication.');
     this.refused = null;
     this.wanted = true;
-    const choice = this.choice = { game: target, hub };
+    const choice = this.choice = { game: target, hub, unsigned: 0 };
     const res = await this.postAtHeight('queue', { who: this.me.entity, game: target }, choice);
     if (this.choice===choice && !res?.ok && !this.match) {
       this.wanted = false;
       throw Error('Hub could not queue this release.');
     }
+  }
+
+  /** Asks for a seat again when the hub may no longer hold one. */
+  async requeue() {
+    const { choice } = this;
+    this.answered(await this.postAtHeight('queue', { who: this.me.entity, game: choice?.game }, choice), choice);
+  }
+
+  /** Shows whether the hub took a request, unless the player has moved on. */
+  answered(res, choice) {
+    if (!this.wanted || this.choice !== choice || this.match || this.stopped) return;
+    this.refused = res?.ok ? null : res ? 'Hub returned ' + res.status : 'Hub unavailable';
+    this.onChange(this);
   }
 
   async leaveQueue() {
@@ -281,7 +301,7 @@ export class Client {
         this.runtime.streaming = true;
         backoff = 300;
         if (!this.connected) { this.connected = true; this.onChange(this); }
-        if (!this.match && this.wanted && this.me) this.postAtHeight('queue', { who, game: this.choice?.game }, this.choice);
+        if (!this.match && this.wanted && this.me) this.requeue();
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
         for (let text = ''; ;) {
           if (who !== this.me?.entity) { this.abort.abort(); break; } // Joined: reopen under the new id.
@@ -311,6 +331,13 @@ export class Client {
       this.refused = error.why ?? error.message;
       this.onChange(this);
     });
+    if (event === 'expired' && this.wanted && this.me && !this.match) {
+      if (++this.choice.unsigned < UNSIGNED_OFFERS) this.requeue();
+      else {
+        this.refused ??= 'The offer expired';
+        this.onChange(this);
+      }
+    }
     if (event === 'tick' && data.id === this.match?.id) this.deliverTick(unb64(data.tick));
   }
 
@@ -367,10 +394,7 @@ export class Client {
       await this.store.put('offers', this.offers);
       if (!this.wanted || this.choice !== choice || this.match || this.stopped) return;
       const res = await this.postAtHeight('sign', { id, seat, serial, sig: hex(sig) }, choice);
-      if (!res?.ok && this.wanted && this.choice === choice && !this.match && !this.stopped) {
-        this.refused = res ? 'Hub returned ' + res.status : 'Hub unavailable';
-        this.onChange(this);
-      }
+      if (!res?.ok) this.answered(res, choice); // The hub also accepts, and ignores, a signature that came too late.
       return;
     }
   }
