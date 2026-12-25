@@ -104,7 +104,9 @@ export class Operator {
     for (const [id, o] of this.offers) {
       if (o.tx || now - o.at < OFFER_MS) continue;
       this.offers.delete(id);
-      this.enqueue(o.seats.filter((_, i) => o.sigs[i]));
+      // A player who signed waits again, unless they left. The other may be gone, so has to ask.
+      this.enqueue(o.seats.filter((e, i) => o.sigs[i] && this.choices.has(e)));
+      this.emit('expired', { id }, o.seats.filter((_, i) => !o.sigs[i]));
     }
     const busy = [...this.offers.values()].flatMap((o) => o.seats);
     const free = this.waiting.filter((e) => !busy.includes(e));
