@@ -10,7 +10,7 @@ Build a game in your browser, publish it as WebAssembly, and play it in a state 
 
 ## Play on Cloudflare locally
 
-Run `npm run cloud:local` with Node 26. Open [the local arcade](http://localhost:8787/), deploy a game and choose **Copy link**. Another player can open the verified game in a separate browser profile. Run `npm run cloud:test` after installing the browser test dependencies to exercise a restart during play.
+Run `npm run cloud:local` with Node 26. It starts Cloudflare's open-source runtime directly. Open [the local arcade](http://localhost:8787/), deploy a game and choose **Copy link**. Another player can open the verified game in a separate browser profile. Run `npm run cloud:test` after installing the browser test dependencies to exercise a restart during play.
 
 ## Play locally
 
@@ -71,11 +71,11 @@ Use OpenSSL 3 for the transport test certificates, [Blood 0.0.19](https://github
 
 ```sh
 npm ci
-npx playwright install chromium webkit
+npx playwright-core install --only-shell chromium webkit
 ./test.sh
 ```
 
-With Chrome already installed, install WebKit with `npx playwright install webkit` and use `CHROME_CHANNEL=chrome ./test.sh`. Playwright is a test dependency only. The test script runs native Blood tests and seeded properties, type checking, lint, two clean WASM rebuilds and the Node suites, including Chromium, WebKit and multi-process restart tests. `node test/bench.mjs` measures selected local operations. It does not measure network throughput.
+With Chrome already installed, install WebKit with `npx playwright-core install webkit` and use `CHROME_CHANNEL=chrome ./test.sh`. Playwright is a test dependency only. The test script runs native Blood tests and seeded properties, type checking, lint, two clean WASM rebuilds and the Node suites, including Chromium, WebKit and multi-process restart tests. `node test/bench.mjs` measures selected local operations. It does not measure network throughput.
 
 [Test results](docs/verification.txt)
 

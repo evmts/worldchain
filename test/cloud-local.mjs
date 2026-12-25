@@ -8,20 +8,23 @@ import tls from 'node:tls';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { until } from './harness.mjs';
+import { start } from '../tools/workerd.mjs';
 
 const origin='http://localhost:24696';
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'worldchain-runtime-'));
 const env={PATH:process.env.PATH,HOME:process.env.HOME,WRANGLER_SEND_METRICS:'false'};
+// Set WRANGLER_CLI to run the same checks on Wrangler's bundle of the Worker.
+const wrangler=process.env.WRANGLER_CLI;
 let server, output='', game, restarts=0;
 const secureOrigin=origin.replace('http:', 'https:');
-const run = async (mode='local', headers={}) => {
+const run = async (mode='local', headers={}, secrets={}) => {
   const invite=mode==='invite';
-  const config=invite?['--local-protocol','https','--https-key-path',path.join(dir,'server.key'),
-    '--https-cert-path',path.join(dir,'server.pem'),'--env-file',path.join(dir,'play.env')]:
+  const tls=invite&&{key:path.join(dir,'server.key'),cert:path.join(dir,'server.pem')};
+  const config=invite?['--local-protocol','https','--https-key-path',tls.key,'--https-cert-path',tls.cert,'--env-file',path.join(dir,'play.env')]:
     mode==='local'?['--var','LOCAL:true']:[];
   const args=['dev','--local','--port','24696','--ip','127.0.0.1',...config,'--persist-to',dir,'--show-interactive-dev-session=false'];
-  const child=server=process.env.WRANGLER_CLI?
-    spawn(process.execPath,[process.env.WRANGLER_CLI,...args],{env}):spawn('wrangler',args,{env});
+  const child=server=wrangler?spawn(process.execPath,[wrangler,...args],{env}):
+    start({port:24696,state:dir,local:mode==='local',tls,env:{...env,...secrets},stdio:'pipe'});
   child.on('error',error=>{output+=error.message;});
   for (const s of [child.stdout,child.stderr]) s.on('data',chunk=>{output=(output+chunk).slice(-4000);});
   return until('local Cloudflare runtime',async()=>{
@@ -34,7 +37,7 @@ const run = async (mode='local', headers={}) => {
 const stop=async()=>{
   if(!server?.pid||server.exitCode!==null||server.signalCode)return;
   const end=once(server,'exit');
-  server.kill('SIGTERM');
+  server.kill(wrangler?'SIGTERM':'SIGKILL');
   await end;
 };
 try {
@@ -56,7 +59,7 @@ try {
   const password=randomBytes(24).toString('hex');
   fs.writeFileSync(path.join(dir,'play.env'),'PLAYTEST_PASSWORD='+password+'\n',{mode:0o600});
   const basic=value=>({authorization:'Basic '+Buffer.from('player:'+value).toString('base64')});
-  const authorized=await run('invite',basic(password));
+  const authorized=await run('invite',basic(password),{PLAYTEST_PASSWORD:password});
   for (const endpoint of ['/','/world.wasm','/info','/v/0/view']) {
     for(const [headers,status] of [[{},401],[basic('wrong'),401],[basic(password),200]]) {
       const r=await fetch(secureOrigin+endpoint,{headers,redirect:'error'});

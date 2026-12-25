@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
+import { chromium } from 'playwright-core';
 import { boot, until } from './harness.mjs';
 
 const phase = (p, name) => p.waitForSelector(`body[data-phase="${name}"]`);

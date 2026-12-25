@@ -12,17 +12,19 @@ Each object generates its own key once and exchanges only public keys. It stores
 
 ### Run a disposable network
 
-Use Node 26, Wrangler 4.151.2, OpenSSL 3, and the browser dependencies in the [README](../README.md).
+Use Node 26, OpenSSL 3, and the browser dependencies in the [README](../README.md). The two local commands fetch `workerd` 1.20261019.1, the runtime inside Wrangler 4.151.2. Only a deployment needs Wrangler.
 
 ```sh
 npm ci
-npx playwright install chromium webkit
+npx playwright-core install --only-shell chromium webkit
 npm run cloud:local
 ```
 
-Open `http://localhost:8787/`. The local command permits only loopback hosts to skip the invitation prompt. Use a fresh local storage directory when changing the engine. Keep the network private. Never expose a development server through a tunnel.
+Open `http://localhost:8787/`. The local command permits only loopback hosts to skip the invitation prompt. Set `PORT` to use another port. State stays in `.wrangler/state`. Use a fresh local storage directory when changing the engine. Keep the network private. Never expose a development server through a tunnel.
 
-Run `npm run cloud:test` separately for a new isolated network. The test uses port 24696. It checks the invitation over HTTPS with a short-lived local certificate, then runs a game over loopback HTTP using two Chromium profiles and virtual passkeys. A publisher deploys a new cartridge and copies its link. A phone-width profile rejects an altered digest, opens the verified release and joins the match. The test restarts Wrangler after signed ticks, resumes the match and compares all seven state roots. It removes the test network afterwards. This is separate from [physical phone qualification](mobile.md).
+Run `npm run cloud:test` separately for a new isolated network. The test uses port 24696. It checks the invitation over HTTPS with a short-lived local certificate, then runs a game over loopback HTTP using two Chromium profiles and virtual passkeys. A publisher deploys a new cartridge and copies its link. A phone-width profile rejects an altered digest, opens the verified release and joins the match. The test kills and restarts the runtime after signed ticks, resumes the match and compares all seven state roots. It removes the test network afterwards. This is separate from [physical phone qualification](mobile.md).
+
+[tools/workerd.mjs](../tools/workerd.mjs) builds the runtime's configuration from `wrangler.jsonc` and refuses settings that it does not know. It runs the source modules without a bundler and keeps Wrangler's storage layout, so `npx wrangler@4.151.2 dev --local --var LOCAL:true --ip 127.0.0.1` opens the same network. Before a deployment, also run the network test on Wrangler's bundle with `npx --package=wrangler@4.151.2 -- sh -c 'WRANGLER_CLI=$(command -v wrangler) node test/cloud-local.mjs'`. When you change the Wrangler version, change `workerd` to the version it depends on. If you deploy, save a second download of the runtime: `node cloud/stage.mjs && npx --package=wrangler@4.151.2 -- node tools/workerd.mjs` uses the copy that Wrangler installed.
 
 ### Host an invitation-only playtest
 

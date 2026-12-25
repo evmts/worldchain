@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chromium, webkit } from 'playwright';
+import { chromium, webkit } from 'playwright-core';
 import { boot, until } from './harness.mjs';
 import { hex } from '../web/world.mjs';
 import { templates, practice } from '../web/studio.mjs';
