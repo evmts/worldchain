@@ -10,6 +10,8 @@ The default region hints are western and eastern North America, western Europe a
 
 Each object generates its own key once and exchanges only public keys. It stores the initial genesis, voting state and finalized history locally. One [SQLite transaction](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/) commits a new vote record and its finalized blocks before the host emits messages. Signed match data survives a process restart. Unsigned matchmaking requests may need to be repeated. An [alarm](https://developers.cloudflare.com/durable-objects/api/alarms/) advances the clock between requests. Slow delivery slows the game. Long playtests consume request, duration and storage budgets.
 
+On each object, `/health` and `/view` report `alarmFailures`, the number of failed alarm writes since that object instance started. The counter resets on eviction or restart. It contains no storage error details. If it rises, check storage availability and whether the chain continues to advance. The next scheduling opportunity can retry a failed write without disturbing a newer alarm.
+
 ### Run a disposable network
 
 Use Node 26, Wrangler 4.151.2, OpenSSL 3, and the browser dependencies in the [README](../README.md).

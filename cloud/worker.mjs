@@ -19,6 +19,16 @@ const binary = bytes => new Response(bytes,{headers:{'content-type':'application
 const failure = (status,reason) => new Response(reason,{status});
 const paths = voters.map(i => '/v/'+i);
 
+async function writeAlarm(replica, alarm) {
+  try {
+    await replica.ctx.storage.setAlarm(alarm.due);
+  } catch {
+    replica.alarmFailures=(replica.alarmFailures??0)+1;
+    // A faster alarm may have replaced this one while storage was pending.
+    if (replica.scheduled===alarm) replica.scheduled=null;
+  }
+}
+
 export class Replica extends DurableObject {
   constructor(ctx,env) {
     super(ctx,env);
@@ -96,10 +106,10 @@ export class Replica extends DurableObject {
     const {tables}=this.engine.tables(v.final);
     const busy = v.pool || v.tipHeight>v.height || v.treeSize || tables.lease.size || tables.room.size;
     const delay=this.operator?.active()?100:busy?epochMs:0;
-    const now=Date.now();
-    if (!delay || this.due && this.due<=now+delay) return;
-    this.due=now+delay;
-    this.ctx.storage.setAlarm(this.due);
+    const due=Date.now()+delay;
+    if (!delay || this.scheduled && this.scheduled.due<=due) return;
+    this.scheduled={due};
+    this.ctx.waitUntil(writeAlarm(this,this.scheduled));
   }
 
   probe() {
@@ -111,7 +121,7 @@ export class Replica extends DurableObject {
 
   async alarm() {
     await this.ready();
-    this.due=0;
+    this.scheduled=null;
     this.probe();
     await this.operator?.pulse(Date.now());
     this.schedule();
@@ -146,7 +156,8 @@ export class Replica extends DurableObject {
           const v=node.view();
           return Response.json({index:this.role,chain:hex(v.chain),height:v.height,tipHeight:v.tipHeight,view:v.view,
             hash:hex(v.hash),state:hex(engine.roots(v.final).state),pool:v.pool,pendingViews:v.pendingViews,
-            treeSize:v.treeSize,syncWaits:operator?.syncWaits??0,throttled:this.throttled??0,peerRefusals:this.refusals??0,failedReplies:runtime.failedReplies??0,artifact:build.artifact});
+            treeSize:v.treeSize,syncWaits:operator?.syncWaits??0,throttled:this.throttled??0,peerRefusals:this.refusals??0,
+            failedReplies:runtime.failedReplies??0,alarmFailures:this.alarmFailures??0,artifact:build.artifact});
         }
         if(pathname==='/checkpoint'){
           const v=node.view(),cert=node.head(v.height);
