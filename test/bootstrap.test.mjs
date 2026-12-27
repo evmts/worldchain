@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { reserveNetwork } from './network-ports.mjs';
 import { prepare } from '../host/network.mjs';
 import { CONSENSUS, parseGenesis } from '../web/world.mjs';
 
@@ -40,11 +41,13 @@ test('the demo CLI restarts its four validators and accepts only its browser ori
   const { once } = await import('node:events');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-cli-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const hub = 'http://127.0.0.1:7310';
+  const { port: base, release } = await reserveNetwork(7310);
+  t.after(release);
+  const hub = 'http://127.0.0.1:' + base;
   let chain;
   for (let i = 0; i < 2; i++) {
     const child = spawn(process.execPath, ['host/demo.mjs', dir], {
-      env: { ...process.env, PORT: '7310' }, stdio: ['ignore', 'pipe', 'inherit'],
+      env: { ...process.env, PORT: String(base) }, stdio: ['ignore', 'pipe', 'inherit'],
     });
     const done = once(child, 'exit');
     try {
@@ -56,7 +59,7 @@ test('the demo CLI restarts its four validators and accepts only its browser ori
       const id = text.match(/chain +(\w{64})/)[1];
       if (chain) assert.equal(id, chain);
       chain = id;
-      for (let port = 7310; port <= 7314; port++) {
+      for (let port = base; port <= base + 4; port++) {
         const url = `http://127.0.0.1:${port}/genesis`;
         const res = await fetch(url, { headers: { origin: hub } });
         assert.equal(res.status, 200);

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { reserveNetwork } from './network-ports.mjs';
 import { hex } from '../web/world.mjs';
 import { Client, bot } from '../web/client.mjs';
 import { kill, launch, prepare } from '../host/network.mjs';
@@ -19,8 +20,20 @@ export async function until(what, f, ms = 15_000) {
   throw new Error(`timed out waiting for ${what}`);
 }
 
-export async function boot(port, f, { epochMs = EPOCH, tickMs = TICK } = {}) {
-  const net = prepare({ dir: fs.mkdtempSync(path.join(os.tmpdir(), 'wc-net-')), port, epochMs, tickMs });
+export async function boot(slot, f, { epochMs = EPOCH, tickMs = TICK } = {}) {
+  const reservation = await reserveNetwork(slot);
+  let dir;
+  try {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-net-'));
+    const net = prepare({ dir, port: reservation.port, epochMs, tickMs });
+    await runNetwork(net, f);
+  } finally {
+    reservation.release();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function runNetwork(net, f) {
   const procs = {};
   const up = async (n) => { procs[n] = await launch(net, n, { quiet: true }); };
   const down = (n) => kill(procs[n]);
@@ -34,13 +47,15 @@ export async function boot(port, f, { epochMs = EPOCH, tickMs = TICK } = {}) {
   };
   const view = async (i) => (await fetch(`${net.validators[i]}/view`)).json();
   try {
-    await Promise.all(['validator-0', 'validator-1', 'validator-2', 'validator-3'].map(up));
+    // Wait until all children are accounted for before cleanup on a failed start.
+    const started = await Promise.allSettled(['validator-0', 'validator-1', 'validator-2', 'validator-3'].map(up));
+    const failed = started.find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
     await up('hub');
     await f({ net, up, down, player, view });
   } finally {
     clients.forEach((c) => c.stop());
     await Promise.all(Object.values(procs).map(kill));
-    fs.rmSync(net.dir, { recursive: true, force: true });
   }
 }
 
