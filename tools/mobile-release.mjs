@@ -2,8 +2,6 @@
 // numbers from the test suite. A desktop can verify the report, never issue one.
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 const root = new URL('../', import.meta.url);
 export function fingerprint() {
@@ -38,7 +36,7 @@ export function check(r, digest) {
   return errors;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   const build = fingerprint();
   console.log('Worldchain mobile build', build);
   try {

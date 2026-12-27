@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { check, fingerprint } from '../tools/mobile-release.mjs';
 
 test('the release gate rejects missing, stale, desktop, incomplete and over-budget reports', () => {
@@ -45,5 +50,18 @@ test('the release gate rejects malformed values even when they agree or fall wit
     ['backgroundBytes', '0', 'background traffic must be under 100 MB'],
   ]) {
     assert.deepEqual(check({ ...sample, [key]: value }, build), [message], key + ': ' + String(value));
+  }
+});
+
+test('direct and symlinked mobile release checks reject a missing report', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mobile-release-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL('../tools/mobile-release.mjs', import.meta.url));
+  const alias = join(dir, 'release.mjs');
+  symlinkSync(script, alias);
+  for (const entry of [script, alias]) {
+    const result = spawnSync(process.execPath, [entry], { encoding: 'utf8' });
+    assert.equal(result.status, 1, entry);
+    assert.match(result.stderr, /Mobile release blocked: missing device report/);
   }
 });
