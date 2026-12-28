@@ -23,10 +23,15 @@ test('lobby, match, settlement, and an audit from genesis', { timeout: 45_000 },
   const lied = row.slice(); lied[20] ^= 1;
   assert.equal(await b.content(lied), null);
 
-  await matched(a, b);
+  // Start sampling as soon as either seat sees its match. Waiting for both
+  // clients first can cost the opening moves on a busy loopback network.
   const stop = play(a, b);
-  await until('both seats settled', () => a.last && b.last);
-  stop();
+  try {
+    await matched(a, b);
+    await until('both seats settled', () => a.last && b.last);
+  } finally {
+    stop();
+  }
   assert.equal(a.last.outcome, 'settled');
   assert.deepEqual(a.last.gems, b.last.gems);
   assert.ok(a.last.gems[0] + a.last.gems[1] > 0, 'nobody collected a gem');
@@ -41,4 +46,4 @@ test('lobby, match, settlement, and an audit from genesis', { timeout: 45_000 },
   const last = parseCertified(certs.at(-1));
   assert.equal(replay.height, last.height);
   assert.deepEqual(ref.roots(replay.final).state, last.state);
-}));
+}, { epochMs: 220, tickMs: 75 }));
