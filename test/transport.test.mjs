@@ -168,17 +168,20 @@ test('three validators finalize over HTTPS without the fourth, and report one he
   const sender = new Runtime({ node: null, epochMs, peers: [] });
   await sender.deliver(VALIDATORS[0], txMessage(engine.signTx(ref.seedOf('ann'), chain, Tx.JOIN, 0, name16('ann'))));
   assert.equal(sender.failedReplies, undefined);
-  const all = await until('one finalized state', async () => {
+  const [all, final] = await until('one finalized state', async () => {
     const hs = await Promise.all([0, 1, 2].map(health));
-    return hs.every((h) => h.height > 0 && h.pool === 0 && h.state === hs[0].state && h.hash === hs[0].hash) && hs;
+    // The chain keeps finalizing, so read node 0 in the same attempt and retry if it has moved on.
+    const { final, hash } = nodes[0].node.view();
+    return hs.every((h) => h.height > 0 && h.pool === 0 && h.hash === hex(hash)) && [hs, final];
   });
-  const { final } = nodes[0].node.view();
   assert.equal(engine.lobby(final).players.length, 1);
   for (const h of all) {
     assert.deepEqual(Object.keys(h).sort(), ['chain', 'failedReplies', 'hash', 'height', 'pool', 'state']);
     assert.deepEqual([h.chain, h.state], [hex(chain), hex(engine.roots(final).state)]);
     assert.ok(h.failedReplies > 0, 'the lost validator must show');
   }
+  // A failed node throws on its next beat, as it should, so stop the beats before asking for its health.
+  nodes[2].runtime.stop();
   nodes[2].node.failed = true;
   const down = await ask(3, '/health');
   nodes[2].node.failed = false;
