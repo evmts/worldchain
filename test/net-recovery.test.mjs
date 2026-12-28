@@ -217,7 +217,15 @@ test('a player whose offer ran out unsigned asks for another, but not without en
   await unsigned();
   hub.expire();
   await new Promise((ok) => setTimeout(ok, 300));
-  assert.deepEqual([hub.waiting, bob.wanted, bob.refused], [[ann.me.entity], true, 'Hub unavailable']);
+  const stopped = () => assert.deepEqual([hub.waiting, bob.wanted, bob.refused], [[ann.me.entity], true, 'Hub unavailable']);
+  stopped();
+
+  // Nor does a new stream start it asking again.
+  bob.abort.abort();
+  await until('the stream to drop', () => !bob.connected, 5_000);
+  await until('the stream to return', () => bob.connected, 5_000);
+  await new Promise((ok) => setTimeout(ok, 300));
+  stopped();
 
   // The player can still ask by hand.
   down = false;

@@ -37,7 +37,7 @@ export class MemoryStore {
 
 const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
-/** Posts of one request that may go unanswered. With `post`'s timeout this ends before an offer does. */
+/** Posts of one request that may go unanswered. With `post`'s timeout, five losses in a row end before an offer does. */
 const LOSSES = 5;
 /** Offers that may expire unsigned before a player must ask by hand. Each one holds an opponent too. */
 const UNSIGNED_OFFERS = 3;
@@ -301,7 +301,7 @@ export class Client {
         this.runtime.streaming = true;
         backoff = 300;
         if (!this.connected) { this.connected = true; this.onChange(this); }
-        if (!this.match && this.wanted && this.me) this.requeue();
+        if (!this.match && this.wanted && this.me && !(this.choice?.unsigned >= UNSIGNED_OFFERS)) this.requeue();
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
         for (let text = ''; ;) {
           if (who !== this.me?.entity) { this.abort.abort(); break; } // Joined: reopen under the new id.
