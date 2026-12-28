@@ -89,3 +89,15 @@ With Chrome already installed, install WebKit with `npx playwright install webki
 | [codec](src/codec.blood) · [ABI](src/abi.blood) | Canonical bytes and the WASM entry point |
 | [host](host/) · [web](web/) | Validator and hub processes, browser client and game |
 | [tests](test/) | Independent reference calculations, network tests and browser checks |
+
+## Tested behavior
+
+The [checkpoint tests](test/checkpoint.test.mjs) verify that `GET /checkpoint` returns the certified head and excludes pending work. They compare replay from a checkpoint with replay from genesis through a lease expiry. The [block limit tests](test/block-limit.test.mjs) check the order of a burst spanning multiple blocks.
+
+Run the linked tests from the repository root.
+
+```sh
+node --test --test-concurrency=1 test/bootstrap.test.mjs test/block-limit.test.mjs test/checkpoint.test.mjs
+```
+
+If you change a linked test, update this page in the same change. [How Smithers checks the links](https://github.com/smithersai/action/blob/2c1ef951d3fdb397325333f7c3a26429e5a315af/docs/impact.md)

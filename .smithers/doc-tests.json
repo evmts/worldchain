@@ -1,0 +1,7 @@
+{
+  "README.md": [
+    "test/bootstrap.test.mjs",
+    "test/block-limit.test.mjs",
+    "test/checkpoint.test.mjs"
+  ]
+}
