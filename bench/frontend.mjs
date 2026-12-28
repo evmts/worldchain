@@ -1,6 +1,6 @@
 // Run with Node 24+ and --experimental-vm-modules. No application code is evaluated.
 import { readdirSync, readFileSync } from 'node:fs'
-import { extname, join } from 'node:path'
+import { dirname, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { SourceTextModule } from 'node:vm'
 import { gzipSync } from 'node:zlib'
@@ -36,6 +36,18 @@ function measure(round) {
 	const modules = inputs.map((text, i) => new SourceTextModule(text, { identifier: sources[i].path }))
 	const { user, system } = process.cpuUsage(start)
 	if (!modules.every((m) => m.status === 'unlinked')) throw new Error('Unexpected module state')
+	if (round === 0) {
+		// Check the static imports once, outside all timed rounds. Never execute browser code.
+		const files = new Set(sources.map(({ path }) => path))
+		for (const module of modules) {
+			const imports = module.moduleRequests?.map(({ specifier }) => specifier) ?? module.dependencySpecifiers
+			for (const specifier of imports) {
+				if (specifier.startsWith('.') && !files.has(join(dirname(module.identifier), specifier))) {
+					throw new Error(`Missing import ${specifier} from ${module.identifier}`)
+				}
+			}
+		}
+	}
 	return (user + system) / 1000
 }
 
