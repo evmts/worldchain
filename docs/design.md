@@ -65,7 +65,7 @@ The target fault assumption is at most one Byzantine validator. Safety does not 
 
 ## Hub trust and pricing
 
-The hub sees inputs, controls tick order, distributes content and can delay, omit or stop play. An absent packet cannot identify who dropped it. A reload can restore a saved signed opening or match. A player waiting in the unsigned matchmaking queue must join that queue again. A burst of uploads can evict an uncommitted avatar before publication. The protocol records expiries without slashing for them. This avoids automatically blaming the hub for a network outage. Invalid player receipts alone do not prove who altered them.
+The hub sees inputs, controls tick order, distributes content and can delay, omit or stop play. An absent packet cannot identify who dropped it. A reload can restore a saved signed opening or match. A player waiting in the unsigned matchmaking queue must join that queue again. An offer lasts 15 seconds. If one player does not sign in time, the hub queues the other again and reports the expiry. The client that missed it asks again, until three offers have run out. A burst of uploads can evict an uncommitted avatar before publication. The protocol records expiries without slashing for them. This avoids automatically blaming the hub for a network outage. Invalid player receipts alone do not prove who altered them.
 
 The local hub starts with 1,000 play credits and bonds 500. Each live or settled lease reserves 100 until its evidence deadline. A proven fault transfers 50 to each player once. Thus even a quick settlement occupies capacity until the deadline. With the default bond the hub can have five unexpired, unfaulted leases at a time.
 
