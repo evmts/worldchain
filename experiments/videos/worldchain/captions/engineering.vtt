@@ -1,0 +1,65 @@
+WEBVTT
+
+1
+00:00:00.300 --> 00:00:05.800
+This is one player move, followed through the source. It took 59 milliseconds.
+
+2
+00:00:06.300 --> 00:00:10.600
+Every role runs the same engine, written in Blood and built to WebAssembly.
+
+3
+00:00:10.800 --> 00:00:15.800
+Moves and ticks go through the operator. Validators see the match only at the end.
+
+4
+00:00:16.300 --> 00:00:21.400
+Ann's move is not signed alone. The signature also names the history before it.
+
+5
+00:00:21.600 --> 00:00:27.300
+That stops anyone from reusing the move in another match or at another point.
+
+6
+00:00:27.800 --> 00:00:32.900
+The operator checks that the move is recent, then checks its signature.
+
+7
+00:00:33.100 --> 00:00:38.300
+A move can land up to 7 ticks late, so a slow connection can still play.
+
+8
+00:00:38.800 --> 00:00:43.900
+Both moves run through the game rules, and the result is hashed into a chain.
+
+9
+00:00:44.100 --> 00:00:49.800
+The operator signs the newest link, and saves it before anyone else sees it.
+
+10
+00:00:50.300 --> 00:00:55.400
+Ann's client checks the signatures, then runs the same rules on its own copy.
+
+11
+00:00:55.600 --> 00:01:00.800
+It accepts the tick only if both boards match. Altered ticks are refused.
+
+12
+00:01:01.300 --> 00:01:05.600
+Each tick takes a little longer than the last to process.
+
+13
+00:01:05.800 --> 00:01:10.800
+Every call replays the saved match first. The 64-tick limit keeps that cheap.
+
+14
+00:01:11.300 --> 00:01:16.400
+At the end, validators check the game file and replay the whole match.
+
+15
+00:01:16.600 --> 00:01:22.800
+The chain never carried the 126 moves one by one. It got one 921-byte transaction.
+
+16
+00:01:23.300 --> 00:01:28.800
+The operator can slow a match down, but it cannot invent a move or a score.

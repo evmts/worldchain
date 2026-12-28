@@ -1,0 +1,69 @@
+WEBVTT
+
+1
+00:00:00.300 --> 00:00:06.200
+In this tutorial you change one rule in a game, publish it and check the result.
+
+2
+00:00:06.800 --> 00:00:11.400
+Create a game from template 1. It is a plain JSON file.
+
+3
+00:00:11.600 --> 00:00:16.300
+The test command plays 64 ticks with two bots. This match ends 9 to 8, which is low.
+
+4
+00:00:16.800 --> 00:00:22.100
+We ran 32 bot matches. In 27 of them both pawns got stuck and stopped scoring.
+
+5
+00:00:22.300 --> 00:00:27.300
+Pawns cannot share a cell, so two bots heading for the same mark can block each other.
+
+6
+00:00:27.800 --> 00:00:32.500
+Set “meet” to “pass”, and give the game its own name.
+
+7
+00:00:32.700 --> 00:00:38.300
+With that one rule changed, none of the 32 matches end in a stand-off.
+
+8
+00:00:38.800 --> 00:00:43.700
+Build writes a 348-byte WebAssembly file and prints its hash.
+
+9
+00:00:43.900 --> 00:00:49.800
+Test the built file twice. Matching hashes show that both runs played out exactly alike.
+
+10
+00:00:50.300 --> 00:00:55.600
+Publishing sends the file to the operator, and its signed hash to the validators.
+
+11
+00:00:55.800 --> 00:00:59.000
+Bob's client checks the file against that hash.
+
+12
+00:00:59.200 --> 00:01:02.200
+We used client code here, not the browser page.
+
+13
+00:01:02.700 --> 00:01:08.200
+Ann and Bob join the match, and a bot plays each seat over the local network.
+
+14
+00:01:08.400 --> 00:01:13.700
+Here pawns do share cells and keep scoring. The match ends 15 to 15.
+
+15
+00:01:14.200 --> 00:01:19.100
+Four validators, both players and a fresh replay all report the same state.
+
+16
+00:01:19.300 --> 00:01:24.200
+The chain's score matches the match. That is how you know it settled correctly.
+
+17
+00:01:24.700 --> 00:01:29.600
+To try it yourself, use Node 26 and these commands.
