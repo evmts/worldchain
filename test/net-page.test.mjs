@@ -2,9 +2,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { boot, until } from './harness.mjs';
+import { failWith } from './diagnostics.mjs';
 
 const phase = (p, name) => p.waitForSelector(`body[data-phase="${name}"]`);
 const root = (p) => p.locator('body').getAttribute('data-state');
+
+test('a browser failure survives diagnostics that cannot be read', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  const original = new Error('page.goto: net::ERR_CONNECTION_REFUSED');
+  const closed = { locator: () => ({ textContent: async () => { throw new Error('Target page has been closed'); } }) };
+  await assert.rejects(
+    failWith(original, 'Browser state', [(o) => closed.locator('#status').textContent(o), () => 'Tick 3'], ['page error']),
+    (e) => e === original,
+  );
+  assert.deepEqual(log.mock.calls[0].arguments, ['Browser state', 'unreadable: Target page has been closed', 'Tick 3', ['page error']]);
+});
 
 test('two Chromium profiles verify a match, recover and pin their first chain', { timeout: 100_000 }, () => boot(7240, async ({ net, view, down, up }) => {
   const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || undefined });
@@ -66,7 +78,6 @@ test('two Chromium profiles verify a match, recover and pin their first chain', 
     assert.match(await a.locator('#status').textContent(), /does not match genesis/);
     assert.deepEqual(errors,[]);
   } catch (e) {
-    console.error('Browser state', await Promise.all(pages.map(p => p.locator('#status').textContent())),errors);
-    throw e;
+    await failWith(e, 'Browser state', pages.map((p) => (o) => p.locator('#status').textContent(o)), errors);
   } finally { await browser.close(); }
 }, { epochMs: 350, tickMs: 85 }));

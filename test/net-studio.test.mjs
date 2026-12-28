@@ -5,6 +5,7 @@ import { hex } from '../web/world.mjs';
 import { chromium } from 'playwright';
 import { boot, until } from './harness.mjs';
 import { authenticator } from './browser.mjs';
+import { failWith } from './diagnostics.mjs';
 
 test('create, export, playtest, sign, deploy, match, spectate, replay and revoke', {timeout:110_000},()=>boot(7570,async({net,player,up,down})=>{
   const browser=await chromium.launch({channel:process.env.CHROME_CHANNEL||undefined});
@@ -146,7 +147,7 @@ test('create, export, playtest, sign, deploy, match, spectate, replay and revoke
     await until('external play',async()=>Number(await page.locator('#tick').getAttribute('max'))>2);
     assert.deepEqual(errors,[]);
   }catch(e){
-    console.error('Arcade failure',await page.locator('body').getAttribute('data-phase'),await page.locator('#notice').textContent(),await page.locator('#receipt').textContent(),await page.locator('#height').textContent(),errors,[...failures]);
-    throw e;
+    const text=selector=>o=>page.locator(selector).textContent(o);
+    await failWith(e,'Arcade failure',[o=>page.locator('body').getAttribute('data-phase',o),...['#notice','#receipt','#height'].map(text)],errors,[...failures]);
   }finally{await browser.close();}
 },{epochMs:330,tickMs:110}));

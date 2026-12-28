@@ -4,6 +4,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DELEGATED, Reader, Refused, Scope, Tx, blob, cat, hex, list, name16, parseCertified, same, u8, u32 } from '../web/world.mjs';
 import { MAX_LOG, ROOM_CLOSED, ROOM_LIVE, RoomClient, RoomMsg, RoomTx, Rooms, course, parseTerms, raceView, seedSigner, walletSigner } from '../web/rooms.mjs';
 import * as ref from './ref.mjs';
@@ -427,10 +431,23 @@ test('every truncated or altered room transaction and message is refused cleanly
   assert.ok(same(after.players[0].key, ref.publicKey(ref.seedOf('hub'))));
 });
 
+/** Runs the terminal example from the checkout whose test directory holds `base`. */
+const raceExample = (base) => execFileSync(process.execPath, [fileURLToPath(new URL('../docs/examples/grid-race.mjs', base)), '--auto'], { encoding: 'utf8', timeout: 30_000 });
+
 test('the terminal example plays a race to a closed room', () => {
-  const out = execFileSync(process.execPath, [new URL('../docs/examples/grid-race.mjs', import.meta.url).pathname, '--auto'], { encoding: 'utf8', timeout: 30_000 });
+  const out = raceExample(import.meta.url);
   assert.match(out, /1\. (ann|bob|cat|dan)/);
   assert.match(out, /closed on chain at step \d+/);
+});
+
+test('the terminal example runs from a checkout whose path needs URL escapes', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'world chaîn '));
+  try {
+    const examples = path.join(dir, 'docs', 'examples');
+    fs.mkdirSync(examples, { recursive: true });
+    fs.writeFileSync(path.join(examples, 'grid-race.mjs'), 'console.log(process.argv[2]);\n');
+    assert.equal(raceExample(pathToFileURL(path.join(dir, 'test', 'rooms.test.mjs'))), '--auto\n');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('room drafts require a canonical roster and even short terms outlive their opening', () => {
