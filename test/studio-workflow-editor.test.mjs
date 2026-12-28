@@ -21,6 +21,7 @@ function control() {
   };
 }
 
+const originalGlobals = ['document', 'Option'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
 async function mount(t, { stored, put } = {}) {
   const controls = new Map();
   const get = id => {
@@ -28,9 +29,8 @@ async function mount(t, { stored, put } = {}) {
     return controls.get(id);
   };
   const document = { getElementById: get, createElement: control, activeElement: null };
-  const previous = ['document', 'Option'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
   t.after(() => {
-    for (const [key, descriptor] of previous) {
+    for (const [key, descriptor] of originalGlobals) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
       else delete globalThis[key];
     }
@@ -74,12 +74,39 @@ async function mount(t, { stored, put } = {}) {
 
 test('a fresh editor lists the templates and persists the first editable game', async t => {
   const ui = await mount(t);
-  assert.deepEqual(ui.get('template').children.map(o => o.text), ui.library.map(bytes => describe(engine, bytes).name));
+  const choices = ui.get('template').children.filter(o => !o.hidden);
+  assert.deepEqual(choices.map(o => o.text), ui.library.map(bytes => describe(engine, bytes).name));
   assert.equal(ui.get('template').selectedIndex, 0);
   assert.equal(ui.writes[0].key, 'draft');
   assert.deepEqual(ui.latest().bytes, ui.library[0]);
   assert.equal(ui.get('validation').dataset.saved, 'true');
 });
+
+for (const renamed of [false, true]) {
+  test(`reopen ${renamed ? 'a renamed draft' : 'the second template'} and select the first template directly`, async t => {
+    const ui = await mount(t);
+    ui.get('template').value = '1';
+    ui.get('template').onchange();
+    if (renamed) ui.set('name', 'Ice Remix');
+    await flush();
+    assert.equal(ui.get('validation').dataset.saved, 'true');
+    const reopened = await mount(t, { stored: ui.writes.at(-1).value });
+    const chooser = reopened.get('template');
+    const selected = chooser.children[chooser.selectedIndex];
+    assert.equal(selected.text, renamed ? 'Custom draft' : describe(engine, ui.library[1]).name);
+    assert.ok(!selected.hidden);
+    reopened.get('preview').onclick();
+    assert.deepEqual(reopened.previews[0], ui.latest().bytes);
+    const digest = reopened.get('digest').textContent;
+    assert.notEqual(selected.value, '0');
+    chooser.value = '0';
+    chooser.onchange();
+    await flush();
+    assert.notEqual(reopened.get('digest').textContent, digest);
+    assert.deepEqual(reopened.latest().bytes, ui.library[0]);
+    assert.equal(chooser.selectedIndex, 0);
+  });
+}
 
 test('restoring a draft resumes its available redo operation without an eager write', async t => {
   const stored = change(draft(), { version: 8 }, { undo: true });
@@ -200,15 +227,16 @@ test('preview and publish callbacks receive the same updated game', async t => {
   assert.deepEqual(ui.published, ui.previews);
 });
 
-test('importing a local game selects its rules while leaving the template chooser unselected', async t => {
+test('importing an edited game with the same name as a template shows a custom draft', async t => {
   const ui = await mount(t);
-  const bytes = cart({ motion: 'wrap', version: 12 });
+  const bytes = cart({ name: describe(engine, ui.library[0]).name, motion: 'wrap', version: 12 });
   const input = ui.get('file');
   input.files = [{ size: bytes.length, arrayBuffer: async () => bytes.slice().buffer }];
   await input.onchange();
   await flush();
   assert.equal(input.value, '');
-  assert.equal(ui.get('template').selectedIndex, -1);
+  const chooser = ui.get('template');
+  assert.equal(chooser.children[chooser.selectedIndex].text, 'Custom draft');
   assert.equal(ui.field('motion').value, 'wrap');
   assert.deepEqual(ui.latest().bytes, bytes);
 });

@@ -62,6 +62,19 @@ test('create, export, playtest, sign, deploy, match, spectate, replay and revoke
     await verifyPhysicsReplay();
     await click('#back');
     await click('nav [data-page="1"]');
+    const chooser=page.locator('#template');
+    const firstDigest=await page.innerText('#digest');
+    await chooser.selectOption('1');
+    await wait('#validation[data-saved=true]');
+    const secondDigest=await page.innerText('#digest');
+    assert.notEqual(secondDigest,firstDigest);
+    await page.reload();
+    await wait('#featured:enabled');
+    await click('nav [data-page="1"]');
+    assert.equal(await chooser.inputValue(),'1');
+    assert.equal(await page.innerText('#digest'),secondDigest);
+    await chooser.selectOption('0');
+    assert.equal(await page.innerText('#digest'),firstDigest);
     await page.locator('#field-name').fill('Comet Dash');
     await page.locator('#field-name').press('Enter');
     await page.locator('#field-motion').selectOption('slide');
@@ -77,6 +90,7 @@ test('create, export, playtest, sign, deploy, match, spectate, replay and revoke
     await click('nav [data-page="1"]');
     assert.equal(await page.inputValue('#field-name'),'Comet Dash');
     assert.equal(await page.inputValue('#field-motion'),'slide');
+    assert.equal(await chooser.locator('option:checked').textContent(),'Custom draft');
     const [download]=await Promise.all([page.waitForEvent('download'),click('#download')]);
     assert.equal(download.suggestedFilename().endsWith('.wasm'),true);
     await shot('studio');

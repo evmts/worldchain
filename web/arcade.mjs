@@ -1,7 +1,7 @@
 // Browser bindings for the Blood studio. The draft (including undo and redo),
 // decisions about legal edits, compiler, validation and preview run inside WASM.
 import { templates, describe, open, edit, inspect } from './studio.mjs';
-import { hex } from './world.mjs';
+import { hex, same } from './world.mjs';
 import { arena } from './view.mjs';
 
 export const $ = (id) => document.getElementById(id);
@@ -15,6 +15,9 @@ export async function editor(engine, store, { play, publish, notify }) {
   const canvas = $('editor');
   let draft, cursor=0, brush=1, stroke, current, saving=Promise.resolve();
   const library = templates(engine);
+  const template = $('template');
+  const draftOption = new Option('Custom draft','');
+  draftOption.disabled=true;
   const fields = {
     name:'Name', version:['Version',1,65535], motion:['Movement','walk','slide','wrap'],
     meet:['Contact','block','pass','chase'], marks:['Scoring','collect','hold','contest'],
@@ -54,6 +57,10 @@ export async function editor(engine, store, { play, publish, notify }) {
     canvas.inert=custom;
     if(custom)$('custom').textContent=cartridge.spec.name+' · Custom code. Read only.';
     const {spec,bytes,problems}=current;
+    const match=bytes?library.findIndex(game=>same(game,bytes)):-1;
+    draftOption.hidden=match!==-1;
+    draftOption.text=custom?'Imported game':'Custom draft';
+    template.selectedIndex=match===-1?library.length:match;
     for (const [k,field] of inputs) {
       if(field.type==='checkbox')field.checked=!!spec[k];
       else field.value=spec[k]??'';
@@ -108,16 +115,15 @@ export async function editor(engine, store, { play, publish, notify }) {
       const description=describe(engine,bytes);
       if(description.kind==='cartridge'&&!description.spec){
         render({spec:description,bytes,problems:[]});
-        $('template').selectedIndex=-1;
       }else{
         draft=open(engine,bytes);render();save();
-        $('template').selectedIndex=library.findIndex(g=>describe(engine,g).name===description.name);
       }
     }
     catch(e){ notify('Cannot open game · '+(e.why??e.message)); }
   }
-  library.forEach((b,i)=>$('template').add(new Option(describe(engine,b).name,String(i))));
-  $('template').onchange=()=>load(library[$('template').value]);
+  library.forEach((b,i)=>template.add(new Option(describe(engine,b).name,String(i))));
+  template.add(draftOption);
+  template.onchange=()=>load(library[template.value]);
   $('import').onclick=()=>$('file').click();
   $('file').onchange=async()=>{
     const file=$('file').files[0];
