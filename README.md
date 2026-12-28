@@ -1,4 +1,7 @@
-# Worldchain
+# Worldchain (DEPRECATED · ARCHIVED)
+
+> [!CAUTION]
+> **Deprecated and archived (2026-12-28).** All Anomaly Blood projects across the portfolio have been discontinued. This repository is archived and unmaintained; design lessons are preserved for [evmts/tevm-games](https://github.com/evmts/tevm-games).
 
 Build a game in your browser, publish it as WebAssembly, and play it in a state channel. The shared chain is the lobby. Each game has its own [ordered event stream](docs/design.md#ordered-event-streams). During a match, players run the game locally and exchange signed actions through an operator. Validators replay the result at settlement.
 
