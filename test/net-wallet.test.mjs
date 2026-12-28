@@ -1,7 +1,7 @@
 // The wallet in Chromium, with its virtual authenticator: real WebAuthn, PRF, WebCrypto and IndexedDB.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
+import { chromium } from 'playwright-core';
 import { boot } from './harness.mjs';
 
 /** Runs in the page. Loads the wallet from the hub, with a client that only follows and submits. */

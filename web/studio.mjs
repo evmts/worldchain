@@ -13,6 +13,7 @@ const OPTIONS = Object.entries({
   motion: ['walk', 'slide', 'wrap'], meet: ['block', 'pass', 'chase'], marks: ['collect', 'hold', 'contest'],
   refill: ON_OFF, points: null, rival: ON_OFF, caught: null, finale: null, target: null,
 });
+const FIELDS = ['name', 'version', 'tiles', ...OPTIONS.map(([key]) => key)];
 /** Tells Blood to pick the value that fits the other options. */
 const DEFAULT = 255;
 
@@ -30,6 +31,9 @@ function optionByte([key, names], value) {
 }
 
 function encodeSpec(spec) {
+  // The encoding has no room for other fields. Dropping one would build a game with other rules.
+  const unknown = Object.keys(spec).find((key) => !FIELDS.includes(key));
+  if (unknown !== undefined) throw new RangeError(`${unknown} is not one of ${FIELDS.join(', ')}`);
   const { name, version = 1, tiles } = spec;
   if (tiles?.length !== 64) throw new RangeError('tiles must list 64 numbers');
   if (!Number.isInteger(version) || version < 0 || version > 65535) throw new RangeError('version must be 1 to 65535');

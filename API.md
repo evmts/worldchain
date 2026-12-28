@@ -43,7 +43,7 @@ Every function takes the `Engine` first, is synchronous and keeps no state. A re
 
 ### Spec
 
-`build`, `check`, `describe(...).spec` and `inspect(...).spec` share this shape. Only `name` and `tiles` are required.
+`build`, `check`, `describe(...).spec` and `inspect(...).spec` share this shape. Only `name` and `tiles` are required. `build` and `check` throw a `RangeError` for any other field, so a misspelled rule cannot fall back to its default.
 
 | Field | Values | Default | Meaning |
 | --- | --- | --- | --- |
