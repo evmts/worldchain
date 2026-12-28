@@ -29,3 +29,18 @@ test('the runtime binds loopback and takes the deployed settings', () => {
   }
   assert.equal(text.match(/esModule = embed "[^"]*"/g)[0].endsWith(`/${wrangler.main}"`), true); // The first module is the entry point.
 });
+
+test('a setting the local runtime would ignore stops it, at any depth', () => {
+  const refuses = (change, name) => {
+    const settings = structuredClone(wrangler);
+    change(settings);
+    assert.throws(() => config({ ...options, settings }), { message: 'tools/workerd.mjs does not support ' + name });
+  };
+  refuses(s => { s.kv_namespaces = []; }, 'kv_namespaces');
+  refuses(s => { s.assets.not_found_handling = '404-page'; }, 'assets.not_found_handling');
+  refuses(s => { s.durable_objects.bindings[0].script_name = 'other'; }, 'durable_objects.bindings.script_name');
+  refuses(s => { s.migrations.push({ tag: 'v2', renamed_classes: [] }); }, 'migrations.renamed_classes');
+  for (const value of [undefined, false, ['/api/*']]) {
+    refuses(s => { s.assets.run_worker_first = value; }, 'assets.run_worker_first other than true');
+  }
+});

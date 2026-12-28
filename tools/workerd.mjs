@@ -12,13 +12,31 @@ const text = JSON.stringify; // Also quotes a Cap'n Proto string.
 const file = name => 'embed ' + text(path.resolve(root, name));
 const list = items => '[\n    ' + items.join(',\n    ') + ' ]';
 
+const deployed = () => JSON.parse(readFileSync(path.join(root, 'wrangler.jsonc'), 'utf8'));
+
+/** Every setting that `config` applies, or that only concerns a deployment. */
+const SETTINGS = {
+  '': ['name', 'main', 'compatibility_date', 'compatibility_flags', 'assets', 'durable_objects', 'migrations', 'vars', 'workers_dev', 'preview_urls'],
+  'assets.': ['directory', 'binding', 'run_worker_first'],
+  'durable_objects.': ['bindings'],
+  'durable_objects.bindings.': ['name', 'class_name'],
+  'migrations.': ['tag', 'new_sqlite_classes'],
+};
+
+/** Fails rather than run a different Worker from the one that is deployed. */
+function check(settings) {
+  const { assets, durable_objects, migrations } = settings;
+  const parts = [['', settings], ['assets.', assets], ['durable_objects.', durable_objects],
+    ...durable_objects.bindings.map(b => ['durable_objects.bindings.', b]), ...migrations.map(m => ['migrations.', m])];
+  const unknown = parts.flatMap(([at, part]) => Object.keys(part).filter(k => !SETTINGS[at].includes(k)).map(k => at + k));
+  if (assets.run_worker_first !== true) unknown.push('assets.run_worker_first other than true');
+  if (unknown.length) throw Error('tools/workerd.mjs does not support ' + unknown.join(', '));
+}
+
 /** The runtime's configuration, in Cap'n Proto text. `local` skips the invitation on loopback. */
-export function config({ port, state, local = false, tls }) {
-  const { name, main, compatibility_date, compatibility_flags, assets, durable_objects, migrations, vars,
-    workers_dev, preview_urls, ...rest } = JSON.parse(readFileSync(path.join(root, 'wrangler.jsonc'), 'utf8'));
-  // Fail rather than run a different Worker from the one that is deployed.
-  if (!assets.run_worker_first) rest['assets without run_worker_first'] = true;
-  if (Object.keys(rest).length) throw Error('tools/workerd.mjs does not support ' + Object.keys(rest));
+export function config({ port, state, local = false, tls, settings = deployed() }) {
+  check(settings);
+  const { name, main, compatibility_date, compatibility_flags, assets, durable_objects, migrations, vars } = settings;
   const sources = ['cloud', 'host', 'web'].flatMap(dir => readdirSync(path.join(root, dir))
     .filter(f => f.endsWith('.mjs')).sort().map(f => dir + '/' + f)).filter(f => f !== main);
   const modules = [main, '.cloud/build.mjs', ...sources].map(f => `(name = ${text(f)}, esModule = ${file(f)})`);
