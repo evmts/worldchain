@@ -36,6 +36,24 @@ test('the declared placements are the ones the README promises', () => {
   for (const t of engine.types) assert.equal(written.has(t.id), t.placement !== 'local', t.name);
 });
 
+test('a full lobby is stepped and viewed in one run per call', t => {
+  const c = solo();
+  for (let i = 1; i < 256; i++) {
+    c.send(c.tx('p' + i, Tx.JOIN, 0, name16('p' + i)));
+    if (i % 20 === 0 || i === 255) c.advance(1);
+  }
+  let runs = 0;
+  const { Instance } = WebAssembly;
+  WebAssembly.Instance = new Proxy(Instance, { construct(target, args) { runs++; return new target(...args); } });
+  t.after(() => { WebAssembly.Instance = Instance; });
+  const once = f => { runs = 0; const value = f(); assert.equal(runs, 1); return value; };
+  assert.equal(engine.lobby(once(c.view).final).players.length, 256);
+  const tx = c.tx('p1', Tx.WALK, 1, u8(4));
+  once(() => c.send(tx));
+  // A second run would check the signature of every pooled transaction again.
+  assert.equal(once(c.view).pool, 1);
+});
+
 test('the client uses the lag the channel enforces', () => {
   assert.equal(LAG, Number(fs.readFileSync(new URL('../src/channel.blood', import.meta.url), 'utf8').match(/LAG: u32 = (\d+)/)[1]));
 });
