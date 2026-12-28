@@ -124,6 +124,17 @@ export function* combinations(tiles) {
       yield { name: 'Every rule', version: 7, tiles, motion, meet, marks, refill, points, rival, caught: meet === 'chase' ? 3 : 0, finale, target };
 }
 
+/** Any valid spec: every option over its whole range, on a random board. */
+export function randomSpec(r) {
+  const pick = (xs) => xs[r(xs.length)];
+  const meet = pick(['block', 'pass', 'chase']), marks = pick(['collect', 'hold', 'contest']);
+  return {
+    name: 'Any rule', version: 1 + r(65535), tiles: [...ref.randomTiles(r, meet === 'chase' ? 0 : 1, 16)],
+    motion: pick(['walk', 'slide', 'wrap']), meet, marks, refill: marks === 'collect' && r(2) === 1, points: 1 + r(5),
+    rival: r(2) === 1, caught: meet === 'chase' ? 1 + r(5) : 0, finale: r(33), target: r(3) ? 1 + r(99) : 0,
+  };
+}
+
 /** A random well-typed program. Adds each instruction it uses to `used`. */
 export function program(r, used = new Set()) {
   const pick = (xs) => xs[r(xs.length)];

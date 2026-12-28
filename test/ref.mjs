@@ -171,6 +171,18 @@ export const MAP = (() => {
   return m;
 })();
 
+/** A random board: both starts anywhere, `least` to `most` gems and up to 24 walls. */
+export function randomTiles(r, least, most) {
+  const tiles = new Uint8Array(64);
+  const put = (t) => { let c = r(64); while (tiles[c]) c = (c + 1) % 64; tiles[c] = t; };
+  put(2); put(3);
+  for (let n = least + r(most - least + 1); n > 0; n--) put(4);
+  for (let n = r(25); n > 0; n--) put(1);
+  return tiles;
+}
+/** Any classic map: one to eight gems. */
+export const randomMap = (r) => cat(MAP.slice(0, 4), randomTiles(r, 1, 8));
+
 /** Encodes an opening and a fresh session by hand, so tests can start without a chain. */
 export const opening = ({ chain, hub = 1, seats = [2, 3], games = [0, 0], map = 4, mapBytes = MAP, validUntil = 9 }) =>
   cat(chain, u32(hub), ...seats.map(u32), ...games.map(u32), u32(map), h('wc/bytes', mapBytes), u32(validUntil));

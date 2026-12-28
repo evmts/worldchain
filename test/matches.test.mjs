@@ -10,8 +10,7 @@ const seeds = ['a', 'b', 'hub'].map(ref.seedOf);
 
 function match(k) {
   const r = ref.rng(k + 1);
-  const map = ref.MAP.slice();
-  for (let i = 0; i < 12; i++) { const c = 4 + r(64); if (map[c] === 0) map[c] = 1; }
+  const map = ref.randomMap(r);
   const open = ref.opening({ chain: ref.seedOf(`c${k}`), mapBytes: map });
   let s = ref.freshSession(open, 5, seeds.map(ref.publicKey), map);
   const model = new ref.Game(engine.openId(open), map);
@@ -34,6 +33,12 @@ function match(k) {
 }
 
 if (isMainThread) {
+  test('the random maps move the starts and vary the gems', () => {
+    const maps = Array.from({ length: MATCHES }, (_, k) => ref.randomMap(ref.rng(k + 1)).slice(4));
+    assert.ok(maps.filter((m) => m[0] !== 2 && m[63] !== 3).length > 40);
+    assert.equal(new Set(maps.map((m) => m.filter((t) => t === 4).length)).size, 8, 'one to eight gems');
+  });
+
   test(`${MATCHES} random matches agree with an independent model, tick by tick`, async () => {
     await Promise.all(Array.from({ length: WORKERS }, (_, w) => new Promise((ok, no) => {
       new Worker(new URL(import.meta.url), { workerData: w }).on('error', no).on('exit', (c) => (c ? no(new Error(`worker ${w} exited ${c}`)) : ok()));
